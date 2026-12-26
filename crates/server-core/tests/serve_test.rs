@@ -50,9 +50,27 @@ fn remove_env(k: &str) {
     unsafe { std::env::remove_var(k) }
 }
 
+/// run store 数据目录指到临时位置（ADK_DATA_DIR 未设时 native 池落 ./data 固定
+/// 路径——测试 cwd 产物不入仓库目录，goal/subagent_assembly_test 同款惯例；
+/// P4 默认翻转后 serve_solo 必装配 native 池，两 serve 用例并行共享 ./data 会
+/// 同进程双池并发锁同一 `adk-runs.db` → SQLITE_BUSY）。
+#[allow(unsafe_code)]
+fn set_temp_data_dir() {
+    let dir = std::env::temp_dir().join(format!("adk-serve-data-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).ok();
+    set_env("ADK_DATA_DIR", &dir.to_string_lossy());
+}
+
+/// serve 全链用例进程内串行锁（配合各自独立的临时 ADK_DATA_DIR：串行域 =
+/// env 写入 → serve → join 收尾，杜绝 env 竞争与同库双池；`invalid_profile_-
+/// config_rejected` 在 config.validate 前置即失败、不触 env/池，不入锁）。
+static SERVE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn solo_serve_health_then_graceful_stop() {
+    let _serve_guard = SERVE_LOCK.lock().await;
     set_env("ADK_MASTER_KEY", &"0102".repeat(16));
+    set_temp_data_dir();
     let cfg = solo_cfg();
     let shutdown = tokio_util::sync::CancellationToken::new();
     let handle = server_core::serve(cfg, shutdown.clone())
@@ -99,7 +117,9 @@ async fn invalid_profile_config_rejected() {
 
 #[tokio::test]
 async fn static_dir_missing_is_warning_not_error() {
+    let _serve_guard = SERVE_LOCK.lock().await;
     set_env("ADK_MASTER_KEY", &"0102".repeat(16));
+    set_temp_data_dir();
     let mut cfg = solo_cfg();
     set_env(
         "ADK_WEB_DIST",

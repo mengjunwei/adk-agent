@@ -59,19 +59,19 @@ pub fn build_router(state: AppState) -> Router {
     router.with_state(state)
 }
 
-/// 集群装配入口（feature "cluster"；Task 11）：与 [`build_router`] 同构，唯一差异
-/// 是集群路由判定中间件置于 audit_mw **内层**（先 layer 者在内，ledger Task 11
-/// 硬要求⑤）——请求先落 audit 再到路由判定，307 短路响应同样经 audit 链落审计；
-/// 若挂在外层，降级窗口的 run/steer/cancel 请求将绕过审计直达 307（审计缺口）。
+/// 集群装配入口（feature "cluster"）：与 [`build_router`] 同构，唯一差异是执行面
+/// 会话门中间件置于 audit_mw **内层**（先 layer 者在内）——请求先落 audit 再到会话门，
+/// 门内短路响应（401/404）同样经 audit 链落审计。P4 起 `sse_routing_mw` 不再判定
+/// 307/sticky：所有执行面请求本机处理（跨节点执行由共享队列 + bus 支撑）。
 #[cfg(feature = "cluster")]
 pub fn build_router_with_cluster(
     state: AppState,
-    cluster_router: Arc<crate::routing::ClusterRouter>,
+    session_gate: Arc<crate::routing::ClusterSessionGate>,
 ) -> Router {
     let cors = cors_layer(&state);
     let router = build_routes(&state)
         .layer(axum::middleware::from_fn_with_state(
-            cluster_router,
+            session_gate,
             crate::routing::sse_routing_mw,
         ))
         .layer(axum::middleware::from_fn_with_state(
@@ -419,30 +419,22 @@ pub(crate) async fn fallback_not_found() -> axum::response::Response {
 }
 
 // ---------------------------------------------------------------------------
-// 集群层序测试（feature "cluster"；ledger Task 11 硬要求⑤验证面）：路由判定置于
-// audit_mw 内层——降级窗口的 307 短路响应必须经 audit 链落审计记录
+// 集群层序测试（feature "cluster"）：执行面会话门置于 audit_mw 内层——门内短路
+// （401/404）与放行后的 handler 响应都必须经 audit 链落审计记录；P4 起 307 已
+// 退役，执行面请求一律本机处理且**绝不写 session_assignments**。
 // ---------------------------------------------------------------------------
 
 #[cfg(all(test, feature = "cluster"))]
 mod cluster_layer_tests {
     use super::build_router_with_cluster;
     use crate::audit::{AuditEntry, AuditRecorder};
-    use crate::routing::ClusterRouter;
+    use crate::routing::ClusterSessionGate;
     use futures::future::BoxFuture;
+    use sea_orm::EntityTrait;
     use std::sync::Arc;
 
-    /// 固定成员视图（单远端节点恒 Alive；测试用静态桩）。
-    struct StaticView(Vec<cluster::NodeView>);
-
-    #[async_trait::async_trait]
-    impl cluster::MembershipView for StaticView {
-        async fn live_nodes(&self) -> Vec<cluster::NodeView> {
-            self.0.clone()
-        }
-    }
-
-    /// 内存收集审计桩（替换 minimal_state 的 no-op 挂点——307 是否经过 audit 链
-    /// 的唯一观测面；audit_logs 落库由真实 audit crate 实现承担，测试不触表）。
+    /// 内存收集审计桩（替换 minimal_state 的 no-op 挂点——执行面请求是否经过
+    /// audit 链的唯一观测面）。
     struct CollectingRecorder {
         hits: std::sync::Mutex<Vec<AuditEntry>>,
     }
@@ -456,65 +448,19 @@ mod cluster_layer_tests {
         }
     }
 
-    fn remote_cluster_router(db: db_core::Database) -> Arc<ClusterRouter> {
-        let self_uuid = uuid::Uuid::now_v7();
-        let view = StaticView(vec![cluster::NodeView {
-            node_id: "http://10.0.0.1:8080".into(),
-            uuid: uuid::Uuid::now_v7().to_string(),
-            addr: "http://10.0.0.1:8080".into(),
-            state: "Alive".into(),
-            heartbeat: 1,
-            load: Default::default(),
-        }]);
-        let storage = storage::ObjectStorage::new(&config::StorageSection {
-            backend: "local".into(),
-            endpoint: std::env::temp_dir()
-                .join(format!(
-                    "adk-cluster-layer-{}",
-                    uuid::Uuid::now_v7().simple()
-                ))
-                .to_string_lossy()
-                .replace('\\', "/"),
-            bucket: String::new(),
-        })
-        .unwrap_or_else(|e| panic!("本地存储构造失败：{e}"));
-        let transcript = transcript::TranscriptStore::new(db.clone(), storage);
-        let router = Arc::new(cluster::SessionRouter::new(
-            Arc::new(db.clone()),
-            Arc::new(view) as Arc<dyn cluster::MembershipView>,
-            // 桥接实例（评审 I-2 后 SessionRouter 收 agent 桥接——防重入同源）
-            agent::StoreSessionLease::new(Arc::new(adk_core::InMemoryLeaseStore::new())),
-            Arc::new(transcript),
-            "http://10.0.0.9:8080",
-            self_uuid,
-        ));
-        Arc::new(ClusterRouter {
-            native_gate: None,
-            router,
-            self_node: "http://10.0.0.9:8080".into(),
-            self_node_uuid: self_uuid,
-            probe: kv_redis::test_support::static_probe(false),
-            // M5 鉴权前置：同 issuer 密钥（sign_access_token 测试锚）+ 会话存在性
-            auth: Arc::new(authn::AuthService::new(
-                db.clone(),
-                util_crypto::jwt::JwtIssuer::new(&[3u8; 32]),
-            )),
-            db,
-        })
-    }
-
-    /// 降级窗口 POST run → 307，且 307 短路响应必须已被 audit_mw 记录（若 routing
-    /// 判定挂在 audit 外层，短路响应绕过 audit_mw——本断言即层序回归探针）。
+    /// P4 回归锁（307 消失 + 审计层序 + assignment 零写）：已认证 + 会话真实存在
+    /// 的 POST /run 在集群装配下**本机处理**——响应绝不是 307、无 Location；会话门
+    /// 写入审计作用域后放行，审计行存在且租户非空；`session_assignments` 全程零
+    /// 写入（表停写保留，仅历史行级联清理）。handler 侧因测试夹具未装配执行内核
+    /// 而报错——错误响应同样证明请求已穿越会话门（非 307 短路）与 audit 链。
     #[tokio::test]
-    async fn redirect_response_still_reaches_audit_chain() {
-        // minimal_org 四元组（组织基座租户/团队种子随行 + tester 用户 id——M5 前置门
-        // 需要已认证请求 + 真实会话行才能到达判定层）
+    async fn execution_requests_pass_through_locally_without_307_or_assignment() {
         let org = crate::test_support::minimal_org().await;
         let mut state = org.state;
         let recorder = Arc::new(CollectingRecorder {
             hits: std::sync::Mutex::new(Vec::new()),
         });
-        // 独占窗口（inject_mock_agent 同款约束）：注入收集桩替换 no-op
+        // 独占窗口（audit 注入同款约束）：注入收集桩替换 no-op
         let exclusive = Arc::get_mut(&mut state.inner);
         debug_assert!(
             exclusive.is_some(),
@@ -523,9 +469,13 @@ mod cluster_layer_tests {
         if let Some(inner) = exclusive {
             inner.audit = Some(recorder.clone() as Arc<dyn AuditRecorder>);
         }
+        // 会话门与 handler 同库同鉴权（生产装配同源形态）
+        let gate = Arc::new(ClusterSessionGate {
+            auth: state.auth.clone(),
+            db: state.db.clone(),
+        });
         let db = state.inner.db.clone();
-        let app = build_router_with_cluster(state, remote_cluster_router(db.clone()));
-        // 造会话行（M5 前置门②：判定层只对真实会话开放）+ 签发 tester 令牌
+        // 造会话行（前置门②正例）+ 供应商/项目 FK 链
         use sea_orm::ActiveModelTrait;
         use sea_orm::Set;
         let now = chrono::Utc::now();
@@ -534,7 +484,7 @@ mod cluster_layer_tests {
             id: Set(provider),
             tenant_id: Set(org.tenant),
             team_id: Set(org.team),
-            name: Set("audit-layer-provider".into()),
+            name: Set("gate-pass-provider".into()),
             protocol: Set(1),
             base_url: Set("https://example.invalid/v1".into()),
             api_key_enc: Set(None),
@@ -558,7 +508,7 @@ mod cluster_layer_tests {
             visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
             project_id: Set(project),
             provider_id: Set(provider),
-            title: Set(Some("audit 层序测试会话".into())),
+            title: Set(Some("会话门直通测试会话".into())),
             model_id: Set(None),
             settings: Set(None),
             source: Set(1),
@@ -572,6 +522,7 @@ mod cluster_layer_tests {
         .await
         .unwrap_or_else(|e| panic!("插会话行失败: {e}"));
         let token = crate::test_support::sign_access_token(org.admin_user);
+        let app = build_router_with_cluster(state, gate);
         let req = axum::http::Request::builder()
             .method(axum::http::Method::POST)
             .uri(format!("/api/sessions/{sid}/run"))
@@ -583,34 +534,84 @@ mod cluster_layer_tests {
         let Some(resp) = resp else {
             panic!("请求执行失败");
         };
-        assert_eq!(
+        // ① 307 消失：执行面请求绝不重定向（无 Location 头）
+        assert_ne!(
             resp.status(),
             axum::http::StatusCode::TEMPORARY_REDIRECT,
-            "降级窗口 POST run 必须 307 到执行节点"
+            "P4：执行面请求绝不 307（sticky/decide 已退役，一律本机处理）"
         );
-        let loc = resp
-            .headers()
-            .get("location")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .to_string();
         assert!(
-            loc.contains(&format!("/api/sessions/{sid}/run")),
-            "Location 携带原路径（硬要求⑦）：{loc}"
+            resp.headers().get("location").is_none(),
+            "执行面响应不得携带 Location（307 重定向面已删除）"
         );
-        // audit_mw 落记录走 spawn（不阻塞响应）：短暂轮询收集面
-        let mut hit = false;
+        // ② assignment 零写入：表停写（P4 起无任何写入方）
+        let rows = db_entities::session_assignments::Entity::find()
+            .all(db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("assignments 查询失败: {e}"));
+        assert!(
+            rows.is_empty(),
+            "session_assignments 必须零写入（P4 停写保留）：{}",
+            rows.len()
+        );
+        // ③ audit 链完整：会话门写入作用域后放行，handler 错误响应同样落审计行
+        let mut hit: Option<AuditEntry> = None;
         for _ in 0..40 {
-            let count = recorder.hits.lock().map(|g| g.len()).unwrap_or_default();
-            if count > 0 {
-                hit = true;
+            for e in recorder.hits.lock().map(|g| g.clone()).unwrap_or_default() {
+                if e.resource_id == Some(sid) {
+                    hit = Some(e);
+                }
+            }
+            if hit.is_some() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+        let entry = hit
+            .unwrap_or_else(|| panic!("执行面请求审计行必须存在（层序：会话门在 audit_mw 内层）"));
         assert!(
-            hit,
-            "307 短路响应必须经 audit 链留下审计记录（硬要求⑤层序：routing 判定置于 audit_mw 内层）"
+            entry.tenant_id.is_some(),
+            "审计行租户必须非空（会话门 set_audit_scope 直写）"
         );
+        assert_eq!(
+            entry.user_id,
+            Some(org.admin_user),
+            "审计行操作者 = Bearer 回查用户"
+        );
+        db.close().await;
+    }
+
+    /// 未认证执行面请求在集群装配下仍 401（会话门鉴权前置保留——P4 退役的只有
+    /// 路由判定，鉴权/存在性/审计三前置不变），且零 assignment 落行。
+    #[tokio::test]
+    async fn unauthenticated_run_is_401_without_307_fallback() {
+        let org = crate::test_support::minimal_org().await;
+        let gate = Arc::new(ClusterSessionGate {
+            auth: org.state.auth.clone(),
+            db: org.state.db.clone(),
+        });
+        let db = org.state.db.clone();
+        let app = build_router_with_cluster(org.state, gate);
+        let ghost = uuid::Uuid::now_v7();
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri(format!("/api/sessions/{ghost}/run"))
+            .body(axum::body::Body::empty())
+            .unwrap_or_else(|e| panic!("请求构造失败：{e}"));
+        let resp = tower::ServiceExt::oneshot(app, req).await.ok();
+        let Some(resp) = resp else {
+            panic!("请求执行失败");
+        };
+        assert_eq!(
+            resp.status(),
+            axum::http::StatusCode::UNAUTHORIZED,
+            "未认证执行面请求必须 401（会话门鉴权前置保留）"
+        );
+        let rows = db_entities::session_assignments::Entity::find()
+            .all(db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("assignments 查询失败: {e}"));
+        assert!(rows.is_empty(), "未认证请求零 assignment 落行");
+        db.close().await;
     }
 }

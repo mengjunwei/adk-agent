@@ -41,6 +41,7 @@ pub async fn join(addr: std::net::SocketAddr) -> AppResult<()> {
 /// serve_solo（域装配段与 cluster 分支共用，防两份装配代码漂移）；cluster 分支仅在
 /// feature "cluster" 开启时编译、未编译时报明确装配错误。
 pub async fn serve(cfg: config::AppConfig, shutdown: CancellationToken) -> AppResult<ServerHandle> {
+    ensure_native_kernel_enabled(&cfg)?;
     match cfg.profile {
         config::Profile::Solo => serve_solo(cfg, shutdown).await,
         #[cfg(feature = "cluster")]
@@ -53,7 +54,22 @@ pub async fn serve(cfg: config::AppConfig, shutdown: CancellationToken) -> AppRe
     }
 }
 
-pub(crate) mod attended_recovery;
+/// P4 开关口径（蓝图 §5「P4 开关口径声明」）：进程内 legacy attended 执行面已随 P4
+/// 退役，`native_kernel_enabled=false` 在 P4+ 二进制上无进程内回退目标——装配段显式
+/// 拒绝启动并给出可操作错误。回退 legacy 行为的唯一方式 = **回滚部署 P3 及更早版本
+/// 的二进制**（其配套配置 `native_kernel_enabled=false` 在旧二进制上语义不变）。
+pub(crate) fn ensure_native_kernel_enabled(cfg: &config::AppConfig) -> AppResult<()> {
+    if !cfg.ha.native_kernel_enabled {
+        return Err(util::AppError::Invalid(
+            "[ha] native_kernel_enabled=false：P4 起进程内 legacy attended 执行面已退役，\
+             本二进制无 legacy 回退路径。如需 legacy 行为，请回滚部署 P3 及更早版本的二进制\
+             （配置语义随旧二进制不变）；在本二进制上请移除该开关或显式置 true。"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 pub mod board_dispatch;
 #[cfg(feature = "cluster")]
 pub mod cluster_setup;
@@ -128,16 +144,16 @@ async fn serve_solo(
             e.message
         )));
     }
-    let leases: Arc<dyn agent::SessionLease> =
-        Arc::new(agent::StoreSessionLease::new(Arc::new(lease_store)));
+    let lease_store_for_write_lock: Option<Arc<dyn adk_core::LeaseStore>> =
+        Some(Arc::new(lease_store));
     // ⑦⑧ 域服务装配段（两分支共用，Task 11 防漂移）
-    let mut ds = build_domain_services(
+    let ds = build_domain_services(
         &cfg,
         Arc::clone(&db),
         cache.clone(),
         pubsub,
         storage,
-        leases,
+        lease_store_for_write_lock,
         shutdown.clone(),
     )
     .await?;
@@ -175,33 +191,9 @@ async fn serve_solo(
         subagent_assembly.as_ref().map(|a| a.runtime()),
     );
 
-    // attended 恢复 worker spawn（HA H2）：backlog 交接 + 空闲轮询双源 claim
-    // `attended` 队列——节点宕机残留 run 在本节点 checkpoint 续跑（solo 同形态：
-    // 同进程崩溃重启后自愈）。session_router=None（solo 无 sticky 路由面）。
-    // leases 与 run 侧同一桥接实例（DomainServices 携出——防重入门闩单实例约束，
-    // 评审 M-1）。
-    if let Some((durable, backlog)) = ds.attended.take() {
-        attended_recovery::spawn(
-            attended_recovery::RecoveryDeps {
-                agent: Arc::clone(&ds.agent),
-                durable,
-                leases: Arc::clone(&ds.leases),
-                // guard 残留等待上限基数（B-1 持有等待：wait_cap = 本值 + 60s）
-                guard_ttl: std::time::Duration::from_secs(cfg.ha.session_lease_ttl_secs),
-                poll_interval: std::time::Duration::from_millis(cfg.ha.attended_poll_interval_ms),
-                registry: Arc::clone(&state.runs),
-                bus: ds.bus.clone(),
-                db: Arc::clone(&db),
-                // R3 EXHAUST sweep 补终态行写面（与在线 run 同一实例）
-                transcript: state.transcript.clone(),
-                // solo 无 sticky 路由面（字段随 cluster feature 门控）
-                #[cfg(feature = "cluster")]
-                session_router: None,
-            },
-            backlog,
-            shutdown.clone(),
-        );
-    }
+    // P4：attended 恢复 worker（HA H2 三回路）已随 legacy 执行面退役——native
+    // DurableWorker 自带过期租约再认领恢复；EXHAUST 终态对账由 native reconcile
+    // 循环（spawn_native_reconcile_loop）承接。
 
     let app = http_api::build_router(state.clone());
     // ⑨ 监听（127.0.0.1:0 = 随机端口，桌面内嵌模式）
@@ -215,12 +207,9 @@ async fn serve_solo(
     // ⑩ 服务循环 + §5.2 优雅关停（solo 语境的四步；cluster 专属步在第 6 份计划挂载）
     let run_shutdown = shutdown.clone();
     let task = tokio::spawn(async move {
-        // §5.2 第 1 步前置于 shutdown future 内（审查 I-1）：信号到达 → 先向全部活跃
-        // 会话发取消（此刻 RunRegistry 仍持有活跃 run）→ shutdown future 完成，axum
-        // 才开始排空存量连接。原实现把取消排在 serve_task.await 之后——axum graceful
-        // 等全部连接关闭（SSE 长连接只能等自然结束），彼时注册表已随 run 收尾清空，
-        // 遍历恒空集，取消不可达（死代码）
-        let state_for_cancel = state.clone();
+        // P4：活跃 run 取消广播已随 RunRegistry/AgentService::cancel 退役——在途
+        // native run 由框架 worker 优雅停机（run_timeout 上界）与租约过期接管收敛，
+        // 排空窗口仅受 DRAIN_TIMEOUT 约束。
         let run_shutdown_select = run_shutdown.clone();
         // serve 进独立任务（JoinHandle: Unpin——axum 0.8 的 WithGracefulShutdown 只实现
         // IntoFuture 不满足 select/timeout 的 Future 约束，spawn 壳统一成 Future 面）
@@ -228,20 +217,6 @@ async fn serve_solo(
             axum::serve(listener, app.into_make_service())
                 .with_graceful_shutdown(async move {
                     run_shutdown.cancelled().await;
-                    cancel_active_sessions(&state_for_cancel.runs, |sid: uuid::Uuid| {
-                        let agent = state_for_cancel.agent.clone();
-                        Box::pin(async move {
-                            if let Some(agent) = agent {
-                                // tenant/owner 以 nil 占位：契约 A 的 cancel 寻址仅消费
-                                // session_id（runtime 表键），tenant/owner 形参 V1 未参与
-                                // 取消判定；未完成 run 由 agent 写 run_interrupted 中断标记
-                                let _ = agent
-                                    .cancel(uuid::Uuid::nil(), uuid::Uuid::nil(), sid)
-                                    .await;
-                            }
-                        })
-                    })
-                    .await;
                 })
                 .await
         });
@@ -313,7 +288,9 @@ pub(crate) struct DomainServices {
     /// 组织管理服务（租户 / 团队 / 成员 / 角色）：http-api 解析归属团队、管理面写入经此。
     pub tenant_team: Arc<authz::TenantTeamService>,
     pub sessions: Arc<session::SessionService>,
-    pub agent: Arc<agent::AgentService>,
+    /// 依赖注入面（P4 起 `AgentService` 已随 legacy 执行面退役——board 装配等
+    /// 消费方经此取 AgentDeps 字段）。
+    pub agent_deps: Arc<agent::AgentDeps>,
     pub approval_gate: Arc<approval::ApprovalGateImpl>,
     /// scheduler 触发层（二期 P2）：cfg.scheduler.enabled 时装配（独立文件
     /// adk-runs.db——与 runs 表同库，migrate 表名空间独立）
@@ -334,10 +311,6 @@ pub(crate) struct DomainServices {
     /// （attended 链 run 装配段读槽），assemble_subagent_for_serve 在 run store
     /// 连接后一次性 set——kill switch（enabled=false）槽恒空 = 全链零注入。
     pub subagent_slot: Arc<agent::SubagentSlot>,
-    /// attended 恢复面（HA H2）：镜像面 + backlog 交接通道（serve 两分支在 http
-    /// state 构造后 spawn 恢复 worker；None = run store 构造失败 fail-open 降级，
-    /// 恢复面关闭）。
-    pub attended: Option<(Arc<agent::AttendedDurable>, agent::BacklogRx)>,
     /// 审计写入实现（登记项 1 装配面，audit feature）：域装配段构造一次，三个消费方
     /// 共享同一实例（http 中间件 audit / audit_query 检索 / shell standing 放行审计
     /// ——单实例多消费，审查 M-2 口径）。具体类型（非 dyn）持有以支持双 trait coerce
@@ -361,25 +334,21 @@ pub(crate) struct DomainServices {
     pub skill_svc: Option<Arc<skill::SkillAdminService>>,
     /// 插件管理域服务（上传安装/启停/卸载级联；内部按 skill/mcp 装配挂点联动）。
     pub plugin_svc: Arc<plugin::PluginService>,
-    /// 会话互斥租约桥（HA H2）：与 AgentDeps.leases 同一实例的共享句柄——attended
-    /// 恢复 worker 的 is_held 预检与 resume acquire 复用同一互斥出口（防重入门闩
-    /// 单实例约束，评审 M-1）。
-    pub leases: Arc<dyn agent::SessionLease>,
-    /// 原生多节点执行内核运行时（`[ha] native_kernel_enabled=false` 恒 None）。
+    /// 原生多节点执行内核运行时（`[ha] native_kernel_enabled=false` 恒 None——
+    /// 仅测试形态；生产 serve 入口对显式 false 拒绝启动）。
     pub native: Option<Arc<agent::native_kernel::NativeRuntime>>,
 }
 
-/// ⑦ 域服务装配（agent/auth 恒开链；原 serve ⑦ 段原样移入）。`leases` 参数注入
-/// run 互斥租约实现（lease_store 由调用方构造并自持——solo 传 StoreSessionLease
-/// （owner=发起用户 UUID），cluster 传 NodeScopedSessionLease（owner=节点 UUID，
-/// 硬要求② owner 口径统一）并复用同一实例给 SessionRouter：同 key 同互斥出口）。
+/// ⑦ 域服务装配（agent/auth 恒开链；原 serve ⑦ 段原样移入）。`lease_store_for_write_lock`
+/// 注入 native 会话写短锁（`native-tx-write:{id}`）的底层框架 `LeaseStore`——solo/cluster
+/// 同为共享 store（P4 起 owner 域装饰器与 guard 桥已随 legacy 执行面/SessionRouter 退役）。
 pub(crate) async fn build_domain_services(
     cfg: &config::AppConfig,
     db: Arc<db_core::Database>,
     cache: Arc<dyn kv_core::Cache<String, String>>,
     pubsub: Arc<dyn kv_core::PubSub>,
     storage: storage::ObjectStorage,
-    leases: Arc<dyn agent::SessionLease>,
+    lease_store_for_write_lock: Option<Arc<dyn adk_core::LeaseStore>>,
     shutdown: CancellationToken,
 ) -> AppResult<DomainServices> {
     let key: Arc<dyn util_crypto::KeyProvider> = Arc::new(util_crypto::EnvKeyProvider);
@@ -640,46 +609,18 @@ pub(crate) async fn build_domain_services(
     // 缺省）；enabled=true 按 backend 构造 Sqlite/Postgres 记忆服务并推送 schema
     // （V1 纯关键词零 EmbeddingProvider——PG 侧 tsvector 回落，建表需 pgvector 扩展）
     let memory_backend = agent::build_memory_service(cfg.profile, &cfg.memory).await?;
-    // attended durable 镜像面（HA H2）：与 goal 域共用 run-store profile 分派
-    //（solo 独立文件 adk-runs.db / cluster 共享库——两域队列命名空间隔离：
-    // attended 走 `attended` 队列，goal/无人值守走 `tasks`）。构造失败 fail-open
-    // 降级 None（warn 不阻断 serve——持久化缺席 = run 行为退化为纯内存簿记）；
-    // backlog 交接通道经 DomainServices 携出（恢复 worker spawn 消费）。
-    let (attended_durable, attended_backlog) = match connect_run_store_for_profile(cfg).await {
-        Ok(store) => {
-            let (durable, rx) = agent::AttendedDurable::new(
-                store,
-                format!("attended-{}", uuid::Uuid::now_v7()),
-                std::time::Duration::from_secs(cfg.ha.attended_lease_ttl_secs),
-            );
-            (Some(std::sync::Arc::new(durable)), Some(rx))
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "attended run store 连接失败（降级内存簿记，恢复面关闭）");
-            (None, None)
-        }
-    };
-    // 会话互斥租约桥共享句柄（HA H2）：DomainServices 携出——恢复 worker 复用
-    // 同一实例（AgentDeps 持有的另一 Arc 同源，评审 M-1 单实例约束）
-    let leases_shared = Arc::clone(&leases);
-    // agent 能力（恒开）：完整 AgentDeps（契约 B 十字段）
-    // 原生内核（P1）：仅在 `[ha] native_kernel_enabled` 为真时连接并迁移原生 stores（关时零迁移零连接）。
-    // 与 legacy `AgentService::run` 共用同一把会话 guard 锁域：legacy 侧反向 cross guard 在此先注入。
+    // agent 依赖注入面（恒开）：完整 AgentDeps。
+    // P4：legacy attended 镜像面/跨链 cross guard 已退役——执行互斥唯一事实源是
+    // `adk_runs` 的 `concurrency_key` + 租约 epoch fencing。
+    // 原生内核（P1 起）：仅在 `[ha] native_kernel_enabled` 为真时连接并迁移原生 stores
+    //（P4 起生产 serve 入口对显式 false 拒绝启动，此处 None 仅测试形态）。
     let native_stores_opt: Option<Arc<agent::native_kernel::NativeStores>> =
         if cfg.ha.native_kernel_enabled {
             Some(crate::native_setup::connect_native_stores_for_profile(cfg, None).await?)
         } else {
             None
         };
-    let native_cross_guard_opt: Option<Arc<dyn agent::deps::SessionStartCrossGuard>> =
-        native_stores_opt.as_ref().map(|st| {
-            let q = agent::native_kernel::NativeKernelConfig::from(&cfg.ha).queue;
-            Arc::new(agent::native_kernel::NativeLegacyCrossGuard::new(
-                st.inner_runs.clone(),
-                q,
-            )) as Arc<dyn agent::deps::SessionStartCrossGuard>
-        });
-    let agent = Arc::new(agent::AgentService::new(agent::AgentDeps {
+    let agent_deps = Arc::new(agent::AgentDeps {
         db: db.as_ref().clone(),
         transcript: Arc::new(transcript::TranscriptStore::new(
             db.as_ref().clone(),
@@ -701,11 +642,10 @@ pub(crate) async fn build_domain_services(
             util_redact::Redactor::new(),
         )),
         approvals: Some(approval_gate.clone() as Arc<dyn tools::ApprovalStore>),
-        leases,
-        native_cross_guard: native_cross_guard_opt,
-        approval_timeout: std::time::Duration::from_secs(120), // 会话互斥租约 TTL（HA H1-b）：[ha].session_lease_ttl_secs 注入（缺省 600s
-        // = 历史行为；集群部署可调快缩短接管检测窗口）
-        lease_ttl: std::time::Duration::from_secs(cfg.ha.session_lease_ttl_secs),
+        // native 会话写短锁（`native-tx-write:{id}`）：owner 统一口径的租约桥直取底层
+        // store（P4 起 guard 桥退役；cluster 分支传节点域装饰器的同一底层实例）
+        lease_store: lease_store_for_write_lock,
+        approval_timeout: std::time::Duration::from_secs(120),
         // 动态窗口槽 clone 共享（goal 生产 runner 工厂经 DomainServices 同槽写入）
         window_slot: Some(window_slot.clone()),
         // board 域（二期 P4）：cfg.board.enabled 总开关——开则板工具/run 前注入全启
@@ -723,10 +663,6 @@ pub(crate) async fn build_domain_services(
         // 记忆后端（[memory] 域）：装配段构造（enabled=false=None 零泄漏缺省）——
         // assemble 段每 run 经 MemoryServiceAdapter 绑定租户/属主身份挂入 Runner
         memory: memory_backend,
-        // attended durable 镜像面（HA H2）：装配段构造（构造失败 None fail-open
-        // 降级）——在线 run 经 begin/claim/heartbeat/finish 镜像活跃状态，节点宕机
-        // 由恢复 worker checkpoint 续跑
-        attended_runs: attended_durable.clone(),
         // 治理审计挂点（对账裁定项二）：attended 每轮 RunConfig.audit 接入框架
         // AuditTrail——governed path 自动记录工具/审批决定落 audit_logs 表；
         // feature 关闭时 None（审计旁路）
@@ -734,7 +670,7 @@ pub(crate) async fn build_domain_services(
         audit: Some(adk_audit_trail.clone()),
         #[cfg(not(feature = "audit"))]
         audit: None,
-    }));
+    });
     // board pending 清理（二期 P4）：每小时清 7 天前已消费通知。幂等无害，
     // 多实例并发安全（各实例独立跑，DELETE 幂等），不进 Leader singleton 清单
     if cfg.board.enabled {
@@ -794,7 +730,7 @@ pub(crate) async fn build_domain_services(
             crate::native_setup::build_native_runtime_from_stores(
                 cfg,
                 &bus,
-                agent.deps().clone(),
+                agent_deps.clone(),
                 stores,
                 shutdown.clone(),
             )
@@ -832,7 +768,7 @@ pub(crate) async fn build_domain_services(
         authz,
         tenant_team,
         sessions,
-        agent,
+        agent_deps,
         approval_gate,
         schedules,
         key,
@@ -846,13 +782,6 @@ pub(crate) async fn build_domain_services(
         window_slot,
         // 子代理宿主装配槽（Task 5）：assemble_subagent_for_serve 一次性 set
         subagent_slot,
-        // attended 恢复面（HA H2）：镜像面 + backlog 交接（serve 分支 spawn 消费）
-        attended: match (attended_durable, attended_backlog) {
-            (Some(durable), Some(backlog)) => Some((durable, backlog)),
-            _ => None,
-        },
-        // 会话互斥租约桥共享句柄（HA H2）：恢复 worker 复用同一互斥出口
-        leases: leases_shared,
         native: native_rt,
         #[cfg(feature = "mcp")]
         mcp_svc,
@@ -968,7 +897,6 @@ pub(crate) fn assemble_http_state(
         // Inner.transcript 独立构造（TranscriptStore 不可 Clone，同上惯例）
         transcript: transcript::TranscriptStore::new(db.as_ref().clone(), ds.storage.clone()),
         key: ds.key.clone(),
-        agent: Some(ds.agent.clone()),
         native_kernel: ds.native.clone(),
         approval: Some(ds.approval_gate.clone()),
         #[cfg(feature = "mcp")]
@@ -1022,7 +950,6 @@ pub(crate) fn assemble_http_state(
         allowed_origins: resolve_allowed_origins(),
         // Arc 共享（HA H2）：attended 恢复 worker 复用同一登记面（run_status/
         // 关停取消面感知接管续跑中的 run）
-        runs: std::sync::Arc::new(http_api::routes::RunRegistry::default()),
     };
     http_api::AppState::from_inner(inner)
 }
@@ -1037,21 +964,8 @@ fn listen_host_exact(listen: &str) -> Option<&str> {
 /// §5.2 排空超时兜底（审查 I-1）：SSE 长连接只能等自然结束，超时即放弃排空强退。
 const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// §5.2 第 1 步排空截止窗口（审查 I-1 提取）：遍历 run 注册表的活跃会话逐一执行取消
-/// 动作，返回触达会话数。取消执行端参数化——生产装配传 AgentService::cancel 桥（serve
-/// ⑩ 段），测试注入观测面直调断言取消可达。cluster 分支经同款转发（cancel_cluster_
-/// active_sessions）保持单一实现。
-pub(crate) async fn cancel_active_sessions(
-    runs: &http_api::routes::RunRegistry,
-    cancel: impl Fn(uuid::Uuid) -> futures::future::BoxFuture<'static, ()>,
-) -> usize {
-    let mut n = 0usize;
-    for sid in runs.active_sessions() {
-        cancel(sid).await;
-        n += 1;
-    }
-    n
-}
+// P4：cancel_active_sessions（RunRegistry 活跃广播）已随注册表与 AgentService::cancel
+// 退役——在途 native run 由框架 worker 优雅停机 + 租约过期接管收敛。
 
 // ---------------------------------------------------------------------------
 // goal 无人值守装配段（Task 9）：run store 工厂 + GoalLifecycle + worker spawn +
@@ -1414,21 +1328,19 @@ impl subagent::SubagentEventSink for BusSubagentSink {
     }
 }
 
-/// steering 聚合实现（Task 5，[`subagent::SessionSteerer`] 的装配面）：臂 1 无人
-/// 值守活跃桥（[`subagent::SteerRegistry`]——goal worker RAII 注册的 Runner 直注）
-/// → 臂 2 attended 活跃轮（`AgentService::steer`；`RunNotActive`（4101）视为
-/// NoActiveRun）→ 均 miss 返回 NoActiveRun（host/notice 侧统一 Queued 兜底，
-/// deviations ⑦）。两臂作用域互斥（无人值守轮不占 attended runtime、反之亦然），
-/// 臂序仅影响可观测路径。身份三元组透传（launch.parent——app=租户 UUID 串）。
+/// steering 聚合实现（Task 5，[`subagent::SessionSteerer`] 的装配面；P4 起 attended
+/// 活跃轮臂已随 `AgentService` 退役——无人值守活跃桥（[`subagent::SteerRegistry`]，
+/// goal worker RAII 注册的 Runner 直注）是唯一活跃注入面，miss 统一 NoActiveRun
+///（host/notice 侧 Queued 兜底，deviations ⑦）。身份三元组透传（launch.parent——
+/// app=租户 UUID 串）。
 pub struct CompositeSteerer {
     registry: Arc<subagent::SteerRegistry>,
-    agent: Arc<agent::AgentService>,
 }
 
 impl CompositeSteerer {
     /// 装配构造（registry 与 goal worker 活跃钩子共用同一实例——写读同桥）。
-    pub fn new(registry: Arc<subagent::SteerRegistry>, agent: Arc<agent::AgentService>) -> Self {
-        Self { registry, agent }
+    pub fn new(registry: Arc<subagent::SteerRegistry>) -> Self {
+        Self { registry }
     }
 }
 
@@ -1441,34 +1353,9 @@ impl subagent::SessionSteerer for CompositeSteerer {
         session_id: &str,
         message: &str,
     ) -> subagent::SteerAttempt {
-        // 臂 1：无人值守活跃桥（Delivered/Rejected 透传——仅 NoActiveRun 落臂 2）
-        let bridged = self
-            .registry
+        self.registry
             .steer(app_name, user_id, session_id, message)
-            .await;
-        if !matches!(bridged, subagent::SteerAttempt::NoActiveRun) {
-            return bridged;
-        }
-        // 臂 2：attended 活跃轮（AgentService::steer——身份须为业务库 UUID 三元组，
-        // 非法串按 Rejected 留痕；RunNotActive 即无活跃 attended 轮）
-        let (Ok(tenant), Ok(owner), Ok(session)) = (
-            uuid::Uuid::parse_str(app_name),
-            uuid::Uuid::parse_str(user_id),
-            uuid::Uuid::parse_str(session_id),
-        ) else {
-            return subagent::SteerAttempt::Rejected(format!(
-                "steer 身份非业务 UUID 三元组：{app_name}/{user_id}/{session_id}"
-            ));
-        };
-        match self
-            .agent
-            .steer(tenant, owner, session, message.to_string())
             .await
-        {
-            Ok(steer_id) => subagent::SteerAttempt::Delivered { steer_id },
-            Err(util::AppError::RunNotActive(_)) => subagent::SteerAttempt::NoActiveRun,
-            Err(error) => subagent::SteerAttempt::Rejected(error.to_string()),
-        }
     }
 }
 
@@ -2221,7 +2108,7 @@ pub(crate) async fn assemble_subagent_for_serve(
     ));
     let registry = Arc::new(subagent::SteerRegistry::new());
     let steerer: Arc<dyn subagent::SessionSteerer> =
-        Arc::new(CompositeSteerer::new(registry.clone(), ds.agent.clone()));
+        Arc::new(CompositeSteerer::new(registry.clone()));
     // run store：infra 缺口 fail-fast（缺口则子 run enqueue 死链——与 goal 装配
     // 同口径；SubagentAssembly.runs 携出供 goal 装配共享）
     let runs = connect_run_store_for_profile(cfg).await?;
@@ -2349,8 +2236,7 @@ pub(crate) async fn assemble_goal_for_serve(
         shutdown,
     )
     .await?;
-    if let (Some(assembly), Some(board_store)) = (assembly.as_ref(), ds.agent.deps().board.as_ref())
-    {
+    if let (Some(assembly), Some(board_store)) = (assembly.as_ref(), ds.agent_deps.board.as_ref()) {
         let dispatcher = Arc::new(board_dispatch::BoardDispatcher::new(
             runs,
             ds.bus.clone(),
@@ -4302,57 +4188,11 @@ mod gating_tests;
 mod tests {
     use super::{
         BusRunEventForwarder, BusSubagentSink, SubagentProgressPush, build_schedule_store,
-        cancel_active_sessions,
     };
-    use adk_session::SessionService as _;
     use goal::RunEventForwarder as _;
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
-    /// 注册表占坑两个会话 → 直调 cancel_active_sessions（观测面收集触达会话）→
-    /// 断言每个占坑会话都进入取消窗口。原实现把取消排在 serve_task.await 之后，
-    /// 彼时注册表已清空、遍历恒空集（死代码）；提取函数是信号到达窗口（shutdown
-    /// future 内、axum 排空之前）的执行体，单测直调断言取消可达。
-    #[tokio::test]
-    async fn cancel_active_sessions_reaches_every_registered_session() {
-        let runs = http_api::routes::RunRegistry::default();
-        let s1 = uuid::Uuid::now_v7();
-        let s2 = uuid::Uuid::now_v7();
-        runs.register_or_fail(s1, uuid::Uuid::now_v7())
-            .ok()
-            .unwrap_or_else(|| panic!("占坑 s1 失败"));
-        runs.register_or_fail(s2, uuid::Uuid::now_v7())
-            .ok()
-            .unwrap_or_else(|| panic!("占坑 s2 失败"));
-        let observed: std::sync::Arc<std::sync::Mutex<Vec<uuid::Uuid>>> = Default::default();
-        let record = observed.clone();
-        let n = cancel_active_sessions(&runs, move |sid: uuid::Uuid| {
-            let record = record.clone();
-            Box::pin(async move {
-                if let Ok(mut g) = record.lock() {
-                    g.push(sid);
-                }
-            })
-        })
-        .await;
-        assert_eq!(n, 2, "两个占坑会话全部进入取消窗口");
-        let hits = observed.lock().map(|g| g.clone()).unwrap_or_default();
-        assert!(
-            hits.contains(&s1) && hits.contains(&s2),
-            "每个占坑会话都被取消触达，取消窗口不可跳过"
-        );
-    }
-
-    /// 空注册表：零触达即零遍历（关停窗口无活跃 run 时为无害空转）。
-    #[tokio::test]
-    async fn cancel_active_sessions_no_active_run_is_noop() {
-        let runs = http_api::routes::RunRegistry::default();
-        let n = cancel_active_sessions(&runs, |_| Box::pin(async {})).await;
-        assert_eq!(n, 0, "无活跃 run 时取消窗口空转");
-    }
-
-    /// Task 4.5：装配不再依赖默认租户——空库（零租户行）上 build_domain_services
-    /// 正常完成且不产生租户行（V1 时代 default_tenant = tenants 首行 + new_v4
-    /// 兜底，装配即自建默认租户）。
+    /// serve 装配段空库烟测：装配不产生租户行（默认租户依赖清零）、审批门单实例在位。
     #[tokio::test]
     async fn serve_has_no_default_tenant_dependency() {
         // EnvKeyProvider 读 ADK_MASTER_KEY（JwtIssuer 构造需要；serve_test 同款口径）
@@ -4372,9 +4212,6 @@ mod tests {
         let pubsub: Arc<dyn kv_core::PubSub> = Arc::new(kv_memory::MemoryPubSub::new(64));
         let storage = storage::ObjectStorage::new(&config::StorageSection::default())
             .unwrap_or_else(|e| panic!("存储构造失败：{e}"));
-        let leases: Arc<dyn agent::SessionLease> = Arc::new(agent::StoreSessionLease::new(
-            Arc::new(adk_core::InMemoryLeaseStore::new()),
-        ));
         let shutdown = tokio_util::sync::CancellationToken::new();
         let ds = crate::build_domain_services(
             &cfg,
@@ -4382,7 +4219,7 @@ mod tests {
             cache.clone(),
             pubsub.clone(),
             storage,
-            leases,
+            Some(Arc::new(adk_core::InMemoryLeaseStore::new())),
             shutdown.clone(),
         )
         .await
@@ -4396,6 +4233,31 @@ mod tests {
         // 产出面抽查：审批门单实例在位（同 V1 装配产出）；主动取消收尾
         let _ = ds.approval_gate;
         shutdown.cancel();
+    }
+
+    /// P4 开关口径（逃生口 = 回滚部署旧二进制）：`native_kernel_enabled=false` 在
+    /// serve 入口必须显式拒绝启动（进程内无 legacy 执行面可回退），错误文案给出
+    /// 可操作指引；默认配置（true）恒放行。
+    #[test]
+    fn serve_refuses_explicit_native_kernel_disabled() {
+        let mut cfg = config::AppConfig::default();
+        assert!(
+            crate::ensure_native_kernel_enabled(&cfg).is_ok(),
+            "默认配置（enabled=true）必须放行"
+        );
+        cfg.ha.native_kernel_enabled = false;
+        let err = crate::ensure_native_kernel_enabled(&cfg)
+            .err()
+            .unwrap_or_else(|| panic!("显式 false 必须拒绝启动"));
+        match err {
+            util::AppError::Invalid(msg) => {
+                assert!(
+                    msg.contains("native_kernel_enabled") && msg.contains("P3"),
+                    "错误文案必须指明开关与回滚指引：{msg}"
+                );
+            }
+            other => panic!("拒绝必须归 Invalid（参数错误），实际：{other:?}"),
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -5739,830 +5601,6 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // 审批恢复轮全链回归（真机流程测试缺陷"恢复轮平台事件断链"的锁定面）：
-    // shell Ask 挂起 → decide_by_call 回填 → resume run 消费决定 → 恢复轮产出
-    // （tool_result/模型回复/run_finished）落 transcript 平台面。生产装配同构
-    // （ApprovalFilterToolset + AgentService），SSE 与 transcript 双面断言——
-    // 防线目标：恢复轮重派不得二次停靠（决定未消费形态），产出不得缺落库。
-    // -------------------------------------------------------------------------
-
-    static RESUME_MOCK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    /// resume run 的 SSE 收集器（run 同步执行完再断言，无时序窗口）。
-    #[derive(Clone, Default)]
-    struct ResumeSink(Arc<std::sync::Mutex<Vec<wire::SseEvent>>>);
-
-    #[async_trait::async_trait]
-    impl agent::EventSink for ResumeSink {
-        async fn send(&mut self, ev: wire::SseEvent) -> util::AppResult<()> {
-            if let Ok(mut g) = self.0.lock() {
-                g.push(ev);
-            }
-            Ok(())
-        }
-    }
-
-    /// 全链回归：ApprovalFilterToolset 包装的 shell（SpyTool 内部工具）经 AgentService
-    /// 跑挂起 → 回填 → 恢复两轮。断言恢复轮消费决定（tool_call_finished + run_finished
-    /// + 内部工具真实执行）且 transcript 追加恢复轮事件（真机断链形态：重派后二次
-    /// 停靠/产出不落平台面——任一回归即在此暴露）。
-    #[tokio::test]
-    async fn shell_approve_resume_appends_recovery_transcript() {
-        let _mock_guard = RESUME_MOCK_LOCK.lock().await;
-        let tenant = uuid::Uuid::now_v7();
-        let owner = uuid::Uuid::now_v7();
-        let session = uuid::Uuid::now_v7();
-        let (gate, db) = ask_gate(tenant).await;
-        // MockLlm：run1 = shell("cd") 调用；run2 = 最终回复（恢复轮模型接续）
-        let resp2 =
-            adk_core::LlmResponse::new(adk_core::Content::new("model").with_text("目录已切换"));
-        let mut resp2 = resp2;
-        resp2.turn_complete = true;
-        llm::test_support::install_default(Arc::new(llm::test_support::MockLlm::new(
-            "mock-shell",
-            vec![
-                vec![adk_core::LlmResponse {
-                    content: Some(adk_core::Content {
-                        role: "model".into(),
-                        parts: vec![adk_core::Part::FunctionCall {
-                            name: "shell".into(),
-                            args: serde_json::json!({ "command": "cd" }),
-                            id: Some("call-resume-1".into()),
-                            thought_signature: None,
-                        }],
-                    }),
-                    turn_complete: false,
-                    ..adk_core::LlmResponse::default()
-                }],
-                vec![resp2],
-            ],
-        )));
-
-        // seed：transcript.append 与 runner 身份定位依赖租户/用户/会话/模型行
-        db_entities::tenants::ActiveModel {
-            id: sea_orm::Set(tenant),
-            created_by: sea_orm::Set(None),
-            name: sea_orm::Set("探针租户".into()),
-            brand_ref: sea_orm::Set(None),
-            created_at: sea_orm::Set(chrono::Utc::now()),
-
-            status: sea_orm::Set(1),
-        }
-        .insert(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("seed tenants 失败：{e}"));
-        db_entities::users::ActiveModel {
-            id: sea_orm::Set(owner),
-            username: sea_orm::Set(Some("probe".into())),
-            password_hash: sea_orm::Set("test-only".into()),
-            display_name: sea_orm::Set("探针".into()),
-            is_platform_admin: sea_orm::Set(true),
-            created_at: sea_orm::Set(chrono::Utc::now()),
-            disabled_at: sea_orm::Set(None),
-        }
-        .insert(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("seed users 失败：{e}"));
-
-        let root =
-            std::env::temp_dir().join(format!("adk-resume-{}", uuid::Uuid::now_v7().simple()));
-        std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("临时目录失败：{e}"));
-        let storage_cfg = config::StorageSection {
-            backend: "local".into(),
-            endpoint: root.display().to_string(),
-            bucket: String::new(),
-        };
-        let mk_store = || {
-            storage::ObjectStorage::new(&storage_cfg)
-                .unwrap_or_else(|e| panic!("对象存储失败：{e}"))
-        };
-        let transcript = Arc::new(transcript::TranscriptStore::new(db.clone(), mk_store()));
-        let sessions = Arc::new(session_store::DbSessionService::new(
-            db.clone(),
-            transcript::TranscriptStore::new(db.clone(), mk_store()),
-        ));
-        // 会话自组织基座迁移起归属团队：sessions.create 的 fallback_team 需要
-        // 租户已有 teams 行——先补默认团队。
-        let team = uuid::Uuid::now_v7();
-        db_entities::teams::ActiveModel {
-            id: sea_orm::Set(team),
-            tenant_id: sea_orm::Set(tenant),
-            name: sea_orm::Set("默认团队".into()),
-            created_by: sea_orm::Set(owner),
-            created_at: sea_orm::Set(chrono::Utc::now()),
-            archived_at: sea_orm::Set(None),
-        }
-        .insert(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("seed teams 失败：{e}"));
-        // 供应商行（providerId 必选语义——子会话链 state 必带绑定键）
-        let provider = uuid::Uuid::now_v7();
-        db_entities::llm_providers::ActiveModel {
-            id: sea_orm::Set(provider),
-            tenant_id: sea_orm::Set(tenant),
-            team_id: sea_orm::Set(team),
-            name: sea_orm::Set("resume-provider".into()),
-            protocol: sea_orm::Set(1),
-            base_url: sea_orm::Set("https://example.invalid/v1".into()),
-            api_key_enc: sea_orm::Set(None),
-            key_suffix: sea_orm::Set(None),
-            enabled: sea_orm::Set(true),
-            owner_user_id: sea_orm::Set(owner),
-            visibility: sea_orm::Set(db_entities::sessions::VISIBILITY_TEAM),
-        }
-        .insert(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("seed provider 失败：{e}"));
-        sessions
-            .create(adk_session::CreateRequest {
-                app_name: tenant.to_string(),
-                user_id: owner.to_string(),
-                session_id: Some(session.to_string()),
-                state: std::collections::HashMap::from([(
-                    session_store::PROVIDER_STATE_KEY.to_string(),
-                    serde_json::json!(provider.to_string()),
-                )]),
-            })
-            .await
-            .unwrap_or_else(|e| panic!("session 创建失败：{e}"));
-
-        // 模型解析面：test-support 覆盖点优先返回已装 MockLlm——Resolver 需要一条
-        // 可解析的模型行（DbModelSource 全租户三级解析，seed 默认模型即可）
-        let provider_id = uuid::Uuid::now_v7();
-        let model_id = uuid::Uuid::now_v7();
-        // 供应商行自组织基座迁移起挂团队（team_id/owner_user_id NOT NULL FK）——
-        // 复用上方默认团队，可见性团队共享。
-        let sealed = util_crypto::envelope::seal(
-            &[7u8; 32],
-            b"sk-probe",
-            &llm::api_key_aad(tenant, provider_id),
-        )
-        .unwrap_or_else(|e| panic!("api_key 信封加密失败：{e}"));
-        db_entities::llm_providers::ActiveModel {
-            id: sea_orm::Set(provider_id),
-            tenant_id: sea_orm::Set(tenant),
-            name: sea_orm::Set("probe-provider".into()),
-            protocol: sea_orm::Set(1),
-            base_url: sea_orm::Set("http://127.0.0.1:1".into()),
-            api_key_enc: sea_orm::Set(Some(sealed)),
-            key_suffix: sea_orm::Set(None),
-            enabled: sea_orm::Set(true),
-            team_id: sea_orm::Set(team),
-            visibility: sea_orm::Set(db_entities::sessions::VISIBILITY_TEAM),
-            owner_user_id: sea_orm::Set(owner),
-        }
-        .insert(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("seed llm_providers 失败：{e}"));
-        db_entities::llm_models::ActiveModel {
-            id: sea_orm::Set(model_id),
-            tenant_id: sea_orm::Set(tenant),
-            provider_id: sea_orm::Set(provider_id),
-            model_key: sea_orm::Set("probe-model".into()),
-            display_name: sea_orm::Set("探针模型".into()),
-            capabilities: sea_orm::Set(Some(serde_json::json!({
-                "context_window": 128_000u64,
-                "thinking": false,
-                "vision": false,
-                "max_output": 4096u64,
-            }))),
-            default_chat_model_id: sea_orm::Set(Some(model_id)),
-        }
-        .insert(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("seed llm_models 失败：{e}"));
-
-        // 工具集：SpyTool(name=shell) 经 ApprovalFilterToolset 包装（生产装配同构）
-        let inner = SpyTool::new();
-        let mut registry = tools::ToolRegistry::new();
-        registry.register(inner.clone() as Arc<dyn adk_core::Tool>);
-        let approvals: Arc<dyn tools::ApprovalStore> = gate.clone();
-        let approvals_for_ask = approvals.clone();
-        // SpyTool 响应形态无 ask_user 语义，本探针只走 shell；等待表桥接面由
-        // AgentDeps.approvals 装配（生产同构）
-        let _ = approvals_for_ask;
-        let toolset = super::ApprovalFilterToolset {
-            name: "probe-builtin",
-            inner: Arc::new(registry),
-            gate: gate.clone(),
-        };
-
-        let deps = agent::AgentDeps {
-            db: db.clone(),
-            transcript,
-            sessions,
-            resolver: Arc::new(llm::ModelResolver::new(Arc::new(llm::DbModelSource::new(
-                db.clone(),
-                Arc::new(FixedProbeKey),
-            )))),
-            tools: Arc::new(agent::StaticToolset::new(
-                Arc::new(toolset) as Arc<dyn adk_core::Toolset>
-            )),
-            attachments: Arc::new(attachments::AttachmentNormalizer::new(
-                attachments::NormalizeConfig::default(),
-            )),
-            governor: Arc::new(tools::OutputGovernor::new(
-                64 * 1024,
-                util_redact::Redactor::new(),
-            )),
-            approvals: Some(approvals.clone()),
-            leases: Arc::new(agent::StoreSessionLease::new(Arc::new(
-                adk_core::InMemoryLeaseStore::new(),
-            ))),
-            native_cross_guard: None,
-            approval_timeout: std::time::Duration::from_secs(30),
-            lease_ttl: std::time::Duration::from_secs(600), // 测试缺省档（= [ha] 缺省）
-            window_slot: None,
-            board: None,
-            durable_runs: None,
-            memory: None, // 记忆后端（[memory] 域）：本测试不装配，恒 None
-            subagent: Arc::new(agent::SubagentSlot::empty()),
-            // 治理审计挂点（对账裁定项二）：AdkAuditBridge 直包真库——attend 两轮
-            // 的框架 governed path 事件（工具/审批决定）落 audit_logs 表的端到端面
-            audit: Some(adk_audit_trail_of(&db)),
-            // attended durable 镜像面（HA H2）：测试形态不装配，恒 None
-            attended_runs: None,
-        };
-        let svc = Arc::new(agent::AgentService::new(deps));
-
-        let run_input = |run_id: &str, text: &str| agent::RunInput {
-            run_id: run_id.into(),
-            trace_id: format!("trace-{run_id}"),
-            messages: vec![wire::dto::RunMessage {
-                role: "user".into(),
-                text: text.into(),
-            }],
-            attachments: vec![],
-            model_override: None,
-            thinking: false,
-        };
-
-        // —— run1：shell("cd") → Ask 挂起 ——
-        let mut sink1 = ResumeSink::default();
-        svc.run(
-            tenant,
-            team,
-            owner,
-            session,
-            run_input("run-hold", "执行 cd"),
-            &mut sink1,
-        )
-        .await
-        .unwrap_or_else(|e| panic!("挂起 run 应正常收尾：{e}"));
-        let evs1 = sink1.0.lock().map(|g| g.clone()).unwrap_or_default();
-        assert!(
-            evs1.iter().any(|ev| matches!(
-                ev,
-                wire::SseEvent::ApprovalRequested { function_call_id, .. }
-                    if function_call_id == "call-resume-1"
-            )),
-            "run1 必须发 approval_requested，实际 {evs1:?}"
-        );
-        assert!(
-            evs1.iter().any(|ev| matches!(
-                ev,
-                wire::SseEvent::RunInterrupted { reason, .. } if reason == wire::RUN_HELD_REASON
-            )),
-            "run1 以挂起终态收尾，实际 {evs1:?}"
-        );
-        assert!(!inner.was_called(), "挂起态不得执行内部工具");
-
-        // —— REST approve 同款回填 ——
-        let wrote = tools::ApprovalStore::decide_by_call(
-            approvals.as_ref(),
-            "call-resume-1",
-            tools::ApprovalDecision::Approve { answer: None },
-        )
-        .await
-        .unwrap_or_else(|e| panic!("decide_by_call 失败：{e}"));
-        assert!(wrote, "按 call_id 回填决定应命中");
-
-        // —— run2：空文本 resume ——
-        let mut sink2 = ResumeSink::default();
-        svc.run(
-            tenant,
-            team,
-            owner,
-            session,
-            run_input("run-resume", ""),
-            &mut sink2,
-        )
-        .await
-        .unwrap_or_else(|e| panic!("resume run 应正常收尾：{e}"));
-        let evs2 = sink2.0.lock().map(|g| g.clone()).unwrap_or_default();
-        let resumed = evs2.iter().any(|ev| {
-            matches!(
-                ev,
-                wire::SseEvent::ToolCallFinished { call_id, is_error, .. }
-                    if call_id == "call-resume-1" && !*is_error
-            )
-        }) && evs2
-            .iter()
-            .any(|ev| matches!(ev, wire::SseEvent::RunFinished { .. }));
-        if !resumed {
-            panic!("恢复轮未消费决定（真机断链形态：重派后二次停靠）——SSE 序列 {evs2:?}");
-        }
-        assert!(inner.was_called(), "恢复轮应真正执行内部工具");
-
-        // —— transcript 平台面：恢复轮产出必须追加落库（真机断链的对账面）——
-        let rows = db_entities::session_events::Entity::find()
-            .filter(db_entities::session_events::Column::SessionId.eq(session))
-            .order_by_asc(db_entities::session_events::Column::Ordinal)
-            .all(db.conn())
-            .await
-            .unwrap_or_else(|e| panic!("transcript 查询失败：{e}"));
-        // 挂起轮终态行（ordinal 锚点）：其后的行全部属于恢复轮
-        let held_end = rows
-            .iter()
-            .position(|r| r.kind == transcript::EventKind::RUN_INTERRUPTED)
-            .unwrap_or_else(|| panic!("挂起轮必须以 RUN_INTERRUPTED 行收尾"));
-        let recovery = &rows[held_end + 1..];
-        let kinds: Vec<i16> = recovery.iter().map(|r| r.kind).collect();
-        assert!(
-            recovery
-                .iter()
-                .any(|r| r.kind == transcript::EventKind::RUN_STARTED)
-                && recovery
-                    .iter()
-                    .any(|r| r.kind == transcript::EventKind::TOOL_RESULT)
-                && recovery
-                    .iter()
-                    .any(|r| r.kind == transcript::EventKind::MESSAGE)
-                && recovery
-                    .iter()
-                    .any(|r| r.kind == transcript::EventKind::RUN_FINISHED),
-            "恢复轮 transcript 必须含 run_started/tool_result/message/run_finished 行，实际 {kinds:?}"
-        );
-        assert!(
-            !recovery
-                .iter()
-                .any(|r| r.kind == transcript::EventKind::APPROVAL_REQUESTED),
-            "恢复轮消费决定后不得再次停靠（二次 approval_requested = 决定未消费回归），实际 {kinds:?}"
-        );
-
-        // —— 治理审计端到端（对账裁定项二）：attend 两轮的框架 governed path 事件
-        // 落 audit_logs 表——工具调用决定（tool_call/allowed）与审批决定
-        // （approval/approved）至少各一条，归属/资源与本次会话对齐。
-        let audits = audit_rows(&db).await;
-        let tool_decision = audits.iter().find(|r| {
-            r.resource_type == "tool_call"
-                && r.operation == "shell"
-                && r.detail
-                    .as_ref()
-                    .and_then(|d| d.get("decision"))
-                    .and_then(|v| v.as_str())
-                    == Some("allowed")
-        });
-        assert!(
-            tool_decision.is_some(),
-            "attend 轮必须落工具调用决定审计（tool_call/allowed），实际 {}",
-            audits.len()
-        );
-        let approval_decision = audits.iter().find(|r| {
-            r.resource_type == "approval"
-                && r.detail
-                    .as_ref()
-                    .and_then(|d| d.get("decision"))
-                    .and_then(|v| v.as_str())
-                    == Some("approved")
-        });
-        if approval_decision.is_none() {
-            let dump: Vec<String> = audits
-                .iter()
-                .map(|r| {
-                    format!(
-                        "{}/{} detail={}",
-                        r.operation,
-                        r.resource_type,
-                        r.detail.as_ref().map(|d| d.to_string()).unwrap_or_default()
-                    )
-                })
-                .collect();
-            panic!(
-                "恢复轮必须落审批决定审计（approval/approved），实际 {}\n{}",
-                audits.len(),
-                dump.join("\n")
-            );
-        }
-        for r in &audits {
-            assert_eq!(r.tenant_id, tenant, "治理审计归属本租户");
-            assert_eq!(
-                r.resource_id,
-                Some(session),
-                "治理审计资源定位到本会话（ext.sessionId）"
-            );
-        }
-        llm::test_support::reset_default();
-    }
-
-    /// 全链回归·deny 面（返工对照 WSL 集成测试发现 #12 审批停靠轮 deny 后不恢复）：
-    /// shell Ask 挂起 → decide_by_call 回填 **Deny** → resume run 消费决定——恢复轮
-    /// 必须把拒绝作为工具错误结果回模型（tool_call_finished is_error=true）、模型
-    /// 续轮产出最终回复、run 正常收尾（RunFinished），**不得二次停靠/静默终局**。
-    /// 与 approve 面对称的行为锁（WSL 实证 approve 恢复走通、deny 静默断链）。
-    /// `native`：true = 原生收件箱主路径（init_approval_service 注入后的生产
-    /// REST deny 形态，decide_native + 窄联动）；false = 窄路径单轨。
-    async fn deny_resume_scenario(native: bool) {
-        let _mock_guard = RESUME_MOCK_LOCK.lock().await;
-        let tenant = uuid::Uuid::now_v7();
-        let owner = uuid::Uuid::now_v7();
-        let session = uuid::Uuid::now_v7();
-        let (gate, db) = ask_gate(tenant).await;
-        if native {
-            // 原生收件箱装配（serve 流程同款注入——None = 无 durable run 可唤醒）
-            gate.init_approval_service(None)
-                .unwrap_or_else(|e| panic!("init_approval_service 失败：{e}"));
-        }
-        // MockLlm：run1 = shell("cd") 调用；run2 = 拒绝告知后的最终回复（恢复轮模型接续）
-        let resp2 = adk_core::LlmResponse::new(
-            adk_core::Content::new("model").with_text("已拒绝，操作未执行"),
-        );
-        let mut resp2 = resp2;
-        resp2.turn_complete = true;
-        llm::test_support::install_default(Arc::new(llm::test_support::MockLlm::new(
-            "mock-shell",
-            vec![
-                vec![adk_core::LlmResponse {
-                    content: Some(adk_core::Content {
-                        role: "model".into(),
-                        parts: vec![adk_core::Part::FunctionCall {
-                            name: "shell".into(),
-                            args: serde_json::json!({ "command": "cd" }),
-                            id: Some("call-deny-1".into()),
-                            thought_signature: None,
-                        }],
-                    }),
-                    turn_complete: false,
-                    ..adk_core::LlmResponse::default()
-                }],
-                vec![resp2],
-            ],
-        )));
-
-        // seed：transcript.append 与 runner 身份定位依赖租户/用户/会话/模型行
-        db_entities::tenants::ActiveModel {
-            id: sea_orm::Set(tenant),
-            created_by: sea_orm::Set(None),
-            name: sea_orm::Set("探针租户".into()),
-            brand_ref: sea_orm::Set(None),
-            created_at: sea_orm::Set(chrono::Utc::now()),
-
-            status: sea_orm::Set(1),
-        }
-        .insert(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("seed tenants 失败：{e}"));
-        db_entities::users::ActiveModel {
-            id: sea_orm::Set(owner),
-            username: sea_orm::Set(Some("probe".into())),
-            password_hash: sea_orm::Set("test-only".into()),
-            display_name: sea_orm::Set("探针".into()),
-            is_platform_admin: sea_orm::Set(true),
-            created_at: sea_orm::Set(chrono::Utc::now()),
-            disabled_at: sea_orm::Set(None),
-        }
-        .insert(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("seed users 失败：{e}"));
-
-        let root = std::env::temp_dir().join(format!("adk-deny-{}", uuid::Uuid::now_v7().simple()));
-        std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("临时目录失败：{e}"));
-        let storage_cfg = config::StorageSection {
-            backend: "local".into(),
-            endpoint: root.display().to_string(),
-            bucket: String::new(),
-        };
-        let mk_store = || {
-            storage::ObjectStorage::new(&storage_cfg)
-                .unwrap_or_else(|e| panic!("对象存储失败：{e}"))
-        };
-        let transcript = Arc::new(transcript::TranscriptStore::new(db.clone(), mk_store()));
-        let sessions = Arc::new(session_store::DbSessionService::new(
-            db.clone(),
-            transcript::TranscriptStore::new(db.clone(), mk_store()),
-        ));
-        let team = uuid::Uuid::now_v7();
-        db_entities::teams::ActiveModel {
-            id: sea_orm::Set(team),
-            tenant_id: sea_orm::Set(tenant),
-            name: sea_orm::Set("默认团队".into()),
-            created_by: sea_orm::Set(owner),
-            created_at: sea_orm::Set(chrono::Utc::now()),
-            archived_at: sea_orm::Set(None),
-        }
-        .insert(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("seed teams 失败：{e}"));
-        let provider = uuid::Uuid::now_v7();
-        let model_id = uuid::Uuid::now_v7();
-        let sealed = util_crypto::envelope::seal(
-            &[7u8; 32],
-            b"sk-probe",
-            &llm::api_key_aad(tenant, provider),
-        )
-        .unwrap_or_else(|e| panic!("api_key 信封加密失败：{e}"));
-        db_entities::llm_providers::ActiveModel {
-            id: sea_orm::Set(provider),
-            tenant_id: sea_orm::Set(tenant),
-            name: sea_orm::Set("probe-provider".into()),
-            protocol: sea_orm::Set(1),
-            base_url: sea_orm::Set("http://127.0.0.1:1".into()),
-            api_key_enc: sea_orm::Set(Some(sealed)),
-            key_suffix: sea_orm::Set(None),
-            enabled: sea_orm::Set(true),
-            team_id: sea_orm::Set(team),
-            visibility: sea_orm::Set(db_entities::sessions::VISIBILITY_TEAM),
-            owner_user_id: sea_orm::Set(owner),
-        }
-        .insert(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("seed llm_providers 失败：{e}"));
-        db_entities::llm_models::ActiveModel {
-            id: sea_orm::Set(model_id),
-            tenant_id: sea_orm::Set(tenant),
-            provider_id: sea_orm::Set(provider),
-            model_key: sea_orm::Set("probe-model".into()),
-            display_name: sea_orm::Set("探针模型".into()),
-            capabilities: sea_orm::Set(Some(serde_json::json!({
-                "context_window": 128_000u64,
-                "thinking": false,
-                "vision": false,
-                "max_output": 4096u64,
-            }))),
-            default_chat_model_id: sea_orm::Set(Some(model_id)),
-        }
-        .insert(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("seed llm_models 失败：{e}"));
-
-        // 会话行经 DbSessionService 创建（provider 绑定入 state——run 装配的
-        // 绑定供应商寻址事实源；approve 面 resume 测试同款）
-        sessions
-            .create(adk_session::CreateRequest {
-                app_name: tenant.to_string(),
-                user_id: owner.to_string(),
-                session_id: Some(session.to_string()),
-                state: std::collections::HashMap::from([(
-                    session_store::PROVIDER_STATE_KEY.to_string(),
-                    serde_json::json!(provider.to_string()),
-                )]),
-            })
-            .await
-            .unwrap_or_else(|e| panic!("session 创建失败：{e}"));
-
-        // 工具集：SpyTool(name=shell) 经 ApprovalFilterToolset 包装（生产装配同构）
-        let inner = SpyTool::new();
-        let mut registry = tools::ToolRegistry::new();
-        registry.register(inner.clone() as Arc<dyn adk_core::Tool>);
-        let approvals: Arc<dyn tools::ApprovalStore> = gate.clone();
-        let toolset = super::ApprovalFilterToolset {
-            name: "probe-builtin",
-            inner: Arc::new(registry),
-            gate: gate.clone(),
-        };
-
-        let deps = agent::AgentDeps {
-            db: db.clone(),
-            transcript,
-            sessions,
-            resolver: Arc::new(llm::ModelResolver::new(Arc::new(llm::DbModelSource::new(
-                db.clone(),
-                Arc::new(FixedProbeKey),
-            )))),
-            tools: Arc::new(agent::StaticToolset::new(
-                Arc::new(toolset) as Arc<dyn adk_core::Toolset>
-            )),
-            attachments: Arc::new(attachments::AttachmentNormalizer::new(
-                attachments::NormalizeConfig::default(),
-            )),
-            governor: Arc::new(tools::OutputGovernor::new(
-                64 * 1024,
-                util_redact::Redactor::new(),
-            )),
-            approvals: Some(approvals.clone()),
-            leases: Arc::new(agent::StoreSessionLease::new(Arc::new(
-                adk_core::InMemoryLeaseStore::new(),
-            ))),
-            native_cross_guard: None,
-            approval_timeout: std::time::Duration::from_secs(30),
-            lease_ttl: std::time::Duration::from_secs(600), // 测试缺省档（= [ha] 缺省）
-            window_slot: None,
-            board: None,
-            durable_runs: None,
-            memory: None,
-            subagent: Arc::new(agent::SubagentSlot::empty()),
-            audit: Some(adk_audit_trail_of(&db)),
-            // attended durable 镜像面（HA H2）：测试形态不装配，恒 None
-            attended_runs: None,
-        };
-        let svc = Arc::new(agent::AgentService::new(deps));
-
-        let run_input = |run_id: &str, text: &str| agent::RunInput {
-            run_id: run_id.into(),
-            trace_id: format!("trace-{run_id}"),
-            messages: vec![wire::dto::RunMessage {
-                role: "user".into(),
-                text: text.into(),
-            }],
-            attachments: vec![],
-            model_override: None,
-            thinking: false,
-        };
-
-        // —— run1：shell("cd") → Ask 挂起 ——
-        let mut sink1 = ResumeSink::default();
-        svc.run(
-            tenant,
-            team,
-            owner,
-            session,
-            run_input("deny-hold", "执行 cd"),
-            &mut sink1,
-        )
-        .await
-        .unwrap_or_else(|e| panic!("挂起 run 应正常收尾：{e:?}"));
-        let evs1 = sink1.0.lock().map(|g| g.clone()).unwrap_or_default();
-        assert!(
-            evs1.iter().any(|ev| matches!(
-                ev,
-                wire::SseEvent::ApprovalRequested { function_call_id, .. }
-                    if function_call_id == "call-deny-1"
-            )),
-            "run1 必须发 approval_requested，实际 {evs1:?}"
-        );
-        assert!(
-            evs1.iter().any(|ev| matches!(
-                ev,
-                wire::SseEvent::RunInterrupted { reason, .. } if reason == wire::RUN_HELD_REASON
-            )),
-            "run1 以挂起终态收尾，实际 {evs1:?}"
-        );
-        assert!(!inner.was_called(), "挂起态不得执行内部工具");
-
-        // —— REST deny 同款回填（apply_one_decision 等价分派）——
-        let decision = tools::ApprovalDecision::Deny {
-            reason: "用户拒绝".into(),
-        };
-        if native {
-            // 原生主路径（生产 REST deny 形态）：decide_native 命中 + 窄联动
-            // （handler 侧为 `let _ =` 旁路——测试面显式取回写值，暴露原生决策
-            // 对窄行的扰动 = 发现 #12 根因面）
-            let native_hit = gate
-                .decide_native(
-                    "call-deny-1",
-                    approval::NativeAction::Reject {
-                        reason: "用户拒绝".into(),
-                    },
-                )
-                .await;
-            match &native_hit {
-                Ok(Some(_)) => {}
-                other => {
-                    panic!("原生收件箱路径应命中：{other:?}（Ok(None) = 窄面，与本变体前提矛盾）")
-                }
-            }
-            let narrow = tools::ApprovalStore::decide_by_call(
-                approvals.as_ref(),
-                "call-deny-1",
-                decision.clone(),
-            )
-            .await
-            .unwrap_or_else(|e| panic!("decide_by_call 失败：{e}"));
-            assert!(
-                narrow,
-                "原生决策后窄行回写必须命中（false = 决定断链，恢复轮将无决定可消费——发现 #12 根因）"
-            );
-        } else {
-            let wrote =
-                tools::ApprovalStore::decide_by_call(approvals.as_ref(), "call-deny-1", decision)
-                    .await
-                    .unwrap_or_else(|e| panic!("decide_by_call 失败：{e}"));
-            assert!(wrote, "按 call_id 回填 deny 决定应命中");
-        }
-
-        // —— run2：空文本 resume（前端回填后的恢复 run 同款）——
-        let mut sink2 = ResumeSink::default();
-        svc.run(
-            tenant,
-            team,
-            owner,
-            session,
-            run_input("deny-resume", ""),
-            &mut sink2,
-        )
-        .await
-        .unwrap_or_else(|e| panic!("resume run 应正常收尾：{e}"));
-        let evs2 = sink2.0.lock().map(|g| g.clone()).unwrap_or_default();
-        let denied_then_finished = evs2.iter().any(|ev| {
-            matches!(
-                ev,
-                wire::SseEvent::ToolCallFinished { call_id, is_error, .. }
-                    if call_id == "call-deny-1" && *is_error
-            )
-        }) && evs2
-            .iter()
-            .any(|ev| matches!(ev, wire::SseEvent::RunFinished { .. }));
-        assert!(
-            denied_then_finished,
-            "deny 恢复轮必须以错误工具结果回模型并正常收尾（静默终局 = 发现 #12 回归）——SSE 序列 {evs2:?}"
-        );
-        assert!(
-            !evs2.iter().any(|ev| matches!(
-                ev,
-                wire::SseEvent::ApprovalRequested { function_call_id, .. }
-                    if function_call_id == "call-deny-1"
-            )),
-            "恢复轮消费 deny 后不得二次停靠，实际 {evs2:?}"
-        );
-        assert!(!inner.was_called(), "deny 恢复轮不得执行内部工具");
-
-        // —— transcript 平台面：恢复轮产出落库（断链的对账面，与 approve 面同口径）——
-        let rows = db_entities::session_events::Entity::find()
-            .filter(db_entities::session_events::Column::SessionId.eq(session))
-            .order_by_asc(db_entities::session_events::Column::Ordinal)
-            .all(db.conn())
-            .await
-            .unwrap_or_else(|e| panic!("transcript 查询失败：{e}"));
-        let held_end = rows
-            .iter()
-            .position(|r| r.kind == transcript::EventKind::RUN_INTERRUPTED)
-            .unwrap_or_else(|| panic!("挂起轮必须以 RUN_INTERRUPTED 行收尾"));
-        let recovery = &rows[held_end + 1..];
-        assert!(
-            recovery
-                .iter()
-                .any(|r| r.kind == transcript::EventKind::RUN_STARTED)
-                && recovery
-                    .iter()
-                    .any(|r| r.kind == transcript::EventKind::TOOL_RESULT)
-                && recovery
-                    .iter()
-                    .any(|r| r.kind == transcript::EventKind::MESSAGE)
-                && recovery
-                    .iter()
-                    .any(|r| r.kind == transcript::EventKind::RUN_FINISHED),
-            "deny 恢复轮 transcript 必须含 run_started/tool_result/message/run_finished 行"
-        );
-        assert!(
-            !recovery
-                .iter()
-                .any(|r| r.kind == transcript::EventKind::APPROVAL_REQUESTED),
-            "deny 恢复轮不得再次落 approval_requested 行（二次停靠回归）"
-        );
-
-        // —— 治理审计：deny 决定落行（decision=denied），归属本会话 ——
-        let audits = audit_rows(&db).await;
-        let denied_audit = audits.iter().find(|r| {
-            r.resource_type == "approval"
-                && r.detail
-                    .as_ref()
-                    .and_then(|d| d.get("decision"))
-                    .and_then(|v| v.as_str())
-                    == Some("rejected")
-        });
-        let dump: Vec<String> = audits
-            .iter()
-            .map(|r| {
-                format!(
-                    "{}/{} detail={}",
-                    r.operation,
-                    r.resource_type,
-                    r.detail.as_ref().map(|d| d.to_string()).unwrap_or_default()
-                )
-            })
-            .collect();
-        assert!(
-            denied_audit.is_some(),
-            "deny 决定必须落治理审计行（approval/rejected——框架裁决词表），实际 {}\n{}",
-            audits.len(),
-            dump.join("\n")
-        );
-        llm::test_support::reset_default();
-    }
-
-    /// 窄路径单轨（无原生服务装配——降级/测试形态）。
-    #[tokio::test]
-    async fn shell_deny_resume_consumes_decision() {
-        deny_resume_scenario(false).await;
-    }
-
-    /// 原生收件箱主路径（生产 REST deny 形态）：同链行为锁——原生决策后窄行
-    /// 回写必须仍命中，恢复轮消费 deny 正常收尾（WSL #12 原生面复现/回归锁）。
-    #[tokio::test]
-    async fn shell_deny_native_path_resume_consumes_decision() {
-        deny_resume_scenario(true).await;
-    }
-
-    /// 回归夹具的固定主密钥桩（信封加密 api_key 行）。
-    struct FixedProbeKey;
-
-    impl util_crypto::KeyProvider for FixedProbeKey {
-        fn master_key(&self) -> util::AppResult<[u8; 32]> {
-            Ok([7u8; 32])
-        }
-    }
-
-    // -------------------------------------------------------------------------
     // 运行期快照节流推送（评审 I-5）：子会话轮工具事件挂 SubagentRunning 快照
     // ——claim 后整个运行期原零推送（四变体时点间隙），卡片 currentTool/工具
     // 计数静止。BusSubagentSink 真实现消费（统计面同源派生——toolCount/
@@ -7833,648 +6871,6 @@ mod tests {
             Some(note),
             "①-D6：拒绝原因必须独立落在 detail.ext.reason"
         );
-    }
-
-    // -----------------------------------------------------------------------
-    // ①-D1 P1 回归锁：经真实 adk-model OpenAICompatible HTTP 序列化抓包验证
-    // 批准 resume 与拒绝 resume 都把工具结果 / 拒绝原因作为 role:"tool"（带匹配
-    // tool_call_id）送进 /chat/completions 请求体，且第 3 轮历史无孤儿 tool_calls。
-    // -----------------------------------------------------------------------
-
-    struct HttpShellSpy {
-        executed: Arc<std::sync::Mutex<Vec<String>>>,
-    }
-
-    #[async_trait::async_trait]
-    impl adk_core::Tool for HttpShellSpy {
-        fn name(&self) -> &str {
-            "shell"
-        }
-        fn description(&self) -> &str {
-            "http mock probe shell"
-        }
-        async fn execute(
-            &self,
-            _ctx: Arc<dyn adk_core::ToolContext>,
-            args: serde_json::Value,
-        ) -> adk_core::Result<serde_json::Value> {
-            let cmd = args
-                .get("command")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            self.executed.lock().map(|mut g| g.push(cmd.clone())).ok();
-            Ok(serde_json::json!({ "stdout": format!("REAL_STDOUT_OF[{cmd}]"), "exitCode": 0 }))
-        }
-    }
-
-    enum MockHttpReply {
-        ToolCall {
-            id: &'static str,
-            name: &'static str,
-            args: serde_json::Value,
-        },
-        Text(&'static str),
-    }
-
-    #[derive(Default)]
-    struct HttpCaptureState {
-        bodies: std::sync::Mutex<Vec<serde_json::Value>>,
-        replies: std::sync::Mutex<std::collections::VecDeque<MockHttpReply>>,
-    }
-
-    async fn http_mock_chat(
-        axum::extract::State(state): axum::extract::State<Arc<HttpCaptureState>>,
-        axum::Json(body): axum::Json<serde_json::Value>,
-    ) -> axum::response::Response {
-        use axum::response::IntoResponse;
-        state.bodies.lock().map(|mut g| g.push(body.clone())).ok();
-        let reply = state
-            .replies
-            .lock()
-            .map(|mut g| g.pop_front())
-            .unwrap_or(None)
-            .unwrap_or_else(|| panic!("mock 收到计划外 LLM 请求：{body}"));
-        let is_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(true);
-        if !is_stream {
-            let (message, finish) = match &reply {
-                MockHttpReply::ToolCall { id, name, args } => (
-                    serde_json::json!({
-                        "role": "assistant",
-                        "content": serde_json::Value::Null,
-                        "tool_calls": [{"id": id, "type": "function", "function": {"name": name, "arguments": args.to_string()}}]
-                    }),
-                    "tool_calls",
-                ),
-                MockHttpReply::Text(t) => {
-                    (serde_json::json!({"role":"assistant","content":t}), "stop")
-                }
-            };
-            return axum::Json(serde_json::json!({
-                "id": "chatcmpl-http-probe",
-                "object": "chat.completion",
-                "created": 1700000000,
-                "model": "probe-model",
-                "choices": [{"index": 0, "message": message, "finish_reason": finish}]
-            }))
-            .into_response();
-        }
-        let sse = match &reply {
-            MockHttpReply::ToolCall { id, name, args } => {
-                let c1 = serde_json::json!({
-                    "id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1700000000, "model": "probe-model",
-                    "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"index": 0, "id": id, "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}, "finish_reason": null}]
-                });
-                let c2 = serde_json::json!({
-                    "id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1700000000, "model": "probe-model",
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
-                });
-                format!("data: {c1}\n\ndata: {c2}\n\n")
-            }
-            MockHttpReply::Text(t) => {
-                let c1 = serde_json::json!({
-                    "id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1700000000, "model": "probe-model",
-                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": t}, "finish_reason": null}]
-                });
-                let c2 = serde_json::json!({
-                    "id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1700000000, "model": "probe-model",
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
-                });
-                format!("data: {c1}\n\ndata: {c2}\n\n")
-            }
-        };
-        (
-            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
-            sse,
-        )
-            .into_response()
-    }
-
-    struct ResetDefaultMockGuard;
-    impl Drop for ResetDefaultMockGuard {
-        fn drop(&mut self) {
-            llm::test_support::reset_default();
-        }
-    }
-
-    /// 断言 `body.messages` 中所有 assistant tool_calls 均有配对 role:"tool" 响应（无孤儿）。
-    fn assert_no_orphan_tool_calls(body: &serde_json::Value) -> Vec<String> {
-        let messages = body
-            .get("messages")
-            .and_then(|m| m.as_array())
-            .unwrap_or_else(|| panic!("抓包请求体必须含 messages 数组：{body}"));
-        let mut fc_ids: Vec<String> = Vec::new();
-        let mut tool_ids: Vec<String> = Vec::new();
-        for m in messages {
-            match m.get("role").and_then(|r| r.as_str()) {
-                Some("assistant") => {
-                    if let Some(tcs) = m.get("tool_calls").and_then(|t| t.as_array()) {
-                        for tc in tcs {
-                            if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
-                                fc_ids.push(id.to_string());
-                            }
-                        }
-                    }
-                }
-                Some("tool") => {
-                    if let Some(id) = m.get("tool_call_id").and_then(|v| v.as_str()) {
-                        tool_ids.push(id.to_string());
-                    }
-                }
-                _ => {}
-            }
-        }
-        let orphans: Vec<String> = fc_ids
-            .iter()
-            .filter(|id| !tool_ids.contains(id))
-            .cloned()
-            .collect();
-        assert!(
-            orphans.is_empty(),
-            "抓包请求存在孤儿 tool_calls：{orphans:?}\nmessages={messages:?}"
-        );
-        tool_ids
-    }
-
-    #[tokio::test]
-    async fn approval_and_deny_resume_send_tool_messages_over_http() {
-        let _mock_guard = RESUME_MOCK_LOCK.lock().await;
-        llm::test_support::reset_default();
-        let _reset_guard = ResetDefaultMockGuard;
-
-        // 本地回环 HTTP mock（真实 adk-model OpenAICompatible 客户端发出 POST /v1/chat/completions）
-        let state = Arc::new(HttpCaptureState::default());
-        let app = axum::Router::new()
-            .route("/v1/chat/completions", axum::routing::post(http_mock_chat))
-            .with_state(state.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap_or_else(|e| panic!("绑定回环端口失败: {e}"));
-        let addr = listener
-            .local_addr()
-            .unwrap_or_else(|e| panic!("local_addr: {e}"));
-        let srv_handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        struct AbortOnDrop(tokio::task::JoinHandle<()>);
-        impl Drop for AbortOnDrop {
-            fn drop(&mut self) {
-                self.0.abort();
-            }
-        }
-        let _srv_guard = AbortOnDrop(srv_handle);
-        let base_url = format!("http://127.0.0.1:{}/v1", addr.port());
-
-        let tenant = uuid::Uuid::now_v7();
-        let owner = uuid::Uuid::now_v7();
-        let sess_appr = uuid::Uuid::now_v7();
-        let sess_deny = uuid::Uuid::now_v7();
-        let (gate, db) = ask_gate(tenant).await;
-
-        let root =
-            std::env::temp_dir().join(format!("adk-http-resume-{}", uuid::Uuid::now_v7().simple()));
-        std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("临时目录失败: {e}"));
-        let storage_cfg = config::StorageSection {
-            backend: "local".into(),
-            endpoint: root.display().to_string(),
-            bucket: String::new(),
-        };
-        let mk_store = || {
-            storage::ObjectStorage::new(&storage_cfg)
-                .unwrap_or_else(|e| panic!("对象存储失败: {e}"))
-        };
-        let transcript = Arc::new(transcript::TranscriptStore::new(db.clone(), mk_store()));
-        let sessions = Arc::new(session_store::DbSessionService::new(
-            db.clone(),
-            transcript::TranscriptStore::new(db.clone(), mk_store()),
-        ));
-
-        // 组织父行
-        db_entities::tenants::ActiveModel {
-            id: sea_orm::Set(tenant),
-            created_by: sea_orm::Set(None),
-            name: sea_orm::Set("http-tenant".into()),
-            brand_ref: sea_orm::Set(None),
-            created_at: sea_orm::Set(chrono::Utc::now()),
-            status: sea_orm::Set(1),
-        }
-        .insert(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("tenants seed: {e}"));
-        db_entities::users::ActiveModel {
-            id: sea_orm::Set(owner),
-            username: sea_orm::Set(Some("http-owner".into())),
-            password_hash: sea_orm::Set("test-only".into()),
-            display_name: sea_orm::Set("owner".into()),
-            is_platform_admin: sea_orm::Set(true),
-            created_at: sea_orm::Set(chrono::Utc::now()),
-            disabled_at: sea_orm::Set(None),
-        }
-        .insert(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("users seed: {e}"));
-        let team = uuid::Uuid::now_v7();
-        db_entities::teams::ActiveModel {
-            id: sea_orm::Set(team),
-            tenant_id: sea_orm::Set(tenant),
-            name: sea_orm::Set("默认团队".into()),
-            created_by: sea_orm::Set(owner),
-            created_at: sea_orm::Set(chrono::Utc::now()),
-            archived_at: sea_orm::Set(None),
-        }
-        .insert(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("teams seed: {e}"));
-
-        // provider 行指向本地回环 mock（protocol=1 OpenAICompatible，密钥经 FixedProbeKey 解封）
-        let provider_id = uuid::Uuid::now_v7();
-        let model_id = uuid::Uuid::now_v7();
-        let sealed = util_crypto::envelope::seal(
-            &[7u8; 32],
-            b"sk-probe",
-            &llm::api_key_aad(tenant, provider_id),
-        )
-        .unwrap_or_else(|e| panic!("api_key 信封加密失败: {e}"));
-        db_entities::llm_providers::ActiveModel {
-            id: sea_orm::Set(provider_id),
-            tenant_id: sea_orm::Set(tenant),
-            team_id: sea_orm::Set(team),
-            name: sea_orm::Set("http-mock-prov".into()),
-            protocol: sea_orm::Set(1),
-            base_url: sea_orm::Set(base_url.clone()),
-            api_key_enc: sea_orm::Set(Some(sealed)),
-            key_suffix: sea_orm::Set(None),
-            enabled: sea_orm::Set(true),
-            owner_user_id: sea_orm::Set(owner),
-            visibility: sea_orm::Set(db_entities::sessions::VISIBILITY_TEAM),
-        }
-        .insert(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("llm_providers seed: {e}"));
-        db_entities::llm_models::ActiveModel {
-            id: sea_orm::Set(model_id),
-            tenant_id: sea_orm::Set(tenant),
-            provider_id: sea_orm::Set(provider_id),
-            model_key: sea_orm::Set("probe-model".into()),
-            display_name: sea_orm::Set("HTTP 探针模型".into()),
-            capabilities: sea_orm::Set(Some(serde_json::json!({
-                "context_window": 128_000u64,
-                "thinking": false,
-                "vision": false,
-                "max_output": 4096u64,
-            }))),
-            default_chat_model_id: sea_orm::Set(Some(model_id)),
-        }
-        .insert(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("llm_models seed: {e}"));
-
-        for sid in [sess_appr, sess_deny] {
-            sessions
-                .create(adk_session::CreateRequest {
-                    app_name: tenant.to_string(),
-                    user_id: owner.to_string(),
-                    session_id: Some(sid.to_string()),
-                    state: std::collections::HashMap::from([
-                        (
-                            session_store::PROVIDER_STATE_KEY.to_string(),
-                            serde_json::json!(provider_id.to_string()),
-                        ),
-                        (
-                            session_store::TEAM_STATE_KEY.to_string(),
-                            serde_json::json!(team.to_string()),
-                        ),
-                    ]),
-                })
-                .await
-                .unwrap_or_else(|e| panic!("session 创建失败: {e}"));
-        }
-
-        let executed: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
-        let mut registry = tools::ToolRegistry::new();
-        registry.register(Arc::new(HttpShellSpy {
-            executed: executed.clone(),
-        }) as Arc<dyn adk_core::Tool>);
-        let toolset = super::ApprovalFilterToolset {
-            name: "http-probe-builtin",
-            inner: Arc::new(registry),
-            gate: gate.clone(),
-        };
-        let approvals: Arc<dyn tools::ApprovalStore> = gate.clone();
-        let deps = agent::AgentDeps {
-            db: db.clone(),
-            transcript,
-            sessions,
-            resolver: Arc::new(llm::ModelResolver::new(Arc::new(llm::DbModelSource::new(
-                db.clone(),
-                Arc::new(FixedProbeKey),
-            )))),
-            tools: Arc::new(agent::StaticToolset::new(
-                Arc::new(toolset) as Arc<dyn adk_core::Toolset>
-            )),
-            attachments: Arc::new(attachments::AttachmentNormalizer::new(
-                attachments::NormalizeConfig::default(),
-            )),
-            governor: Arc::new(tools::OutputGovernor::new(
-                64 * 1024,
-                util_redact::Redactor::new(),
-            )),
-            approvals: Some(approvals.clone()),
-            leases: Arc::new(agent::StoreSessionLease::new(Arc::new(
-                adk_core::InMemoryLeaseStore::new(),
-            ))),
-            native_cross_guard: None,
-            approval_timeout: std::time::Duration::from_secs(30),
-            lease_ttl: std::time::Duration::from_secs(600),
-            window_slot: None,
-            board: None,
-            durable_runs: None,
-            memory: None,
-            subagent: Arc::new(agent::SubagentSlot::empty()),
-            audit: None,
-            attended_runs: None,
-        };
-        let svc = agent::AgentService::new(deps);
-        let run_input = |run_id: &str, text: &str| agent::RunInput {
-            run_id: run_id.into(),
-            trace_id: format!("trace-{run_id}"),
-            messages: vec![wire::dto::RunMessage {
-                role: "user".into(),
-                text: text.into(),
-            }],
-            attachments: vec![],
-            model_override: None,
-            thinking: false,
-        };
-        let push_replies = |items: Vec<MockHttpReply>| {
-            let mut q = state.replies.lock().unwrap_or_else(|p| p.into_inner());
-            for item in items {
-                q.push_back(item);
-            }
-        };
-
-        // ================= 分支一：批准 resume =================
-        push_replies(vec![
-            MockHttpReply::ToolCall {
-                id: "call_http_appr_1",
-                name: "shell",
-                args: serde_json::json!({"command": "echo HTTP_APPR_MARKER_234"}),
-            },
-            MockHttpReply::Text("MOCK_APPR_FINAL"),
-            MockHttpReply::Text("MOCK_APPR_FOLLOWUP"),
-        ]);
-        let mut sink1 = ResumeSink::default();
-        svc.run(
-            tenant,
-            team,
-            owner,
-            sess_appr,
-            run_input("r-appr-1", "执行 echo HTTP_APPR_MARKER_234"),
-            &mut sink1,
-        )
-        .await
-        .unwrap_or_else(|e| panic!("批准支 run1 挂起失败: {e}"));
-        assert!(
-            sink1.0.lock().map(|g| g.iter().any(|ev| matches!(ev, wire::SseEvent::ApprovalRequested { function_call_id, .. } if function_call_id == "call_http_appr_1"))).unwrap_or(false),
-            "run1 必须挂起发 approval_requested"
-        );
-        assert!(
-            executed.lock().map(|g| g.is_empty()).unwrap_or(true),
-            "批准前不得执行 shell"
-        );
-        let wrote = tools::ApprovalStore::decide_by_call(
-            approvals.as_ref(),
-            "call_http_appr_1",
-            tools::ApprovalDecision::Approve { answer: None },
-        )
-        .await
-        .unwrap_or_else(|e| panic!("decide approve 失败: {e}"));
-        assert!(wrote, "批准回填命中");
-
-        let mut sink2 = ResumeSink::default();
-        svc.run(
-            tenant,
-            team,
-            owner,
-            sess_appr,
-            run_input("r-appr-2", ""),
-            &mut sink2,
-        )
-        .await
-        .unwrap_or_else(|e| panic!("批准 resume run 失败: {e}"));
-        assert!(
-            sink2
-                .0
-                .lock()
-                .map(|g| g
-                    .iter()
-                    .any(|ev| matches!(ev, wire::SseEvent::RunFinished { .. })))
-                .unwrap_or(false),
-            "批准 resume 必须 run_finished：{:?}",
-            sink2.0.lock().map(|g| format!("{g:?}")).unwrap_or_default()
-        );
-        assert!(
-            executed
-                .lock()
-                .map(|g| g.iter().any(|c| c == "echo HTTP_APPR_MARKER_234"))
-                .unwrap_or(false),
-            "批准恢复后 shell 真执行"
-        );
-
-        let bodies = state.bodies.lock().map(|g| g.clone()).unwrap_or_default();
-        let resume_appr_body = bodies
-            .iter()
-            .find(|b| {
-                b.get("messages").and_then(|m| m.as_array()).is_some_and(|ms| {
-                    ms.iter().any(|m| {
-                        m.get("role").and_then(|r| r.as_str()) == Some("tool")
-                            && m.get("tool_call_id").and_then(|t| t.as_str()) == Some("call_http_appr_1")
-                    })
-                })
-            })
-            .unwrap_or_else(|| {
-                panic!("①-D1 回归：批准 resume 的 HTTP 请求体缺少 role:tool+tool_call_id=call_http_appr_1，实际 bodies={}", serde_json::Value::Array(bodies.clone()))
-            });
-        {
-            let ms = resume_appr_body
-                .get("messages")
-                .and_then(|m| m.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let tm = ms
-                .iter()
-                .find(|m| {
-                    m.get("role").and_then(|r| r.as_str()) == Some("tool")
-                        && m.get("tool_call_id").and_then(|t| t.as_str())
-                            == Some("call_http_appr_1")
-                })
-                .unwrap_or_else(|| panic!("tool msg"));
-            let content = tm.get("content").and_then(|c| c.as_str()).unwrap_or("");
-            assert!(
-                content.contains("REAL_STDOUT_OF[echo HTTP_APPR_MARKER_234]"),
-                "工具 stdout 必须进 role:tool content，实际 {content}"
-            );
-        }
-        assert_no_orphan_tool_calls(resume_appr_body);
-
-        // 第 3 轮普通用户提问：持久历史重建后仍不得残留孤儿 tool_calls
-        let bodies_before_turn3 = bodies.len();
-        let mut sink3 = ResumeSink::default();
-        svc.run(
-            tenant,
-            team,
-            owner,
-            sess_appr,
-            run_input("r-appr-3", "继续普通提问"),
-            &mut sink3,
-        )
-        .await
-        .unwrap_or_else(|e| panic!("批准支第 3 轮失败: {e}"));
-        {
-            let all = state.bodies.lock().map(|g| g.clone()).unwrap_or_default();
-            let t3 = all
-                .get(bodies_before_turn3)
-                .unwrap_or_else(|| panic!("第 3 轮应发出新 LLM 请求"));
-            assert_no_orphan_tool_calls(t3);
-            let tool_ids = assert_no_orphan_tool_calls(t3);
-            assert!(
-                tool_ids.iter().any(|id| id == "call_http_appr_1"),
-                "第 3 轮历史中 call_http_appr_1 的 tool 配对仍在，tool_ids={tool_ids:?}"
-            );
-        }
-
-        // ================= 分支二：拒绝 resume =================
-        push_replies(vec![
-            MockHttpReply::ToolCall {
-                id: "call_http_deny_1",
-                name: "shell",
-                args: serde_json::json!({"command": "echo HTTP_DENY_MARKER_234"}),
-            },
-            MockHttpReply::Text("MOCK_DENY_FINAL"),
-            MockHttpReply::Text("MOCK_DENY_FOLLOWUP"),
-        ]);
-        let mut dsink1 = ResumeSink::default();
-        svc.run(
-            tenant,
-            team,
-            owner,
-            sess_deny,
-            run_input("r-deny-1", "执行拒绝探针"),
-            &mut dsink1,
-        )
-        .await
-        .unwrap_or_else(|e| panic!("拒绝支 run1 挂起失败: {e}"));
-        let wrote = tools::ApprovalStore::decide_by_call(
-            approvals.as_ref(),
-            "call_http_deny_1",
-            tools::ApprovalDecision::Deny {
-                reason: "deny reason from operator 234".into(),
-            },
-        )
-        .await
-        .unwrap_or_else(|e| panic!("decide deny 失败: {e}"));
-        assert!(wrote, "拒绝回填命中");
-
-        let mut dsink2 = ResumeSink::default();
-        svc.run(
-            tenant,
-            team,
-            owner,
-            sess_deny,
-            run_input("r-deny-2", ""),
-            &mut dsink2,
-        )
-        .await
-        .unwrap_or_else(|e| panic!("拒绝 resume run 失败: {e}"));
-        assert!(
-            dsink2.0.lock().map(|g| g.iter().any(|ev| matches!(ev, wire::SseEvent::ToolCallFinished { call_id, is_error, .. } if call_id == "call_http_deny_1" && *is_error))).unwrap_or(false),
-            "拒绝 resume 必须下发 is_error=true 的 ToolCallFinished"
-        );
-        assert!(
-            !executed
-                .lock()
-                .map(|g| g.iter().any(|c| c == "echo HTTP_DENY_MARKER_234"))
-                .unwrap_or(true),
-            "拒绝后 shell 不得执行"
-        );
-
-        let all_bodies = state.bodies.lock().map(|g| g.clone()).unwrap_or_default();
-        let resume_deny_body = all_bodies
-            .iter()
-            .find(|b| {
-                b.get("messages").and_then(|m| m.as_array()).is_some_and(|ms| {
-                    ms.iter().any(|m| {
-                        m.get("role").and_then(|r| r.as_str()) == Some("tool")
-                            && m.get("tool_call_id").and_then(|t| t.as_str()) == Some("call_http_deny_1")
-                    })
-                })
-            })
-            .unwrap_or_else(|| {
-                panic!("①-D1 回归：拒绝 resume 的 HTTP 请求体缺少 role:tool+tool_call_id=call_http_deny_1，实际 bodies={}", serde_json::Value::Array(all_bodies.clone()))
-            });
-        {
-            let ms = resume_deny_body
-                .get("messages")
-                .and_then(|m| m.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let tm = ms
-                .iter()
-                .find(|m| {
-                    m.get("role").and_then(|r| r.as_str()) == Some("tool")
-                        && m.get("tool_call_id").and_then(|t| t.as_str())
-                            == Some("call_http_deny_1")
-                })
-                .unwrap_or_else(|| panic!("tool msg"));
-            let content = tm.get("content").and_then(|c| c.as_str()).unwrap_or("");
-            assert!(
-                content.contains("deny reason from operator 234"),
-                "拒绝原因必须进入 role:tool content，实际 {content}"
-            );
-        }
-        assert_no_orphan_tool_calls(resume_deny_body);
-
-        // 拒绝支第 3 轮普通提问：无孤儿 tool_calls
-        let before_deny_t3 = all_bodies.len();
-        let mut dsink3 = ResumeSink::default();
-        svc.run(
-            tenant,
-            team,
-            owner,
-            sess_deny,
-            run_input("r-deny-3", "再问一个问题"),
-            &mut dsink3,
-        )
-        .await
-        .unwrap_or_else(|e| panic!("拒绝支第 3 轮失败: {e}"));
-        {
-            let all = state.bodies.lock().map(|g| g.clone()).unwrap_or_default();
-            let t3 = all
-                .get(before_deny_t3)
-                .unwrap_or_else(|| panic!("拒绝支第 3 轮应发出新 LLM 请求"));
-            assert_no_orphan_tool_calls(t3);
-        }
-
-        // DB codec 行核验：TOOL_RESULT 行持久 role 为 TOOL(4) 而非旧 ASSISTANT(2)
-        let rows = db_entities::session_events::Entity::find()
-            .filter(db_entities::session_events::Column::SessionId.eq(sess_appr))
-            .all(db.conn())
-            .await
-            .unwrap_or_else(|e| panic!("session_events 查询失败: {e}"));
-        let codec_tr_rows: Vec<_> = rows
-            .iter()
-            .filter(|r| r.kind == transcript::EventKind::TOOL_RESULT && r.role.is_some())
-            .filter(|r| r.meta.as_ref().and_then(|m| m.get("parts")).is_some())
-            .collect();
-        assert!(!codec_tr_rows.is_empty(), "应存在 codec 工具结果行");
-        for r in codec_tr_rows {
-            assert_eq!(
-                r.role,
-                Some(transcript::EventRole::TOOL),
-                "TOOL_RESULT codec 行 role 必须为 TOOL：ordinal={}",
-                r.ordinal
-            );
-        }
     }
 }
 

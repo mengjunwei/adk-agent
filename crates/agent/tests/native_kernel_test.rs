@@ -18,11 +18,17 @@ use harness::*;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 #[test]
-fn config_switch_defaults_off_and_retain_finished_none() {
+fn config_defaults_native_full_rollout_and_retain_finished_none() {
+    // P4 口径：native 是唯一默认执行路径——[ha] 默认 enabled=true / rollout=100
+    //（白名单默认为空，全量放行；显式 enabled=false 的语义是「回滚部署 P3- 旧
+    // 二进制」，进程内在 serve 装配段拒绝启动）。
     let ha = HaSection::default();
-    assert!(!ha.native_kernel_enabled);
+    assert!(ha.native_kernel_enabled, "P4：默认必须开启 native 内核");
+    assert_eq!(ha.native_kernel_rollout_percent, 100, "P4：默认全量放行");
     let kc = NativeKernelConfig::from(&ha);
-    assert!(!kc.enabled);
+    assert!(kc.enabled);
+    assert_eq!(kc.rollout_percent, 100);
+    assert!(kc.whitelist.is_empty(), "P4：白名单默认为空不产生收窄");
     assert_eq!(kc.queue, agent::native_kernel::NATIVE_QUEUE);
     let wc = kc.worker_config("w-test");
     assert!(

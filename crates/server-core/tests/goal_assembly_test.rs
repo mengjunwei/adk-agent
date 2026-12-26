@@ -97,6 +97,13 @@ fn set_temp_data_dir() {
     set_env("ADK_DATA_DIR", &dir.to_string_lossy());
 }
 
+/// serve 全链用例进程内串行锁（P4 默认翻转后 serve_solo 装配 native runs 池——
+/// `ADK_DATA_DIR` 是进程级 env，并行 serve 用例的 env 竞争会使两个 serve 的
+/// native 池在连接时读到同一目录，同进程双池并发锁同一 `adk-runs.db` →
+/// SQLITE_BUSY（`native_kernel/stores.rs:53`）。串行域 = env 写入 → serve →
+/// join 收尾；不持锁用例（assemble_goal 直连面，自带独立临时库）不受影响。
+static SERVE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// 造 tenants 父行（enabled serve 测试的模型行租户锚点；build_domain_services
 /// 的 default_tenant 取首行）。
 async fn seed_tenant(db: &db_core::Database) -> Uuid {
@@ -187,7 +194,12 @@ async fn seed_default_model(db: &db_core::Database, tenant: Uuid, master: &[u8; 
 
 #[tokio::test]
 async fn goal_disabled_no_capability_no_worker() {
+    let _serve_guard = SERVE_LOCK.lock().await;
     set_env("ADK_MASTER_KEY", &"0102".repeat(16));
+    // P4 默认翻转后 serve_solo 装配 native runs 池——数据目录必须指到临时位置
+    //（未设时落 ./data 固定路径，与本二进制/其他测试二进制的 serve 用例撞同一
+    // adk-runs.db；goal_enabled 臂经 set_temp_data_dir 已覆盖，disabled 臂补齐）。
+    set_temp_data_dir();
     let mut section = goal_enabled_section();
     section.enabled = false;
     let cfg = solo_cfg(temp_dsn("disabled"), Some(section));
@@ -220,6 +232,7 @@ async fn goal_disabled_no_capability_no_worker() {
 
 #[tokio::test]
 async fn goal_enabled_serve_reports_capability() {
+    let _serve_guard = SERVE_LOCK.lock().await;
     // 先行连接造模型行（serve 装配的 default_tenant = 首租户行）——同一文件
     // DSN：serve 与先行连接共库，否则 default_tenant 解析落空库降级
     let dsn = temp_dsn("serve-enabled");

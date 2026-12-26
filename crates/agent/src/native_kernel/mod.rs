@@ -26,8 +26,7 @@ mod node;
 mod stores;
 
 pub use admission::{
-    NativeAdmissionGate, NativeLegacyCrossGuard, NativeRoutePredicate,
-    native_policy_supports_approvals, session_admits_native_policy,
+    NativeAdmissionGate, native_policy_supports_approvals, session_admits_native_policy,
 };
 pub use executor::{
     NativeExecutor, NativeModelProvider, NativeModelSpec, ResolverModelProvider,
@@ -63,17 +62,22 @@ pub const NATIVE_QUEUE: &str = "attended-native";
 pub const NATIVE_EXHAUST_ERROR_PREFIX: &str = "attempts exhausted: ";
 
 pub(crate) const DIRECTIVE_KEY: &str = "__adk_native_kernel_directive";
-/// 跨链准入临界区/会话写锁短 TTL（秒）：正常临界区仅数次 SQL 往返（毫秒级），
-/// 崩溃残留最长 15s 过期自愈，不用 600s 长 TTL 防锁死。
-pub(crate) const ADMISSION_LOCK_TTL_SECS: u64 = 15;
+// P4：跨链准入短锁（`session:{id}` guard 15s 临界区）已随 legacy 执行面退役——
+// native submit 间由 `concurrency_key` + `OnConflict` 唯一仲裁，跨链互斥不再有
+// 对侧；写短锁 `native-tx-write:{id}`（fence.rs WRITE_LOCK_*）保留。
 
-/// 内核配置（`[ha] native_kernel_enabled` 控制运行时是否装配，默认 false 零行为差异）。
+/// 内核配置（`[ha] native_kernel_enabled` 控制运行时是否装配；**P4 起默认 true**——
+/// native 是唯一默认执行路径，legacy attended 执行面已随 P4 退役，开关语义为
+/// 「紧急逃生口 = 回滚部署 P3- 旧二进制」，见蓝图 §5 P4 开关口径声明）。
 #[derive(Debug, Clone)]
 pub struct NativeKernelConfig {
-    /// 运行时总开关（默认 false：开关关闭时不启动任何 native worker、不迁移 native 专属表）。
+    /// 运行时总开关（默认 true：native 唯一默认路径；false 时 serve 装配段拒绝
+    /// 启动——进程内无 legacy 执行面可回退，`assemble_native_kernel` 仅测试形态
+    /// 返回 None）。
     pub enabled: bool,
-    /// 新会话灰度比例百分比 0..=100（默认 0）；只影响「无 native 非终态行的新会话」命中率，
-    /// 回退调 0 不影响 drain-pin 在 native 上的存量非终态会话。
+    /// 新会话准入百分比 0..=100（**默认 100 = 全量放行**）；只影响「无 native 非终态
+    /// 行的新会话」命中率，白名单机制保留但默认为空不产生收窄。P4 起 legacy 执行面
+    /// 已退役，调低本值不再切回 legacy——仅作显式流量整形保留位。
     pub rollout_percent: u8,
     /// 显式灰度白名单会话集合（优先于百分比，仍需免确认策略准入）。
     pub whitelist: Vec<Uuid>,
@@ -109,8 +113,8 @@ pub struct NativeKernelConfig {
 impl Default for NativeKernelConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
-            rollout_percent: 0,
+            enabled: true,
+            rollout_percent: 100,
             whitelist: Vec::new(),
             queue: NATIVE_QUEUE.to_string(),
             lease_ttl: Duration::from_secs(30),

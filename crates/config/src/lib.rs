@@ -115,14 +115,18 @@ pub struct HaSection {
     /// 队列积压（crash 残留/未认领 run）的周期；inline 交接（同节点 begin 排干
     /// 捎带）不经此间隔。缺省 2000。
     pub attended_poll_interval_ms: u64,
-    /// adk-rust 原生多节点执行内核开关（item 132 垂直切片，需编译 feature
-    /// `agent/native-kernel` 才会装配）：缺省 false 走既有 attended 自研执行/恢复链。
-    /// 开启后使用框架 DurableWorker + 共享 DurableRunStore（独立队列隔离）+
-    /// SQL ApprovalStore 与 wake 驱动审批恢复，控制面 run_status/cancel 直查/直写
-    /// DurableRunStore 而不依赖本机 RunRegistry。灰度期须配合独立 queue 蓝绿切换。
+    /// adk-rust 原生多节点执行内核开关（需编译 feature `agent/native-kernel` 才会
+    /// 装配）：**P4 起默认 true——native 是唯一默认执行路径**（框架 DurableWorker +
+    /// 共享 DurableRunStore 独立队列 + SQL ApprovalStore wake 审批 + 控制面直查
+    /// DurableRunStore）。本开关是**紧急逃生口**保留项：P4 起进程内 legacy attended
+    /// 执行面已退役，置 false 的服务在装配段拒绝启动——回退 legacy 行为的唯一方式
+    /// 是**回滚部署 P3 及更早的二进制**（蓝图文书口径，见 `docs/arch/
+    /// native-adk-multinode-blueprint.md` §5 P4「开关口径声明」）。
     pub native_kernel_enabled: bool,
-    /// 原生内核新会话灰度百分比（0..=100，默认 0 = 不灰度新会话；已有 native 非终态
-    /// 行的会话由 drain-pin 继续钉在 native 直到排空，不受本值回退影响）。
+    /// 原生内核新会话灰度百分比（0..=100，**P4 起默认 100 = 全量放行**；白名单机制
+    /// 保留但默认为空、不产生收窄。已有 native 非终态行的会话由 drain-pin 继续钉在
+    /// native 直到排空。调低本值不再切回 legacy（P4 起 legacy 执行面已退役）——
+    /// 仅作为 native 准入的显式流量整形保留位）。
     pub native_kernel_rollout_percent: u8,
     /// 原生 DurableWorker 单 attempt `run_timeout`（秒，默认 600）：超时由框架判 Failed
     /// 并经 `on_finish` 兜底发 RunError 终态行/帧；也约束优雅停机最坏等待。
@@ -151,8 +155,8 @@ impl Default for HaSection {
             node_sync_interval_secs: 5,
             attended_lease_ttl_secs: 60,
             attended_poll_interval_ms: 2000,
-            native_kernel_enabled: false,
-            native_kernel_rollout_percent: 0,
+            native_kernel_enabled: true,
+            native_kernel_rollout_percent: 100,
             native_kernel_run_timeout_secs: 600,
             native_agent_cache_max_entries: 256,
             native_steer_reclaim_secs: 30,

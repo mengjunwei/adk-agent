@@ -23,7 +23,6 @@ sea-orm.workspace = true
 uuid.workspace = true
 db-core.workspace = true
 db-entities.workspace = true
-agent.workspace = true                 # SessionLease 桥接单实例（路由面与 run 侧防重入同源——评审 I-2）
 transcript.workspace = true
 
 [dev-dependencies]

@@ -26,7 +26,7 @@ use super::fence::{
     AttemptFence, AttemptFenceHook, FencedSessionService, PumpFenceState,
     user_turn_already_persisted, with_session_write_lock,
 };
-use super::node::{PendingTerminal, submit_with_cross_chain_lock};
+use super::node::{PendingTerminal, enqueue_native_run_inner};
 use super::stores::{directive_value, format_dispatched_ref, split_dispatched_ref};
 use super::{NATIVE_TARGET, SessionFrameBus};
 use super::{NativeKernelConfig, NativeStores, SliceRunStore};
@@ -194,7 +194,7 @@ pub(crate) fn run_input_to_json(input: &RunInput, team_id: Uuid) -> Value {
 }
 
 pub(crate) fn run_input_from_record(record: &RunRecord) -> Option<RunInput> {
-    let mut input = crate::durable::restore_run_input(record)?;
+    let mut input = restore_run_input(record)?;
     if let Some(arr) = record.input.get("attachments").and_then(Value::as_array) {
         let mut atts = Vec::new();
         for item in arr {
@@ -230,6 +230,37 @@ pub(crate) fn run_input_from_record(record: &RunRecord) -> Option<RunInput> {
         input.attachments = atts;
     }
     Some(input)
+}
+
+/// durable run 输入 JSON → RunInput 基础复原（P4 前位于 `agent::durable`，随 legacy
+/// 镜像面退役迁入本模块；原生 crash 恢复轮消费）：messages 复原（M-P1-5：恢复判据
+/// 按入队基线事件数之后的首条非 steer user 行判定，user 行未落时据此补发用户
+/// turn）；run_id/trace_id/model_override/thinking 复原——transcript 生命周期行与
+/// SSE 终态引用原 run_id。附件字节由 `run_input_from_record` 的 base64 层复原。
+fn restore_run_input(record: &RunRecord) -> Option<RunInput> {
+    let stored = record.input.as_object()?;
+    let messages = stored
+        .get("messages")
+        .and_then(|v| serde_json::from_value::<Vec<wire::dto::RunMessage>>(v.clone()).ok())
+        .unwrap_or_default();
+    Some(RunInput {
+        run_id: stored.get("run_id")?.as_str()?.to_string(),
+        trace_id: stored
+            .get("trace_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        messages,
+        attachments: Vec::new(),
+        model_override: stored
+            .get("model_override")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok()),
+        thinking: stored
+            .get("thinking")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -392,7 +423,7 @@ impl NativeExecutor {
         session_id: Uuid,
         row: transcript::NewSessionEvent,
     ) -> AppResult<()> {
-        with_session_write_lock(self.deps.leases.as_ref(), session_id, || async {
+        with_session_write_lock(self.deps.lease_store.as_ref(), session_id, || async {
             self.deps.transcript_append(session_id, row).await
         })
         .await
@@ -927,7 +958,7 @@ impl NativeExecutor {
         let fenced_sessions: Arc<dyn SessionService> = Arc::new(FencedSessionService::new(
             self.deps.sessions.clone() as Arc<dyn SessionService>,
             fence.clone(),
-            Some(self.deps.leases.clone()),
+            self.deps.lease_store.clone(),
         ));
         let runner = match self
             .build_runner_for_attempt(
@@ -1946,7 +1977,7 @@ impl SteerBridge {
             model_override: None,
             thinking: false,
         };
-        let res = submit_with_cross_chain_lock(
+        let res = enqueue_native_run_inner(
             &self.deps,
             &self.slice_runs,
             &self.stores.steer,

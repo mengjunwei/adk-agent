@@ -13,9 +13,11 @@
 //! member 直断以函数级 build_skill_toolset 断言 + serve 链 capabilities 断言组合
 //! 覆盖（goal_assembly_test 同款形态）。
 //!
-//! env 纪律：本文件 serve 链仅依赖 ADK_MASTER_KEY（各用例同值，并行 race 无害）；
-//! 不设 ADK_DATA_DIR——goal/subagent 默认关不触 run store，物化根显式配置不触
-//! 默认解析（零 ./data 副作用）。
+//! env 纪律：本文件 serve 链仅依赖 ADK_MASTER_KEY（各用例同值，经 SERVE_LOCK 串行
+//! 后无并行 race）；ADK_DATA_DIR 由各 serve 用例经 set_temp_data_dir 指到独立临时
+//! 目录——P4 默认翻转后 serve_solo 恒装配 native runs 池，未设 env 会落 ./data 固定
+//! 路径，并行 serve 用例冷建同一 `adk-runs.db` 双池撞锁（SQLITE_BUSY，与
+//! goal/subagent/serve 三文件同构，评审 H-1 同类补修）。
 //! 断言形态纪律：panic! 宏 / unwrap_or_default / is_ok，禁 unwrap/expect。
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -91,9 +93,24 @@ async fn http_get(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
 /// 版式拷贝 goal_assembly_test 的 env 惯例（edition 2024 起 env 变更为 unsafe）。
 #[allow(unsafe_code)]
 fn set_env(k: &str, v: &str) {
-    // SAFETY：测试进程内各用例独立进程段串行假设成立，无并发读取同键
+    // SAFETY：经 SERVE_LOCK 串行后无并发读取同键
     unsafe { std::env::set_var(k, v) }
 }
+
+/// run store 数据目录指到临时位置（ADK_DATA_DIR 未设时 native 池落 ./data 固定
+/// 路径——测试 cwd 产物不入仓库目录，goal/subagent/serve 三文件同款惯例）。
+#[allow(unsafe_code)]
+fn set_temp_data_dir() {
+    let dir = std::env::temp_dir().join(format!("adk-skill-data-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).ok();
+    set_env("ADK_DATA_DIR", &dir.to_string_lossy());
+}
+
+/// serve 全链用例进程内串行锁（配合各自独立的临时 ADK_DATA_DIR：串行域 =
+/// env 写入 → serve → join 收尾，杜绝 env 竞争与同库双池；`disabled_section_zero_
+/// assembly` 的函数级段与 `materialize/reconcile/toolset_member` 直连面自带独立
+/// 临时库，不入锁也不受影响）。
+static SERVE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// 造 tenants 父行（serve 链 default_tenant 取首行——预置 skill 行租户锚点）。
 async fn seed_tenant(db: &db_core::Database) -> Uuid {
@@ -328,7 +345,9 @@ fn tool_names(tools: &[Arc<dyn Tool>]) -> Vec<String> {
 
 #[tokio::test]
 async fn disabled_section_zero_assembly() {
+    let _serve_guard = SERVE_LOCK.lock().await;
     set_env("ADK_MASTER_KEY", &"0102".repeat(16));
+    set_temp_data_dir();
     // 函数级：kill switch 关 → Ok(None)（admin 服务不建、物化根不落盘）
     let db = connect_db(&temp_dsn("disabled-fn")).await;
     let section = SkillSection {
@@ -381,7 +400,9 @@ async fn disabled_section_zero_assembly() {
 
 #[tokio::test]
 async fn enabled_section_wires_all_three() {
+    let _serve_guard = SERVE_LOCK.lock().await;
     set_env("ADK_MASTER_KEY", &"0102".repeat(16));
+    set_temp_data_dir();
     // serve 链：先行连库造租户行 + 预置 1 个启用 skill（同文件 DSN——serve 与
     // 先行连接共库，default_tenant 取首租户行与预置行同租户）
     let dsn = temp_dsn("enabled-serve");
@@ -586,7 +607,9 @@ async fn reconcile_write_failure_panics_when_enabled() {
 
 #[tokio::test]
 async fn empty_tenant_no_toolset_member() {
+    let _serve_guard = SERVE_LOCK.lock().await;
     set_env("ADK_MASTER_KEY", &"0102".repeat(16));
+    set_temp_data_dir();
     // serve 链：enabled 且零 skill 行 → capabilities 仍上报（裁定留痕：能力位
     // 表态"域开启"非"有 skill"——管理面可用与工具面独立）
     let root = temp_root("empty-serve");
@@ -718,7 +741,9 @@ async fn toolset_member_resolves_after_install() {
 /// 跳过非目录项，不受占位影响。
 #[tokio::test]
 async fn build_err_caps_still_reported() {
+    let _serve_guard = SERVE_LOCK.lock().await;
     set_env("ADK_MASTER_KEY", &"0102".repeat(16));
+    set_temp_data_dir();
     let dsn = temp_dsn("builderr-serve");
     let db = connect_db(&dsn).await;
     let tenant = seed_tenant(&db).await;

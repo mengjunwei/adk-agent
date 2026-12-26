@@ -16,7 +16,7 @@ use agent::native_kernel::{
     NativeModelProvider, NativeModelSpec, NativeRuntime, NativeStores, NativeWorker,
     SessionFrameBus, SliceRunStore,
 };
-use agent::{AgentDeps, StaticToolset, StoreSessionLease, SubagentSlot};
+use agent::{AgentDeps, StaticToolset, SubagentSlot};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
@@ -257,18 +257,13 @@ impl Rig {
             )),
             // 审批域（窄表 `approval_pending` 投影 + 决定消费面）——审批闭环必需。
             approvals: Some(state.approval.clone().unwrap_or_else(|| panic!("approval"))),
-            leases: Arc::new(StoreSessionLease::new(Arc::new(
-                adk_core::InMemoryLeaseStore::new(),
-            ))),
-            native_cross_guard: None,
+            lease_store: Some(Arc::new(adk_core::InMemoryLeaseStore::new())),
             approval_timeout: std::time::Duration::from_secs(30),
-            lease_ttl: std::time::Duration::from_secs(600),
             window_slot: None,
             board: None,
             subagent: Arc::new(SubagentSlot::empty()),
             durable_runs: None,
             memory: None,
-            attended_runs: None,
             audit: None,
         });
 
@@ -979,13 +974,15 @@ async fn http_native_cancel_parked_run_clears_cards_and_late_approve_is_4101() {
 }
 
 // ---------------------------------------------------------------------------
-// ⑤ 默认开关关（native_kernel_enabled=false）：审批链走 legacy 分流零变化
+// ⑤ native 运行时缺席形态（测试夹具不注入 rt）：审批链走 legacy 双寻址零变化
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn http_default_off_keeps_legacy_approval_path() {
-    // 不注入 native 运行时（= 生产默认 `native_kernel_enabled=false`）：
-    // 审批端点走 legacy 双寻址路径，未知 id 恒 4101、不触发任何 native 侧动作。
+    // 不注入 native 运行时（夹具形态；P4 起生产装配恒有 native rt——本测试锁定
+    // 的是分流判据的 None 臂：审批端点走 legacy 双寻址路径，未知 id 恒 4101、
+    // 不触发任何 native 侧动作。遗留 legacy 卡的 REST 收敛能力在 P4 退役 legacy
+    // 执行面后仍然保留——见 run.rs approve 双寻址路径）。
     let org = http_api::test_support::minimal_org().await;
     let app = http_api::build_router(org.state.clone());
     let token = format!(
@@ -1088,18 +1085,13 @@ async fn cross_node_approve(rig: &Rig, session: Uuid, call_id: &str) -> bool {
             util_redact::Redactor::new(),
         )),
         approvals: Some(gate_b as Arc<dyn tools::ApprovalStore>),
-        leases: Arc::new(StoreSessionLease::new(Arc::new(
-            adk_core::InMemoryLeaseStore::new(),
-        ))),
-        native_cross_guard: None,
+        lease_store: Some(Arc::new(adk_core::InMemoryLeaseStore::new())),
         approval_timeout: Duration::from_secs(30),
-        lease_ttl: Duration::from_secs(600),
         window_slot: None,
         board: None,
         subagent: Arc::new(SubagentSlot::empty()),
         durable_runs: None,
         memory: None,
-        attended_runs: None,
         audit: None,
     });
     let slice = Arc::new(SliceRunStore::new(rig.stores.inner_runs.clone()));

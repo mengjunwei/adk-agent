@@ -1,5 +1,10 @@
-//! P1 灰度准入与全路由统一谓词 `use_native(session_id)`（drain-pin、免确认策略、
-//! 团队强制 Ask 规则排除）与 legacy 侧反向跨队列启动栅栏（H-1）。
+//! P4 全量准入与全路由统一谓词 `use_native(session_id)`（drain-pin、策略可解析性、
+//! 确定性 hash 直通）。
+//!
+//! P4 口径：**全类型会话一律可进 native**——三档审批策略（auto_approve / ask_when_needed /
+//! always_confirm）及其缺省归一回全部被 `native_policy_supports_approvals` 放行（P2 已放
+//! 开工具侧 Ask 挂起与人工确认挂起；本模块不再存在任何策略/规则收窄分支），默认
+//! `rollout_percent = 100` 使 hash 桶退化为直通、白名单默认为空不产生收窄。
 
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -7,11 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use adk_core::RunFilter;
 use adk_core::RunState;
 use sha2::{Digest, Sha256};
-use util::{AppError, AppResult};
 use uuid::Uuid;
-
-use crate::deps::SessionStartCrossGuard;
-use crate::durable::ATTENDED_QUEUE as LEGACY_ATTENDED_QUEUE;
 
 use super::{DynRunStore, NativeKernelConfig, SteerInboxStore};
 
@@ -36,8 +37,9 @@ pub fn native_policy_supports_approvals(settings: Option<&serde_json::Value>) ->
 ///
 /// P2 语义变更：P1 因内核无法承接人工确认而额外排除「启用强制 Ask 规则」的会话；
 /// P2 审批挂起已生产化（窄表卡片 + REST 回填 + wake 恢复），故不再排除 Ask 规则 /
-/// 需确认策略——工具侧 Ask 挂起由原生 park 路径承接。任何 DB 读失败一律 false
-/// （fail-closed：拿不准留 legacy，不冒跨链双跑风险）。
+/// 需确认策略——工具侧 Ask 挂起由原生 park 路径承接。行缺失/DB 读失败归 false
+///（调用方 submit 的会话归属校验会以明确错误收口——P4 起 legacy 已退役，false 只
+/// 影响 submit 的准入复核，不再有「切回 legacy」的旁路）。
 pub async fn session_admits_native_policy(db: &db_core::Database, session_id: Uuid) -> bool {
     use sea_orm::EntityTrait;
     let row = match db_entities::sessions::Entity::find_by_id(session_id)
@@ -47,16 +49,11 @@ pub async fn session_admits_native_policy(db: &db_core::Database, session_id: Uu
         Ok(Some(r)) => r,
         Ok(None) => return false,
         Err(e) => {
-            tracing::warn!(session_id = %session_id, error = %e, "native 准入读取会话策略失败，留 legacy");
+            tracing::warn!(session_id = %session_id, error = %e, "native 准入读取会话策略失败");
             return false;
         }
     };
     native_policy_supports_approvals(row.settings.as_ref())
-}
-
-#[async_trait::async_trait]
-pub trait NativeRoutePredicate: Send + Sync {
-    async fn use_native(&self, session_id: Uuid) -> bool;
 }
 
 /// 全路由统一判定门（无会话级缓存，杜绝开关切换时 TTL 缓存引起的读链漂移）：
@@ -148,15 +145,15 @@ impl NativeAdmissionGate {
     }
 
     pub async fn use_native(&self, session_id: Uuid) -> bool {
-        // ① drain-pin 最高优先：即使 enabled/rollout 被调 0，存量 native 非终态会话仍走 native。
+        // ① drain-pin 最高优先：即使 enabled/rollout 被调低，存量 native 非终态会话
+        //    仍走 native（读链一致性：run_status/stream 在该窗口按 native 口径应答）。
         match self.native_non_terminal(session_id).await {
             Ok(true) => return true,
             Ok(false) => {}
             Err(e) => {
-                // native 存储读失败时不冒险切去 legacy 并发写：开关开着就保守留 native
-                //（后续 submit 会因存储错明确失败而非 legacy 双执行）。
-                tracing::warn!(session_id = %session_id, error = %e.message, "native 非终态查询失败，保守留 native 链路");
-                return self.enabled.load(Ordering::SeqCst);
+                // P4：native 是唯一链路，查询失败无 legacy 可退——按未钉住继续走
+                // ②③（submit 自身的归属校验/入队会以真实存储错误收口）。
+                tracing::warn!(session_id = %session_id, error = %e.message, "native 非终态查询失败（唯一链路，按未钉住继续）");
             }
         }
         // M-P1-1：终态行/帧发射中过渡窗口同样钉在 native（完成标记写入后才解除）。
@@ -174,7 +171,8 @@ impl NativeAdmissionGate {
         {
             return true;
         }
-        // ② 新会话准入：开关 + 白名单/确定性 hash。
+        // ② 新会话准入：开关 + 白名单/确定性 hash（P4 默认 enabled=true 且
+        //    rollout=100 使 hash 恒命中——机制保留作显式流量整形位）。
         if !self.enabled.load(Ordering::SeqCst) {
             return false;
         }
@@ -190,74 +188,9 @@ impl NativeAdmissionGate {
         if !(in_whitelist || hash_hit) {
             return false;
         }
-        // ③ 生效免确认策略 + 无团队强制 Ask 规则。
+        // ③ 生效审批策略可解析（三档任一 / 缺省归一）。
         session_admits_native_policy(&self.db, session_id).await
     }
-}
-
-#[async_trait::async_trait]
-impl NativeRoutePredicate for NativeAdmissionGate {
-    async fn use_native(&self, session_id: Uuid) -> bool {
-        self.use_native(session_id).await
-    }
-}
-
-/// legacy `AgentService::run` 在取得会话 guard 后调用的反向栅栏（`AgentDeps.native_cross_guard`）。
-pub struct NativeLegacyCrossGuard {
-    native_runs: DynRunStore,
-    native_queue: String,
-}
-
-impl NativeLegacyCrossGuard {
-    pub fn new(native_runs: DynRunStore, native_queue: impl Into<String>) -> Self {
-        Self {
-            native_runs,
-            native_queue: native_queue.into(),
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl SessionStartCrossGuard for NativeLegacyCrossGuard {
-    async fn check_legacy_can_start(&self, session_id: Uuid) -> AppResult<()> {
-        let rows = self
-            .native_runs
-            .list(
-                RunFilter::default()
-                    .queue(&self.native_queue)
-                    .session_id(session_id.to_string())
-                    .states([RunState::Queued, RunState::Running, RunState::Waiting])
-                    .limit(1),
-            )
-            .await
-            .map_err(|e| AppError::Database(format!("native 跨链栅栏查询失败：{e}")))?;
-        if !rows.is_empty() {
-            return Err(AppError::Conflict(
-                "会话在 native 队列存在未完结 run（跨链互斥栅栏）".into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// 供 native submit 在会话准入锁内查 legacy `attended` 非终态行。
-pub(crate) async fn legacy_attended_non_terminal(
-    runs: &DynRunStore,
-    tenant_id: Uuid,
-    session_id: Uuid,
-) -> AppResult<bool> {
-    let rows = runs
-        .list(
-            RunFilter::default()
-                .queue(LEGACY_ATTENDED_QUEUE)
-                .app_name(tenant_id.to_string())
-                .session_id(session_id.to_string())
-                .states([RunState::Queued, RunState::Running, RunState::Waiting])
-                .limit(1),
-        )
-        .await
-        .map_err(|e| AppError::Database(format!("查询 legacy attended 非终态行失败：{e}")))?;
-    Ok(!rows.is_empty())
 }
 
 #[cfg(test)]

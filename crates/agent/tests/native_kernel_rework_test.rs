@@ -312,10 +312,11 @@ async fn mp1_2_write_short_lock_separate_namespace_no_false_409() {
         inner: adk_core::InMemoryLeaseStore::new(),
         acquire_resources: Mutex::new(Vec::new()),
     });
-    let leases: Arc<dyn agent::SessionLease> = Arc::new(agent::StoreSessionLease::new(
-        spy_store.clone() as Arc<dyn adk_core::LeaseStore>,
-    ));
-    let deps = fx.make_deps_with(leases, None);
+    // P4：写短锁直接持底层框架 LeaseStore（guard 桥已退役）
+    let deps = fx.make_deps_with_lease_store(
+        Some(spy_store.clone() as Arc<dyn adk_core::LeaseStore>),
+        None,
+    );
     let slice_runs = Arc::new(SliceRunStore::new(stores.inner_runs.clone()));
     let frames = fx.bus_for_node();
     let executor = Arc::new(NativeExecutor::new(

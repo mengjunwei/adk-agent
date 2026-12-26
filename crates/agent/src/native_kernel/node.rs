@@ -21,12 +21,12 @@ use tokio_util::sync::CancellationToken;
 use util::{AppError, AppResult};
 use uuid::Uuid;
 
-use super::admission::{NativeAdmissionGate, legacy_attended_non_terminal};
+use super::admission::NativeAdmissionGate;
 use super::executor::{NativeExecutor, SteerBridge, run_input_to_json};
 use super::fence::with_session_write_lock;
 use super::{
-    ADMISSION_LOCK_TTL_SECS, NATIVE_EXHAUST_ERROR_PREFIX, NATIVE_TARGET, NativeKernelConfig,
-    NativeStores, SessionFrameBus, SliceRunStore, adk_to_app,
+    NATIVE_EXHAUST_ERROR_PREFIX, NATIVE_TARGET, NativeKernelConfig, NativeStores, SessionFrameBus,
+    SliceRunStore, adk_to_app,
 };
 use crate::deps::AgentDeps;
 use crate::deps::RunInput;
@@ -274,7 +274,7 @@ async fn emit_marked_once(
             return false;
         }
     }
-    let appended = with_session_write_lock(deps.leases.as_ref(), session_id, || async {
+    let appended = with_session_write_lock(deps.lease_store.as_ref(), session_id, || async {
         deps.transcript_append(session_id, row).await
     })
     .await;
@@ -686,69 +686,6 @@ pub(crate) async fn enqueue_native_run_inner(
     }
 }
 
-/// H-1 跨链互斥临界区（`POST /run` submit 与 P3 steer Returned/滞留转投共用）：
-/// 先抢与 legacy `AgentService::run` 完全相同的 `deps.leases` `session:{id}` guard
-/// （短 TTL 15s），持锁期间查 legacy `attended` 非终态行并 enqueue 落库，最后释放
-/// guard——与 legacy guard 后的 `check_legacy_can_start` 反向栅栏互为临界区，双向
-/// 消灭 check-then-act TOCTOU 双执行。锁为**单次 fail-fast 不重试**：legacy 持锁
-/// 期间 native 必须当场 Conflict（调用方按各自语义重试）。
-#[allow(clippy::too_many_arguments)] // 入队上下文参数面（与 enqueue_native_run_inner 对齐）
-pub(crate) async fn submit_with_cross_chain_lock(
-    deps: &AgentDeps,
-    slice_runs: &SliceRunStore,
-    steer_store: &super::SteerInboxStore,
-    config: &NativeKernelConfig,
-    tenant_id: Uuid,
-    team_id: Uuid,
-    owner_user_id: Uuid,
-    session_id: Uuid,
-    input: &RunInput,
-    on_conflict: OnConflict,
-    idempotency_key: String,
-) -> AppResult<SubmittedNativeRun> {
-    // 跨链准入 guard（`session:{id}`，与 legacy 执行 guard 同一资源）：只在本临界区短暂持有。
-    // M-P1-2：写短锁已迁至独立 `native-tx-write:{id}` 命名空间，此处不会再与终态落行/purge 写抢锁；
-    // 锁顺序：跨链准入锁内只做查行与 `adk_runs` 入队（`enqueue_native_run_inner` 内仅只读探测终态标记，
-    // 绝不获取写短锁），写短锁闭包内绝不反向申请跨链准入锁，无锁顺序环。
-    let guard = deps
-        .leases
-        .acquire(
-            session_id,
-            Uuid::now_v7(),
-            Duration::from_secs(ADMISSION_LOCK_TTL_SECS),
-        )
-        .await?
-        .ok_or_else(|| {
-            AppError::Conflict("会话锁被其他执行体或并发提交持有（跨链互斥栅栏）".into())
-        })?;
-    let inner: AppResult<SubmittedNativeRun> = async {
-        if legacy_attended_non_terminal(slice_runs.inner(), tenant_id, session_id).await? {
-            return Err(AppError::Conflict(
-                "会话在 legacy attended 队列存在未完结 run（跨链互斥拒绝）".into(),
-            ));
-        }
-        enqueue_native_run_inner(
-            deps,
-            slice_runs,
-            steer_store,
-            config,
-            tenant_id,
-            team_id,
-            owner_user_id,
-            session_id,
-            input,
-            on_conflict,
-            idempotency_key,
-        )
-        .await
-    }
-    .await;
-    if let Err(e) = deps.leases.release(guard).await {
-        tracing::warn!(session_id = %session_id, error = %e, "native submit 释放准入短 guard 失败");
-    }
-    inner
-}
-
 /// 无状态控制面：任意节点构造一份即可服务入队、活跃查询、取消、审批（H-2 幂等）与 steer。
 pub struct NativeControlPlane {
     pub(crate) config: NativeKernelConfig,
@@ -806,8 +743,10 @@ impl NativeControlPlane {
             .states([RunState::Queued, RunState::Running, RunState::Waiting])
     }
 
-    /// 入队（H-1 跨链原子互斥段）：先复核 `use_native`（双保险），再走
-    /// [`submit_with_cross_chain_lock`]（`session:{id}` 跨链准入锁临界区）。
+    /// 入队（P4：H-1 跨链准入锁已随 legacy 执行面退役——native submit 间由
+    /// `concurrency_key` + `OnConflict` 唯一仲裁；先复核 `use_native` 准入双保险，
+    /// 再走 [`enqueue_native_run_inner`]（终态发射沉降栅栏 + 入队落库）。
+    #[allow(clippy::too_many_arguments)] // 入队上下文参数面
     pub async fn submit(
         &self,
         tenant_id: Uuid,
@@ -821,10 +760,10 @@ impl NativeControlPlane {
             && !gate.use_native(session_id).await
         {
             return Err(AppError::Conflict(
-                "会话未命中 native 灰度准入（或已切回 legacy）".into(),
+                "会话未命中 native 准入（准入复核未通过）".into(),
             ));
         }
-        submit_with_cross_chain_lock(
+        enqueue_native_run_inner(
             &self.deps,
             &self.runs,
             &self.stores.steer,

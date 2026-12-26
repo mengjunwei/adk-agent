@@ -22,8 +22,6 @@ pub mod team;
 pub mod tenant;
 pub mod uploads;
 
-pub use run::RunRegistry;
-
 /// DbErr → AppError 统一映射（auth.rs/sessions.rs 同款惯例；db-core 不提供 map_db_err）。
 pub(crate) fn db_err(e: sea_orm::DbErr) -> util::AppError {
     util::AppError::Database(e.to_string())

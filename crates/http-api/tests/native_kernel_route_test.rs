@@ -1,11 +1,10 @@
 //! P1 HTTP 跨实例原生多节点路由集成测试（`cluster` feature：真实 `sse_routing_mw` 与完整中间件链）。
 //! 节点 A 跑原生 worker 执行；节点 B 无 worker（纯控制面/API 接入）——两实例共享 SQLite 会话库、
-//! 原生 run SQLite 库（各自独立连接池）与同一 `MemoryPubSub` broker（各自独立 `EventBus` 实例），
-//! 各自独立本机 `RunRegistry`。验证原生路由跨实例全链无 307、SSE 终态干净收尾；legacy 仍按原 307。
+//! 原生 run SQLite 库（各自独立连接池）与同一 `MemoryPubSub` broker（各自独立 `EventBus` 实例）。
+//! P4 起 307/sticky 已退役：执行面请求在任意实例一律本机处理（B 无 worker 也能 submit/查询/取消）。
 
 #![cfg(feature = "cluster")]
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +17,7 @@ use agent::native_kernel::{
 use agent::{AgentDeps, StaticToolset};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
-use http_api::routing::ClusterRouter;
+use http_api::routing::ClusterSessionGate;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -45,33 +44,6 @@ impl SessionFrameBus for FrameBus {
     ) -> futures::future::BoxFuture<'a, util::AppResult<tokio::sync::mpsc::Receiver<wire::SseEvent>>>
     {
         Box::pin(async move { self.0.subscribe_session(session_id).await })
-    }
-}
-
-struct TestView {
-    nodes: Vec<cluster::NodeView>,
-}
-impl TestView {
-    fn new(raw: Vec<(String, String, u64)>) -> Self {
-        Self {
-            nodes: raw
-                .into_iter()
-                .map(|(addr, uuid, sessions)| cluster::NodeView {
-                    node_id: addr.clone(),
-                    uuid,
-                    addr,
-                    state: "Alive".into(),
-                    heartbeat: 1,
-                    load: HashMap::from([("sessions".to_string(), sessions.to_string())]),
-                })
-                .collect(),
-        }
-    }
-}
-#[async_trait::async_trait]
-impl cluster::MembershipView for TestView {
-    async fn live_nodes(&self) -> Vec<cluster::NodeView> {
-        self.nodes.clone()
     }
 }
 
@@ -137,18 +109,13 @@ fn deps_for(
             util_redact::Redactor::new(),
         )),
         approvals: None,
-        leases: Arc::new(agent::StoreSessionLease::new(Arc::new(
-            adk_core::InMemoryLeaseStore::new(),
-        ))),
-        native_cross_guard: None,
+        lease_store: Some(Arc::new(adk_core::InMemoryLeaseStore::new())),
         approval_timeout: Duration::from_secs(30),
-        lease_ttl: Duration::from_secs(600),
         window_slot: None,
         board: None,
         subagent: Arc::new(agent::SubagentSlot::empty()),
         durable_runs: None,
         memory: None,
-        attended_runs: None,
         audit: None,
     })
 }
@@ -266,43 +233,18 @@ impl HttpRig {
         assert!(st_a.inject_native_kernel(rt_a));
         assert!(st_b.inject_native_kernel(rt_b));
 
-        let remote_uuid = "01940000-0000-7000-8000-000000000099";
-        let remote_addr = "http://10.0.0.99:8080";
-        let make_cluster_router =
-            |st: &http_api::state::AppState, self_addr: &str, self_id: Uuid| {
-                let view = Arc::new(TestView::new(vec![(
-                    remote_addr.to_string(),
-                    remote_uuid.to_string(),
-                    0,
-                )]));
-                let lease =
-                    agent::StoreSessionLease::new(Arc::new(adk_core::InMemoryLeaseStore::new()));
-                let sr = Arc::new(cluster::SessionRouter::new(
-                    Arc::new(st.db.clone()),
-                    view as Arc<dyn cluster::MembershipView>,
-                    lease,
-                    Arc::new(st.transcript.clone()),
-                    self_addr.to_string(),
-                    self_id,
-                ));
-                Arc::new(ClusterRouter {
-                    router: sr,
-                    self_node: self_addr.to_string(),
-                    self_node_uuid: self_id,
-                    probe: kv_redis::test_support::static_probe(true),
-                    auth: st.auth.clone(),
-                    db: st.db.clone(),
-                    native_gate: Some(
-                        gate.clone() as Arc<dyn agent::native_kernel::NativeRoutePredicate>
-                    ),
-                })
-            };
-        let id_a = Uuid::now_v7();
-        let id_b = Uuid::now_v7();
-        let cr_a = make_cluster_router(&st_a, "http://10.0.0.2:8080", id_a);
-        let cr_b = make_cluster_router(&st_b, "http://10.0.0.3:8080", id_b);
-        let app_a = http_api::build_router_with_cluster(st_a.clone(), cr_a);
-        let app_b = http_api::build_router_with_cluster(st_b.clone(), cr_b);
+        // P4：执行面会话门只剩鉴权 + 存在性 + 审计作用域（无路由判定分支）——
+        // 两实例同构装配，A/B 均本机处理全部执行面请求。
+        let make_gate = |st: &http_api::state::AppState| {
+            Arc::new(ClusterSessionGate {
+                auth: st.auth.clone(),
+                db: st.db.clone(),
+            })
+        };
+        let gate_a = make_gate(&st_a);
+        let gate_b = make_gate(&st_b);
+        let app_a = http_api::build_router_with_cluster(st_a.clone(), gate_a);
+        let app_b = http_api::build_router_with_cluster(st_b.clone(), gate_b);
         let token = format!(
             "Bearer {}",
             http_api::test_support::sign_access_token(owner)
@@ -902,25 +844,24 @@ async fn http_cross_instance_steer_and_cancel_no_307() {
 }
 
 // ---------------------------------------------------------------------------
-// 测试 3：同一 `sse_routing_mw` 下 native 四路径放行 200、legacy 会话照旧 307
+// 测试 3：同一 `sse_routing_mw` 下执行面请求一律本机处理（P4：307 分支不存在）
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn middleware_native_paths_bypass_307_while_legacy_session_still_redirects() {
+async fn middleware_execution_paths_pass_through_locally_without_307() {
     let rig = HttpRig::new(
         Arc::new(llm::test_support::MockLlm::new("idle", vec![])),
         Vec::new(),
     )
     .await;
     let s_nat = rig.session(true).await;
-    // P2 语义变更：`ask_when_needed`（默认策略）已准入 native（审批挂起生产化），
-    // 故「legacy 会话」不再由策略档区分，改由灰度面制造——`rollout=0` + 仅白名单
-    // `s_nat` 命中，`s_leg` 不在白名单即留 legacy（对外默认开关/比例零变化的同一套谓词）。
+    // 准入未命中形态（gate 关 + rollout=0）：P4 起无 legacy 可回——中间件无路由
+    // 判定，请求照样本机放行，由 handler/控制面给出业务结果或明确错误。
     rig.gate.set_whitelist(vec![s_nat]);
     rig.gate.set_rollout_percent(0);
-    let s_leg = rig.session(false).await; // 默认 settings，但不在白名单 → legacy
+    let s_unadmitted = rig.session(false).await; // 不在白名单 → use_native=false
 
-    // native 四条路径：/run (GET run_status)、/run/stream、/steer、/cancel 全部直接本机处理非 307。
+    // native 会话四条路径：/run (GET run_status)、/run/stream、/steer、/cancel 全部本机处理非 307。
     let r1 = rig
         .send(
             &rig.app_b,
@@ -966,30 +907,42 @@ async fn middleware_native_paths_bypass_307_while_legacy_session_still_redirects
         .await;
     assert_eq!(r4.status(), StatusCode::OK, "native run/stream 200 非 307");
 
-    // legacy 会话在同一路由器中间件上仍走原 decide → 307 到远端 FakeView 节点，Location 含完整路径。
-    let l1 = rig
-        .send(
-            &rig.app_b,
+    // 准入未命中会话同样绝不 307（中间件无 decide/assign 分支——历史 sticky 行/
+    // 灰度面对路由零影响）；POST run 的准入复核在 submit/控制面层给出显式错误，
+    // 不再回退 legacy 重定向。
+    for (method, path, body) in [
+        (
             Method::POST,
-            &format!("/api/sessions/{s_leg}/run"),
-            &serde_json::json!({"messages":[{"role":"user","text":"hi"}]}),
-        )
-        .await;
+            format!("/api/sessions/{s_unadmitted}/run"),
+            serde_json::json!({"messages":[{"role":"user","text":"hi"}]}),
+        ),
+        (
+            Method::GET,
+            format!("/api/sessions/{s_unadmitted}/run"),
+            serde_json::Value::Null,
+        ),
+        (
+            Method::POST,
+            format!("/api/sessions/{s_unadmitted}/cancel"),
+            serde_json::Value::Null,
+        ),
+    ] {
+        let resp = rig.send(&rig.app_b, method, &path, &body).await;
+        assert_ne!(
+            resp.status(),
+            StatusCode::TEMPORARY_REDIRECT,
+            "P4：{path} 绝不 307（实际 {}）",
+            resp.status()
+        );
+        assert!(
+            resp.headers().get("location").is_none(),
+            "{path} 不得携带 Location"
+        );
+    }
     assert_eq!(
-        l1.status(),
-        StatusCode::TEMPORARY_REDIRECT,
-        "legacy 会话必须照旧 307：{}",
-        l1.status()
-    );
-    let loc = l1
-        .headers()
-        .get("location")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
-    assert!(
-        loc.starts_with("http://10.0.0.99:8080/api/sessions/"),
-        "307 Location 指向远端执行节点：{loc}"
+        rig.assignments_count(s_unadmitted).await,
+        0,
+        "准入未命中会话零 assignment 落行（表停写）"
     );
 
     rig.cleanup().await;
@@ -1118,8 +1071,10 @@ async fn http_h1_rollback_switch_drains_native_session_and_blocks_dual_409() {
     );
     assert!(
         !rig.gate.use_native(sid).await,
-        "native 排空后谓词才放该会话回 legacy"
+        "排空后（无非终态行 + 开关关）谓词不再钉 native"
     );
+    // P4：谓词翻 false 也不再回 legacy/307——执行面请求仍本机处理（中间件无路由
+    // 判定），run_status 走 native 控制面报空闲，assignment 全程零写入。
     let st_after = rig
         .send(
             &rig.app_b,
@@ -1128,15 +1083,20 @@ async fn http_h1_rollback_switch_drains_native_session_and_blocks_dual_409() {
             &serde_json::Value::Null,
         )
         .await;
-    assert_eq!(
+    assert_ne!(
         st_after.status(),
         StatusCode::TEMPORARY_REDIRECT,
-        "排空后才回 legacy 307 链"
+        "P4：排空后绝不 307（legacy 路由分支已退役）"
+    );
+    assert_eq!(
+        st_after.status(),
+        StatusCode::OK,
+        "排空后 run_status 仍本机应答"
     );
     assert_eq!(
         rig.assignments_count(sid).await,
-        1,
-        "仅回 legacy 后才由 legacy assign 落 assignment 行"
+        0,
+        "全程 assignment 零写入（表停写）"
     );
     rig.cleanup().await;
 }

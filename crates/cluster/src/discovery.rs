@@ -191,3 +191,26 @@ impl Discovery {
         let _ = self.handle.initiate_shutdown();
     }
 }
+
+// ---------------------------------------------------------------------------
+// 成员存活视图抽象（P4 起 sticky 路由/307 已退役；本 trait 仅剩 NodeSync 的
+// gossip 视图 → nodes 表同步消费面，P5 评估 Discovery 整体退役时一并处理）
+// ---------------------------------------------------------------------------
+
+/// 成员存活视图（发现层抽象：生产是 Discovery，测试用假视图）。
+#[async_trait::async_trait]
+pub trait MembershipView: Send + Sync {
+    /// 当前存活节点（state == "Alive"）。
+    async fn live_nodes(&self) -> Vec<NodeView>;
+}
+
+#[async_trait::async_trait]
+impl MembershipView for Discovery {
+    async fn live_nodes(&self) -> Vec<NodeView> {
+        self.members()
+            .await
+            .into_iter()
+            .filter(|v| v.state == "Alive")
+            .collect()
+    }
+}

@@ -1,48 +1,23 @@
-//! 软收尾 wrapper（best-practices §2.2，P1-1）：捕获两类终局错误（Max iterations /
-//! model.empty_response）后追加一次禁工具纯文本总结 run，硬 Err 变体面收尾。
+//! 软收尾 wrapper（best-practices §2.2，P1-1）单元面：软终局错误判定 + wrapper
+//! 身份一致性（goal 无人值守链仍消费 SoftFinishAgent）。P4 起经 `AgentService::run`
+//! 的端到端软收尾用例随 legacy attended 执行面退役（wrapper 在 goal 链的行为由
+//! server-core goal 装配与框架消费面承接）。
 //! 证据：llm_agent.rs:4471-4477（超限）、5324-5334（空轮）均不经 recover_model_error
 //! → PlatformHooks 拦不住，wrapper 是唯一捕获点（两机制正交）。
 use std::sync::Arc;
 use std::time::Duration;
 
-use adk_core::{
-    AdkError, Agent, Content, ErrorCategory, ErrorComponent, Llm, LlmRequest, LlmResponse,
-    LlmResponseStream,
-};
+use adk_core::{AdkError, Agent, ErrorCategory, ErrorComponent};
 use adk_session::SessionService as _;
-use agent::{AgentDeps, AgentService, RunInput, SoftFinishAgent, StoreSessionLease};
-use llm::test_support::{self, MockLlm};
+use agent::{AgentDeps, SoftFinishAgent};
 use sea_orm::ActiveModelTrait;
 use sea_orm::ActiveValue::Set;
-use wire::SseEvent;
-
-/// 全局 mock 与其他 install_default 测试互斥（段内串行避免脚本互踩）。
-static MOCK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct FixedKeyProvider([u8; 32]);
 
 impl util_crypto::KeyProvider for FixedKeyProvider {
     fn master_key(&self) -> util::AppResult<[u8; 32]> {
         Ok(self.0)
-    }
-}
-
-// ---- 夹具（形态同 run_flow_test） ----
-
-#[derive(Default)]
-struct SharedSink(std::sync::Mutex<Vec<SseEvent>>);
-
-#[async_trait::async_trait]
-impl agent::EventSink for SharedSink {
-    async fn send(&mut self, sse: SseEvent) -> util::AppResult<()> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).push(sse);
-        Ok(())
-    }
-}
-
-impl SharedSink {
-    fn snapshot(&self) -> Vec<SseEvent> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 }
 
@@ -87,22 +62,14 @@ async fn setup() -> AgentDeps {
             util_redact::Redactor::new(),
         )),
         approvals: None,
-        leases: Arc::new(StoreSessionLease::new(Arc::new(
-            adk_core::InMemoryLeaseStore::new(),
-        ))),
-        native_cross_guard: None,
+        lease_store: Some(Arc::new(adk_core::InMemoryLeaseStore::new())),
         approval_timeout: Duration::from_secs(30),
-        lease_ttl: Duration::from_secs(600), // 测试缺省档（= [ha] 缺省）
         window_slot: None,
         board: None,
         subagent: std::sync::Arc::new(agent::SubagentSlot::empty()),
-        // 无人值守 run store（Task 5）：本测试为 attended 路径，恒 None
         durable_runs: None,
-        // 记忆后端（[memory] 域）：本测试不装配，恒 None（零泄漏缺省）
         memory: None,
-        // attended durable 镜像面（HA H2）：测试形态不装配，恒 None
-        attended_runs: None,
-        audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
+        audit: None,
     }
 }
 
@@ -118,7 +85,6 @@ async fn seed_and_session(
         name: Set("测试租户".into()),
         brand_ref: Set(None),
         created_at: Set(chrono::Utc::now()),
-
         status: Set(1),
     }
     .insert(deps.db.conn())
@@ -188,20 +154,6 @@ async fn seed_and_session(
         .await
         .unwrap_or_else(|e| panic!("session 创建失败：{e}"));
     team
-}
-
-fn run_input(run_id: &str) -> RunInput {
-    RunInput {
-        run_id: run_id.into(),
-        trace_id: format!("trace-{run_id}"),
-        messages: vec![wire::dto::RunMessage {
-            role: "user".into(),
-            text: "帮我处理一个任务".into(),
-        }],
-        attachments: vec![],
-        model_override: None,
-        thinking: false,
-    }
 }
 
 // ---- 单元：两类软终局错误判定 ----
@@ -286,144 +238,4 @@ async fn wrapper_identity_matches_inner() {
         wrapper.sub_agents().is_empty(),
         "官方 Wrapper 模式：sub_agents 为空"
     );
-}
-
-// ---- 端到端：空轮触发收尾 ----
-
-#[tokio::test]
-async fn empty_response_triggers_soft_finish() {
-    let _mock_guard = MOCK_LOCK.lock().await;
-    let deps = setup().await;
-    let tenant = uuid::Uuid::now_v7();
-    let owner = uuid::Uuid::now_v7();
-    let session = uuid::Uuid::now_v7();
-    let team = seed_and_session(&deps, tenant, owner, session).await;
-    // 空轮帧：content=None + turn_complete=true → LlmAgent 判 empty_response Err；
-    // 第二次调用（finisher）返回收尾文本。
-    let empty_frame = LlmResponse {
-        turn_complete: true,
-        ..Default::default()
-    };
-    let mock = Arc::new(MockLlm::new(
-        "mock-sf",
-        vec![
-            vec![empty_frame],
-            vec![llm_final_text(
-                "已处理到一半：任务目标已确认，建议稍后重试。",
-            )],
-        ],
-    ));
-    test_support::install_default(mock.clone());
-    let svc = AgentService::new(deps);
-    let mut sink = SharedSink::default();
-    svc.run(
-        tenant,
-        team,
-        owner,
-        session,
-        run_input("run-sf1"),
-        &mut sink,
-    )
-    .await
-    .unwrap_or_else(|e| panic!("空轮必须被软收尾兜住而非 Err：{e:?}"));
-    test_support::reset_default();
-    let recorded = mock.recorded();
-    assert_eq!(
-        recorded.len(),
-        2,
-        "inner 失败后必须发起 finisher 第二次模型调用，实际 {} 次",
-        recorded.len()
-    );
-    let evs = sink.snapshot();
-    let finished_text = evs.iter().any(|e| match e {
-        SseEvent::TextDelta { delta } => delta.contains("已处理到一半"),
-        _ => false,
-    });
-    assert!(finished_text, "收尾文本必须经 SSE 下发，实际 {evs:?}");
-    let last_ok = matches!(&evs.last(), Some(SseEvent::RunFinished { .. }));
-    assert!(last_ok, "run 以正常终态收尾，实际末帧 {evs:?}");
-}
-
-// ---- 端到端：收尾失败回退原始错误 ----
-
-/// 两阶段自定义 Llm：第一次返回空轮流（触发软收尾），第二次（finisher）直接 Err。
-struct TwoPhaseLlm {
-    first_done: std::sync::Mutex<bool>,
-}
-
-#[async_trait::async_trait]
-impl Llm for TwoPhaseLlm {
-    fn name(&self) -> &str {
-        "two-phase"
-    }
-    fn context_window(&self) -> Option<u64> {
-        Some(128_000)
-    }
-    async fn generate_content(
-        &self,
-        _req: LlmRequest,
-        _stream: bool,
-    ) -> adk_core::Result<LlmResponseStream> {
-        let mut first = self.first_done.lock().unwrap_or_else(|p| p.into_inner());
-        if !*first {
-            *first = true;
-            let r = LlmResponse {
-                turn_complete: true,
-                ..Default::default()
-            };
-            return Ok(Box::pin(futures::stream::iter(vec![Ok(r)])));
-        }
-        Err(AdkError::new(
-            ErrorComponent::Model,
-            ErrorCategory::Unavailable,
-            "model.unavailable",
-            "收尾轮上游也挂了",
-        ))
-    }
-}
-
-#[tokio::test]
-async fn finisher_failure_falls_back_to_original_error() {
-    let _mock_guard = MOCK_LOCK.lock().await;
-    test_support::reset_default(); // 清掉可能残留的全局 mock，走 TwoPhaseLlm
-    let deps = setup().await;
-    let tenant = uuid::Uuid::now_v7();
-    let owner = uuid::Uuid::now_v7();
-    let session = uuid::Uuid::now_v7();
-    let team = seed_and_session(&deps, tenant, owner, session).await;
-    test_support::install_default(Arc::new(TwoPhaseLlm {
-        first_done: std::sync::Mutex::new(false),
-    }));
-    let svc = AgentService::new(deps);
-    let mut sink = SharedSink::default();
-    let res = svc
-        .run(
-            tenant,
-            team,
-            owner,
-            session,
-            run_input("run-sf2"),
-            &mut sink,
-        )
-        .await;
-    test_support::reset_default();
-    let err = match res {
-        Err(e) => e,
-        Ok(()) => panic!("收尾轮失败必须回退原始错误上抛"),
-    };
-    // 原始空轮错误优先于收尾轮的网络错误（fail-back 语义）。svc 出口为 AppError
-    //（pump 唯一信封出口转 Upstream，message = 原始 code + message）。
-    match &err {
-        util::AppError::Upstream(msg) => assert!(
-            msg.contains("model.empty_response"),
-            "原始空轮错误优先（fail-back），实际 {msg}"
-        ),
-        other => panic!("应为 Upstream 变体，实际 {other:?}"),
-    }
-}
-
-fn llm_final_text(text: &str) -> LlmResponse {
-    let mut r = LlmResponse::new(Content::new("model").with_text(text));
-    r.turn_complete = true;
-    r
 }
