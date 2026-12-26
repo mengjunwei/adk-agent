@@ -264,7 +264,18 @@ async fn emit_marked_once(
         tracing::warn!(session_id = %session_id, error = ?e, "终态帧 bus 发布失败（transcript 行已落可回放）");
     }
     if let Err(e) = stores.steer.complete_terminal_marker(&key).await {
-        tracing::warn!(session_id = %session_id, error = %e, "终态完成标记落库失败");
+        // 未完成标记会把 `session_pending_terminal_biz` 的分支 A（`completed_at_us IS
+        // NULL` 且 120s 内）长期挂成「未完结」——`run_status`/`use_native`/`submit` 全部
+        // 误报忙，P1 硬删回滚用例的 `run_status 不永久卡 unfinished` 在此稳定超时
+        // （本机 10~37% 复现）。此时 transcript 行已落、`terminal_lifecycle_row_exists`
+        // 预查已能防重复发射，故释放标记是安全的自愈口径：标记收敛为「已完成或不存在」，
+        // 绝不留「已抢占未完成」的悬挂态。
+        tracing::warn!(
+            session_id = %session_id,
+            error = %e,
+            "终态完成标记落库失败，释放标记自愈（防未完结标记卡住 run_status）"
+        );
+        let _ = stores.steer.release_terminal_marker(&key).await;
     }
     true
 }
