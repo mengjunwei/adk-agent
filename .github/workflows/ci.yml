@@ -58,10 +58,11 @@ jobs:
         with: { components: "rustfmt,clippy" }
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
-      - run: cargo clippy -p http-api -p server-core -p server -p cluster -p consensus -p kv-redis --features server/cluster --all-targets -- -D warnings
+      # P5 起 consensus crate 已退役——五 crate 口径（与 CLAUDE.md 门禁一致）
+      - run: cargo clippy -p http-api -p server-core -p server -p cluster -p kv-redis --features server/cluster --all-targets -- -D warnings
       - run: cargo test -p http-api --features cluster
       - run: cargo test -p server-core --features cluster
-      - run: cargo test -p cluster -p consensus -p kv-redis
+      - run: cargo test -p cluster -p kv-redis
   db-matrix:
     name: 迁移三库矩阵（mysql/postgres 容器）
     runs-on: ubuntu-latest
