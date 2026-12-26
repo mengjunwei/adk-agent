@@ -22,7 +22,7 @@ use util::{AppError, AppResult};
 use uuid::Uuid;
 
 use super::admission::{NativeAdmissionGate, legacy_attended_non_terminal};
-use super::executor::{NativeExecutor, run_input_to_json};
+use super::executor::{NativeExecutor, SteerBridge, run_input_to_json};
 use super::fence::with_session_write_lock;
 use super::{
     ADMISSION_LOCK_TTL_SECS, NATIVE_EXHAUST_ERROR_PREFIX, NATIVE_TARGET, NativeKernelConfig,
@@ -686,6 +686,69 @@ pub(crate) async fn enqueue_native_run_inner(
     }
 }
 
+/// H-1 跨链互斥临界区（`POST /run` submit 与 P3 steer Returned/滞留转投共用）：
+/// 先抢与 legacy `AgentService::run` 完全相同的 `deps.leases` `session:{id}` guard
+/// （短 TTL 15s），持锁期间查 legacy `attended` 非终态行并 enqueue 落库，最后释放
+/// guard——与 legacy guard 后的 `check_legacy_can_start` 反向栅栏互为临界区，双向
+/// 消灭 check-then-act TOCTOU 双执行。锁为**单次 fail-fast 不重试**：legacy 持锁
+/// 期间 native 必须当场 Conflict（调用方按各自语义重试）。
+#[allow(clippy::too_many_arguments)] // 入队上下文参数面（与 enqueue_native_run_inner 对齐）
+pub(crate) async fn submit_with_cross_chain_lock(
+    deps: &AgentDeps,
+    slice_runs: &SliceRunStore,
+    steer_store: &super::SteerInboxStore,
+    config: &NativeKernelConfig,
+    tenant_id: Uuid,
+    team_id: Uuid,
+    owner_user_id: Uuid,
+    session_id: Uuid,
+    input: &RunInput,
+    on_conflict: OnConflict,
+    idempotency_key: String,
+) -> AppResult<SubmittedNativeRun> {
+    // 跨链准入 guard（`session:{id}`，与 legacy 执行 guard 同一资源）：只在本临界区短暂持有。
+    // M-P1-2：写短锁已迁至独立 `native-tx-write:{id}` 命名空间，此处不会再与终态落行/purge 写抢锁；
+    // 锁顺序：跨链准入锁内只做查行与 `adk_runs` 入队（`enqueue_native_run_inner` 内仅只读探测终态标记，
+    // 绝不获取写短锁），写短锁闭包内绝不反向申请跨链准入锁，无锁顺序环。
+    let guard = deps
+        .leases
+        .acquire(
+            session_id,
+            Uuid::now_v7(),
+            Duration::from_secs(ADMISSION_LOCK_TTL_SECS),
+        )
+        .await?
+        .ok_or_else(|| {
+            AppError::Conflict("会话锁被其他执行体或并发提交持有（跨链互斥栅栏）".into())
+        })?;
+    let inner: AppResult<SubmittedNativeRun> = async {
+        if legacy_attended_non_terminal(slice_runs.inner(), tenant_id, session_id).await? {
+            return Err(AppError::Conflict(
+                "会话在 legacy attended 队列存在未完结 run（跨链互斥拒绝）".into(),
+            ));
+        }
+        enqueue_native_run_inner(
+            deps,
+            slice_runs,
+            steer_store,
+            config,
+            tenant_id,
+            team_id,
+            owner_user_id,
+            session_id,
+            input,
+            on_conflict,
+            idempotency_key,
+        )
+        .await
+    }
+    .await;
+    if let Err(e) = deps.leases.release(guard).await {
+        tracing::warn!(session_id = %session_id, error = %e, "native submit 释放准入短 guard 失败");
+    }
+    inner
+}
+
 /// 无状态控制面：任意节点构造一份即可服务入队、活跃查询、取消、审批（H-2 幂等）与 steer。
 pub struct NativeControlPlane {
     pub(crate) config: NativeKernelConfig,
@@ -743,10 +806,8 @@ impl NativeControlPlane {
             .states([RunState::Queued, RunState::Running, RunState::Waiting])
     }
 
-    /// 入队（H-1 跨链原子互斥段）：
-    /// 先抢与 legacy `AgentService::run` 完全相同的 `deps.leases` `session:{id}` guard（短 TTL 15s），
-    /// 持锁期间查 legacy `attended` 非终态行并 enqueue 落库，最后释放 guard——与 legacy guard 后的
-    /// `check_legacy_can_start` 反向栅栏互为临界区，双向消灭 check-then-act TOCTOU 双执行。
+    /// 入队（H-1 跨链原子互斥段）：先复核 `use_native`（双保险），再走
+    /// [`submit_with_cross_chain_lock`]（`session:{id}` 跨链准入锁临界区）。
     pub async fn submit(
         &self,
         tenant_id: Uuid,
@@ -763,50 +824,20 @@ impl NativeControlPlane {
                 "会话未命中 native 灰度准入（或已切回 legacy）".into(),
             ));
         }
-        // 跨链准入 guard（`session:{id}`，与 legacy 执行 guard 同一资源）：只在本临界区短暂持有。
-        // M-P1-2：写短锁已迁至独立 `native-tx-write:{id}` 命名空间，此处不会再与终态落行/purge 写抢锁；
-        // 跨链准入锁本身保持**单次 fail-fast 不重试**：legacy 持锁期间 native 必须当场 Conflict（H-1 Case A
-        // 语义，不能把「legacy 正在跑」退化成排队等 1s 再插进去），假 409 根因已由锁命名空间隔离消除。
-        // 锁顺序：跨链准入锁内只做查行与 `adk_runs` 入队（`enqueue_native_run_inner` 内仅只读探测终态标记，
-        // 绝不获取写短锁），写短锁闭包内绝不反向申请跨链准入锁，无锁顺序环。
-        let guard = self
-            .deps
-            .leases
-            .acquire(
-                session_id,
-                Uuid::now_v7(),
-                Duration::from_secs(ADMISSION_LOCK_TTL_SECS),
-            )
-            .await?
-            .ok_or_else(|| {
-                AppError::Conflict("会话锁被其他执行体或并发提交持有（跨链互斥栅栏）".into())
-            })?;
-        let inner: AppResult<SubmittedNativeRun> = async {
-            if legacy_attended_non_terminal(self.runs.inner(), tenant_id, session_id).await? {
-                return Err(AppError::Conflict(
-                    "会话在 legacy attended 队列存在未完结 run（跨链互斥拒绝）".into(),
-                ));
-            }
-            enqueue_native_run_inner(
-                &self.deps,
-                &self.runs,
-                &self.stores.steer,
-                &self.config,
-                tenant_id,
-                team_id,
-                owner_user_id,
-                session_id,
-                input,
-                on_conflict,
-                input.run_id.clone(),
-            )
-            .await
-        }
-        .await;
-        if let Err(e) = self.deps.leases.release(guard).await {
-            tracing::warn!(session_id = %session_id, error = %e, "native submit 释放准入短 guard 失败");
-        }
-        inner
+        submit_with_cross_chain_lock(
+            &self.deps,
+            &self.runs,
+            &self.stores.steer,
+            &self.config,
+            tenant_id,
+            team_id,
+            owner_user_id,
+            session_id,
+            input,
+            on_conflict,
+            input.run_id.clone(),
+        )
+        .await
     }
 
     pub async fn run_status(
@@ -1354,6 +1385,105 @@ impl NativeControlPlane {
             .await
     }
 
+    /// P3 M-P1-4：steer 收件箱卫生对账（常驻 reconcile 与活跃桥 tick 共用同一
+    /// `SteerBridge` 口径）——① 超期 `dispatched` 按 `durable_run_id:lease_epoch`
+    /// 判活回收；② 无活跃 run 会话滞留 `pending` 兜底转 follow-up。与活跃桥内
+    /// tick 的互斥：pending CAS 认领（谁先抢到谁处理）+ `SteeringMarker` 去重 +
+    /// `steer-returned:{steer_id}` 幂等键防双投。返回 `(回收数, 转投数)`。
+    pub async fn reconcile_steer_hygiene(&self) -> AppResult<(usize, usize)> {
+        let bridge = self.steer_bridge();
+        let reclaimed = bridge.reclaim_stale_dispatched().await;
+        let converted = bridge.followup_pending_without_active_run().await;
+        Ok((reclaimed, converted))
+    }
+
+    /// P3 R2-1：单会话「节点内存宽视图 ↔ 共享审批面」对账——宽视图 open 条目在
+    /// 共享面（框架 SQL pending + 业务窄表）已消失或已决时收口（withdraw + 清条目），
+    /// 使 `GET /approvals` 三节点视图一致（跨节点已决/已清后执行节点不再出幽灵卡）。
+    /// http-api 审批列表路由在列表前调用（查询时点收敛）。**仅 native 会话参与**
+    /// （本 native 队列确有该会话 run 行）——goal/subagent 无人值守轮的 governed
+    /// 停靠同驻宽视图但框架面是 gate 内存态，误对账会收活卡。返回收口条数。
+    pub async fn reconcile_session_wide_view(&self, session_id: Uuid) -> AppResult<u64> {
+        let Some(store) = self.deps.approvals.as_ref() else {
+            return Ok(0);
+        };
+        if !self.native_session_has_rows(session_id).await? {
+            return Ok(0);
+        }
+        tools::ApprovalStore::reconcile_session_wide_view(
+            store.as_ref(),
+            session_id,
+            self.stores.approvals.as_ref(),
+        )
+        .await
+    }
+
+    /// P3 R2-1 常驻兜底：全节点宽视图幽灵对账——先枚举宽视图会话（`wide_view_sessions`），
+    /// 仅对 native 会话（本队列有 run 行）逐会话对账，最多 `max_sessions` 个/轮。
+    pub async fn reconcile_ghost_approvals(&self, max_sessions: usize) -> AppResult<u64> {
+        let Some(store) = self.deps.approvals.as_ref() else {
+            return Ok(0);
+        };
+        let sessions = tools::ApprovalStore::wide_view_sessions(store.as_ref()).await;
+        let mut total = 0u64;
+        for session_id in sessions.into_iter().take(max_sessions.max(1)) {
+            match self.native_session_has_rows(session_id).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        error = %e,
+                        "宽视图对账预过滤查询失败，本会话本轮跳过"
+                    );
+                    continue;
+                }
+            }
+            match tools::ApprovalStore::reconcile_session_wide_view(
+                store.as_ref(),
+                session_id,
+                self.stores.approvals.as_ref(),
+            )
+            .await
+            {
+                Ok(n) => total += n,
+                Err(e) => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        error = %e,
+                        "宽视图幽灵对账（会话）失败下轮重试"
+                    );
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    /// 本 native 队列是否确有该会话的 run 行（任意状态，含终态——native 会话的
+    /// 判据：取消/收尾后的幽灵对账仍需 run 行在场；历史行 GC 后会话不再参与）。
+    async fn native_session_has_rows(&self, session_id: Uuid) -> AppResult<bool> {
+        let rows = self
+            .runs
+            .list(
+                RunFilter::default()
+                    .queue(self.config.queue.clone())
+                    .session_id(session_id.to_string())
+                    .limit(1),
+            )
+            .await
+            .map_err(|e| adk_to_app(&e))?;
+        Ok(!rows.is_empty())
+    }
+
+    fn steer_bridge(&self) -> SteerBridge {
+        SteerBridge {
+            deps: self.deps.clone(),
+            stores: self.stores.clone(),
+            slice_runs: self.runs.clone(),
+            config: self.config.clone(),
+        }
+    }
+
     /// P2：按前端寻址键（`function_call_id`）回填审批决定——**native 审批分流主入口**。
     ///
     /// `call_id ↔ (session_id, fingerprint)` 映射（任务要求）：框架 `ApprovalStore` 的
@@ -1604,6 +1734,19 @@ pub fn spawn_native_reconcile_loop(
                     }
                     if let Err(e) = control.sweep_exhaust_failures().await {
                         tracing::debug!(error = %e, "native EXHAUST sweep 失败下轮重试");
+                    }
+                    // P3 M-P1-4①②：超期 dispatched epoch 判活回收 + 无活跃 run 会话
+                    // 滞留 pending 兜底转 follow-up（带 LIMIT 分批；与活跃桥 tick 幂等互斥）。
+                    match control.reconcile_steer_hygiene().await {
+                        Ok((r, f)) if r > 0 || f > 0 => {
+                            tracing::debug!(reclaimed = r, followups = f, "steer 收件箱卫生对账完成")
+                        }
+                        Ok(_) => {}
+                        Err(e) => tracing::debug!(error = %e, "steer 收件箱卫生对账失败下轮重试"),
+                    }
+                    // P3 R2-1：宽视图幽灵对账（跨节点已决/已清后执行节点不再显示幽灵卡）。
+                    if let Err(e) = control.reconcile_ghost_approvals(64).await {
+                        tracing::debug!(error = %e, "宽视图幽灵对账失败下轮重试");
                     }
                     // M-P1-3①：每小时跑一次轻量 GC（7 天保留期，分批 SQL LIMIT 500），
                     // 绝不清 `adk_runs`（框架 prune 无 queue 过滤会误伤 legacy/tasks）。

@@ -89,6 +89,28 @@ pub trait ApprovalStore: Send + Sync {
     async fn cancel_session_pending(&self, _session_id: Uuid) -> AppResult<u64> {
         Ok(0)
     }
+    /// P3 R2-1 宽视图幽灵对账（单会话）：对本节点内存宽视图中挂在 `session_id` 上的
+    /// open 请求与 `adk_pending`/`adk_decisions` 残留条目，与共享审批面对账——
+    /// `framework_store`（共享框架 SQL ApprovalStore，`adk_core::ApprovalStore` 宽接口）
+    /// 的 pending 已不含该指纹 **且** 业务窄表无未决行（已决或已消费/已清）时收口
+    /// （withdraw 关单 + 清宽视图条目），使 `GET /approvals` 三节点视图一致。探测/
+    /// 判定失败保守跳过该条目（fail-open，不误收活卡）。返回收口条数。默认 0。
+    ///
+    /// 调用方必须先用 [`Self::wide_view_sessions`] 枚举并按「native 队列确有该会话
+    /// run 行」预过滤——goal/subagent 无人值守轮的 governed 停靠同驻本宽视图，其
+    /// 框架面是 gate 内存态而非 native SQL 面，不经预过滤会被误收活卡。
+    async fn reconcile_session_wide_view(
+        &self,
+        _session_id: Uuid,
+        _framework_store: &dyn adk_core::ApprovalStore,
+    ) -> AppResult<u64> {
+        Ok(0)
+    }
+    /// P3 R2-1：本节点宽视图有 open/挂起条目的全部会话（供常驻对账循环按 native
+    /// 会话预过滤后逐会话对账）。默认空。
+    async fn wide_view_sessions(&self) -> Vec<Uuid> {
+        Vec::new()
+    }
     /// 等待项归属查询（Task 13 端点过滤）：None=等待项不存在；
     /// Some((tenant_id, owner_user_id, session_id))——跨租户/非属主一律按不存在
     /// 处理（4101），防枚举探测。

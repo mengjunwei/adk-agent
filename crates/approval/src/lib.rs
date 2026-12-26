@@ -431,6 +431,181 @@ impl ApprovalGateImpl {
         Ok(None)
     }
 
+    /// P3 R2-1 宽视图幽灵对账（单会话）——判定与收口实现，trait 方法薄转发至此。
+    ///
+    /// 幽灵判定（共享面为事实源，逐条目）：
+    /// ① 共享框架 SQL 面仍有该指纹 pending（governed 停靠中）→ 活卡，不动；
+    /// ② 业务窄表有该 call 的**未决**行（桥轮询/工具消费面在途）→ 活卡，不动；
+    /// ③ 其余（框架 pending 已清 且 窄行已决/已消费/已清；无 call 的纯请求形态
+    ///    只看 ①）→ 幽灵/已决残留：withdraw 关单 + 清宽视图条目。
+    /// 探测失败（框架 store 错/DB 错）保守跳过该条目本轮不动（fail-open，绝不误收活卡）。
+    pub async fn reconcile_session_wide_view_with(
+        &self,
+        session_id: Uuid,
+        framework_store: &dyn adk_core::ApprovalStore,
+    ) -> AppResult<u64> {
+        let session_key = session_id.to_string();
+        // 单锁收集条目（锁内纯内存，锁不跨 await）：open 请求（call_id 从停靠调用
+        // 反查）+ 无请求的宽视图残留键（adk_pending/adk_decisions）。
+        struct Entry {
+            request_id: Option<String>,
+            scope: adk_core::ApprovalScope,
+            fingerprint: String,
+            call_id: String,
+        }
+        let entries: Vec<Entry> = {
+            let t = self.inner.tables.lock().map_err(|_| lock_err())?;
+            let mut out: Vec<Entry> = Vec::new();
+            for r in t.requests.values() {
+                if !r.is_open() || r.scope.session_id != session_key {
+                    continue;
+                }
+                let call_id = t
+                    .adk_pending
+                    .get(&(r.scope.clone(), r.fingerprint.clone()))
+                    .and_then(|s| s.request.function_call_id.clone())
+                    .unwrap_or_default();
+                out.push(Entry {
+                    request_id: Some(r.id.clone()),
+                    scope: r.scope.clone(),
+                    fingerprint: r.fingerprint.clone(),
+                    call_id,
+                });
+            }
+            let keyed: Vec<(adk_core::ApprovalScope, String)> = t
+                .adk_pending
+                .keys()
+                .chain(t.adk_decisions.keys())
+                .filter(|(s, _)| s.session_id == session_key)
+                .cloned()
+                .collect();
+            for (scope, fp) in keyed {
+                if out.iter().any(|e| e.scope == scope && e.fingerprint == fp) {
+                    continue;
+                }
+                let call_id = t
+                    .adk_pending
+                    .get(&(scope.clone(), fp.clone()))
+                    .and_then(|s| s.request.function_call_id.clone())
+                    .unwrap_or_default();
+                out.push(Entry {
+                    request_id: None,
+                    scope,
+                    fingerprint: fp,
+                    call_id,
+                });
+            }
+            out
+        };
+        let mut withdrawn = 0u64;
+        for e in entries {
+            // ① 共享框架面仍挂起 → 活卡。
+            let fw_pending = match framework_store.pending(&e.scope).await {
+                Ok(v) => v.iter().any(|p| p.fingerprint == e.fingerprint),
+                Err(err) => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        error = %err,
+                        "宽视图对账：框架 pending 探测失败，本条目本轮跳过"
+                    );
+                    continue;
+                }
+            };
+            if fw_pending {
+                continue;
+            }
+            // ② 窄表仍未决 → 活卡。
+            if !e.call_id.is_empty() {
+                let row = db_entities::approval_pending::Entity::find()
+                    .filter(
+                        db_entities::approval_pending::Column::FunctionCallId
+                            .eq(e.call_id.as_str()),
+                    )
+                    .one(self.inner.db.conn())
+                    .await
+                    .map_err(db_err)?;
+                if let Some(row) = row
+                    && row.decision_json.is_none()
+                {
+                    continue;
+                }
+            }
+            // ③ 幽灵/已决残留：收口。
+            self.withdraw_wide_entry(e.request_id.as_deref(), &e.scope, &e.fingerprint)
+                .await;
+            withdrawn += 1;
+        }
+        Ok(withdrawn)
+    }
+
+    /// P3 R2-1：本节点宽视图有 open/挂起条目的全部会话（去重升序；供调用方按
+    /// native 会话预过滤后逐会话对账）。
+    pub async fn wide_view_sessions_with(&self) -> AppResult<Vec<Uuid>> {
+        let keys: Vec<String> = {
+            let t = self.inner.tables.lock().map_err(|_| lock_err())?;
+            let mut set: std::collections::BTreeSet<String> = Default::default();
+            for r in t.requests.values().filter(|r| r.is_open()) {
+                set.insert(r.scope.session_id.clone());
+            }
+            for (s, _) in t.adk_pending.keys() {
+                set.insert(s.session_id.clone());
+            }
+            set.into_iter().collect()
+        };
+        Ok(keys
+            .into_iter()
+            .filter_map(|k| Uuid::parse_str(&k).ok())
+            .collect())
+    }
+
+    /// 单条宽视图条目收口：清 `adk_pending`/`adk_decisions` 键 + open 请求关单
+    /// （有服务走 `withdraw`——"call decided another way" 语义；无服务直接移除）。
+    /// 卫生面方法：锁中毒/服务失败仅留痕不报错（对账主流程不应因收口面失败中断）。
+    async fn withdraw_wide_entry(
+        &self,
+        request_id: Option<&str>,
+        scope: &adk_core::ApprovalScope,
+        fingerprint: &str,
+    ) {
+        match self.inner.tables.lock() {
+            Ok(mut t) => {
+                t.adk_pending
+                    .remove(&(scope.clone(), fingerprint.to_string()));
+                t.adk_decisions
+                    .remove(&(scope.clone(), fingerprint.to_string()));
+            }
+            Err(_) => {
+                tracing::warn!("宽视图幽灵条目清理失败：Tables 锁中毒");
+                return;
+            }
+        }
+        let Some(id) = request_id else {
+            return;
+        };
+        match self.approval_service() {
+            Some(service) => {
+                if let Err(e) = service
+                    .withdraw(
+                        id,
+                        Some("already resolved via shared approval plane".into()),
+                    )
+                    .await
+                {
+                    tracing::debug!(
+                        request_id = %id,
+                        error = %e,
+                        "宽视图幽灵条目 withdraw 未命中（已终态/已移除，视为收口）"
+                    );
+                }
+            }
+            None => {
+                if let Ok(mut t) = self.inner.tables.lock() {
+                    t.requests.remove(id);
+                }
+            }
+        }
+    }
+
     /// 原生收件箱决策入口（REST approve / ask-answer 主路径）。
     ///
     /// 寻址双形态与窄面同口径：优先按请求 id 直取（`apr_` 前缀原生 id），未命中按
@@ -1571,6 +1746,21 @@ impl ApprovalStore for ApprovalGateImpl {
         Ok(deleted)
     }
 
+    /// P3 R2-1 宽视图幽灵对账（单会话）：主实现薄转发（`reconcile_session_wide_view_with`）。
+    async fn reconcile_session_wide_view(
+        &self,
+        session_id: Uuid,
+        framework_store: &dyn adk_core::ApprovalStore,
+    ) -> AppResult<u64> {
+        self.reconcile_session_wide_view_with(session_id, framework_store)
+            .await
+    }
+
+    /// P3 R2-1 宽视图会话枚举：主实现薄转发（`wide_view_sessions_with`）。
+    async fn wide_view_sessions(&self) -> Vec<Uuid> {
+        self.wide_view_sessions_with().await.unwrap_or_default()
+    }
+
     /// 等待项归属查询（Task 13 端点过滤事实源）：登记时已强制归属本实例租户。
     async fn ownership(&self, request_id: Uuid) -> AppResult<Option<(Uuid, Uuid, Uuid)>> {
         let row = db_entities::approval_pending::Entity::find_by_id(request_id)
@@ -1870,6 +2060,30 @@ impl ApprovalStore for SessionScopedStore {
             inner: Arc::clone(&self.inner),
         };
         gate.cancel_session_pending(self.session_id).await
+    }
+
+    /// P3 R2-1 宽视图幽灵对账：视图与主实例共享同一收件箱/宽视图，按参数会话
+    /// 转发主实现（与 ownership_* 同口径——不过滤视图 session）。
+    async fn reconcile_session_wide_view(
+        &self,
+        session_id: Uuid,
+        framework_store: &dyn adk_core::ApprovalStore,
+    ) -> AppResult<u64> {
+        ApprovalGateImpl {
+            inner: Arc::clone(&self.inner),
+        }
+        .reconcile_session_wide_view_with(session_id, framework_store)
+        .await
+    }
+
+    /// P3 R2-1 宽视图会话枚举：转发主实现。
+    async fn wide_view_sessions(&self) -> Vec<Uuid> {
+        ApprovalGateImpl {
+            inner: Arc::clone(&self.inner),
+        }
+        .wide_view_sessions_with()
+        .await
+        .unwrap_or_default()
     }
 
     /// 会话视图归属查询：主实现三元组直接返回（session 维度一致性由视图自身

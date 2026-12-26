@@ -92,9 +92,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::envelope::ok_json;
 use crate::error_map::{error_response, new_trace_id};
 use crate::state::AppState;
-use sea_orm::EntityTrait;
-
 use crate::state::Auth;
+use sea_orm::{ColumnTrait, EntityTrait};
 
 use super::sessions::ensure_access;
 
@@ -1009,8 +1008,22 @@ async fn apply_one_decision(
                 (ok_json(serde_json::json!({})), ApplyOutcome::Applied)
             }
             Ok(false) => {
-                // 不在 native 审批面（已决/已消费/纯 legacy 卡）→ 回落 legacy 双寻址。
-                legacy_apply_one_decision(state, gate, target, approval_id, body, remember).await
+                // P3 R2-2a/R2-2b：native 会话不再无条件回落 legacy 宽路径——`Ok(false)`
+                // = 已决/已消费/CAS 输家/幽灵卡（窄表无未决行），一律 4101 幂等回执
+                // （恰 1 个 200 的并发契约 + 全拓扑幽灵卡迟到 approve 显式失败）；
+                // 仅窄表仍有该 call 的**未决**行（native 审批面缺席的罕见形态）才允许
+                // legacy 双寻址兜底闭环（与既有 B11 权限 403 语义分层不变）。
+                if narrow_undecided_exists(state, &target.call_id).await {
+                    legacy_apply_one_decision(state, gate, target, approval_id, body, remember)
+                        .await
+                } else {
+                    tracing::warn!(
+                        approval_id = %approval_id,
+                        call_id = %target.call_id,
+                        "审批回填丢弃（4101）：native 卡已决/已消费/已清（不再回落 legacy 宽路径）"
+                    );
+                    (receipt(), ApplyOutcome::Gone)
+                }
             }
             Err(e) => (error_response(e, &new_trace_id()), ApplyOutcome::Failed),
         };
@@ -1343,7 +1356,18 @@ pub async fn ask_answer(
                 emit_resolved(&state, &target, "answered", body.answer.trim()).await;
                 return ok_json(serde_json::json!({}));
             }
-            Ok(false) => {} // 不在 native 审批面 → 落 legacy 双寻址
+            Ok(false) => {
+                // P3 R2-2a/R2-2b（与 approve 同款判据）：native 卡已决/已消费/已清
+                // （含幽灵卡）一律 4101 幂等回执；仅窄表仍未决才回落 legacy 双寻址。
+                if !narrow_undecided_exists(&state, &target.call_id).await {
+                    tracing::warn!(
+                        approval_id = %body.approval_id,
+                        call_id = %target.call_id,
+                        "ask 回填丢弃（4101）：native 卡已决/已消费/已清（不再回落 legacy 宽路径）"
+                    );
+                    return receipt();
+                }
+            }
             Err(e) => return error_response(e, &new_trace_id()),
         }
     }
@@ -1442,6 +1466,18 @@ pub async fn list_session_approvals(
         // 审批域缺席 = 无等待项（幂等空列表——能力缺席不落错误信封）
         return ok_json(serde_json::json!({ "approvals": [] }));
     };
+    // P3 R2-1 查询时点宽视图对账：native 装配在场即对本节点内存宽视图与共享审批面
+    // （框架 SQL pending + 业务窄表）对账，跨节点已决/已清的幽灵卡在本次响应中即消失
+    // （三节点 GET /approvals 视图一致）；失败 fail-open（仅留痕，列表照常返回）。
+    if let Some(rt) = state.native_kernel.as_ref()
+        && let Err(e) = rt.control.reconcile_session_wide_view(session_id).await
+    {
+        tracing::warn!(
+            session_id = %session_id,
+            error = %e,
+            "审批列表前宽视图对账失败（fail-open 照常返回列表）"
+        );
+    }
     let rows = match gate.inbox_by_session(session_id).await {
         Ok(rows) => rows,
         Err(e) => return error_response(e, &new_trace_id()),
@@ -1640,6 +1676,27 @@ async fn emit_resolved(state: &AppState, target: &PendingTarget, outcome: &str, 
     {
         tracing::warn!(error = %error, call_id = %target.call_id, "审批终态落库行写入失败（回放兜底缺席）");
     }
+}
+
+/// 窄表该 call 是否仍有**未决**行（P3 R2-2a/R2-2b 分流判据）：approve/ask-answer 的
+/// native 分支收到 `approve_by_call → Ok(false)`（已决/已消费/CAS 输家/幽灵卡）时，
+/// 只有窄表仍未决才回落 legacy 双寻址；已决或行已消失一律 4101 幂等回执。
+/// （`QueryFilter::filter` UFCS——本文件已 import `futures::StreamExt`，裸 `.filter`
+/// 会被解析到流 trait。）
+async fn narrow_undecided_exists(state: &AppState, call_id: &str) -> bool {
+    if call_id.is_empty() {
+        return false;
+    }
+    sea_orm::QueryFilter::filter(
+        db_entities::approval_pending::Entity::find(),
+        sea_orm::sea_query::Condition::all()
+            .add(db_entities::approval_pending::Column::FunctionCallId.eq(call_id))
+            .add(db_entities::approval_pending::Column::DecisionJson.is_null()),
+    )
+    .one(state.db.conn())
+    .await
+    .map(|r| r.is_some())
+    .unwrap_or(false)
 }
 
 /// 审批 allow/deny 终态（outcome=approved/denied；note 为用户自由文本——deny 时

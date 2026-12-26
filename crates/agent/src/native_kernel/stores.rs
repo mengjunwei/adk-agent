@@ -123,6 +123,20 @@ const STEER_INDEX_DDL: &str = "\
 CREATE INDEX IF NOT EXISTS adk_native_steer_session \
     ON adk_native_steer_inbox (app_name, user_id, session_id, status)";
 
+/// `pending_sessions` 语句常量（H-1 修法：`GROUP BY + MIN AS first_us + ORDER BY
+/// first_us`——SQLite/PG 双方言合法、保持会话 FIFO 公平；**不得回退**为
+/// `SELECT DISTINCT ... ORDER BY created_at_us`：PG 强制 DISTINCT 的 ORDER BY
+/// 表达式在 select 列表（SQLSTATE 42P10）运行期必错。模块级常量供防回归锚静态
+/// 校验（stores.rs 文件尾 tests：断言无 DISTINCT、排序目标在 select 列表，并在
+/// 真实 SQLite 库上可执行且语义 = 去重 + 按首条 pending 行 FIFO）。
+pub(crate) const STEER_PENDING_SESSIONS_SQL: &str = "\
+    SELECT app_name, user_id, session_id, MIN(created_at_us) AS first_us \
+    FROM adk_native_steer_inbox \
+    WHERE status = 'pending' \
+    GROUP BY app_name, user_id, session_id \
+    ORDER BY first_us \
+    LIMIT 64";
+
 const MARKER_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS adk_native_terminal_marks (\
     marker_key TEXT PRIMARY KEY, \
@@ -183,8 +197,41 @@ pub(crate) struct PendingSteer {
 
 pub(crate) struct StaleSteer {
     pub steer_id: String,
+    /// P3 M-P1-4②：领取引用 = `durable_run_id:lease_epoch`（旧二进制遗留行为裸
+    /// durable_run_id，无 epoch 后缀——`split_dispatched_ref` 兼容解析）。
     pub dispatched_run_id: Option<String>,
     pub marker_steer_id: Option<String>,
+    /// 回收判活/兜底转投所需的身份三元组（常驻 reconcile 无活跃 attempt 上下文，
+    /// 直接取行自带身份构造 `AdkIdentity` 查会话 marker）。
+    pub app_name: String,
+    pub user_id: String,
+    pub session_id: String,
+}
+
+/// P3 M-P1-4②：`dispatched_run_id` 列的领取引用形态 = `durable_run_id:lease_epoch`。
+pub(crate) fn format_dispatched_ref(durable_run_id: &str, epoch: u64) -> String {
+    format!("{durable_run_id}:{epoch}")
+}
+
+/// 解析领取引用 → (durable_run_id, Option<epoch>)：带合法数字后缀按
+/// `durable:epoch` 拆（durable run id 为 UUID 形态不含 `:`）；裸 run id（旧二进制
+/// 遗留行）epoch 返回 None，回收判活回退旧口径（只看 state == Running）。
+pub(crate) fn split_dispatched_ref(rec: &str) -> (&str, Option<u64>) {
+    match rec.rsplit_once(':') {
+        Some((durable, epoch))
+            if !epoch.is_empty()
+                && epoch.bytes().all(|b| b.is_ascii_digit())
+                && !durable.is_empty() =>
+        {
+            let e = epoch.parse::<u64>().ok();
+            match e {
+                Some(e) => (durable, Some(e)),
+                // 超出 u64 的数字串：保守按无 epoch（旧口径）处理
+                None => (rec, None),
+            }
+        }
+        _ => (rec, None),
+    }
 }
 
 impl SteerInboxStore {
@@ -370,12 +417,16 @@ impl SteerInboxStore {
         Ok(steer_id)
     }
 
+    /// 拉取并原子领取该会话的 `pending` steer（`pending → dispatched` CAS，单领互斥）。
+    /// `dispatched_run_ref` 记入 `dispatched_run_id` 列——P3 起为
+    /// `durable_run_id:lease_epoch`（[`format_dispatched_ref`]），崩溃接管后回收判活
+    /// 按 epoch 核对（M-P1-4②）。
     pub(crate) async fn take_pending(
         &self,
         app_name: &str,
         user_id: &str,
         session_id: &str,
-        current_run_id: &str,
+        dispatched_run_ref: &str,
     ) -> AppResult<Vec<PendingSteer>> {
         const SELECT_SQL: &str = "\
             SELECT steer_id, text, marker_steer_id FROM adk_native_steer_inbox \
@@ -407,7 +458,7 @@ impl SteerInboxStore {
             let n = match self {
                 Self::Sqlite(pool) => sqlx::query(CLAIM_SQL)
                     .bind(now_us)
-                    .bind(current_run_id)
+                    .bind(dispatched_run_ref)
                     .bind(&steer_id)
                     .execute(pool)
                     .await
@@ -416,7 +467,7 @@ impl SteerInboxStore {
                 #[cfg(feature = "postgres")]
                 Self::Postgres(pool) => sqlx::query(CLAIM_SQL)
                     .bind(now_us)
-                    .bind(current_run_id)
+                    .bind(dispatched_run_ref)
                     .bind(&steer_id)
                     .execute(pool)
                     .await
@@ -434,12 +485,23 @@ impl SteerInboxStore {
         Ok(out)
     }
 
+    /// 超期 `dispatched` 行（`dispatched_at_us < cutoff`，分批 LIMIT 64）。带身份三元组，
+    /// 供常驻 reconcile 在无活跃 attempt 上下文时做 marker 去重与回收（M-P1-4①）。
     pub(crate) async fn stale_dispatched(&self, cutoff_us: i64) -> AppResult<Vec<StaleSteer>> {
+        type SteerRefRow = (
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+            String,
+        );
         const SQL: &str = "\
-            SELECT steer_id, dispatched_run_id, marker_steer_id FROM adk_native_steer_inbox \
+            SELECT steer_id, dispatched_run_id, marker_steer_id, app_name, user_id, session_id \
+            FROM adk_native_steer_inbox \
             WHERE status = 'dispatched' AND dispatched_at_us IS NOT NULL AND dispatched_at_us < $1 \
             ORDER BY created_at_us LIMIT 64";
-        let rows: Vec<(String, Option<String>, Option<String>)> = match self {
+        let rows: Vec<SteerRefRow> = match self {
             Self::Sqlite(pool) => sqlx::query_as(SQL)
                 .bind(cutoff_us)
                 .fetch_all(pool)
@@ -450,18 +512,112 @@ impl SteerInboxStore {
                 .bind(cutoff_us)
                 .fetch_all(pool)
                 .await
-                .map_err(|e| AppError::Database(format!("steer stale 查询失败：{e}")))?,
+                .map_err(|e| AppError::Database(format!("PG steer stale 查询失败：{e}")))?,
         };
         Ok(rows
             .into_iter()
             .map(
-                |(steer_id, dispatched_run_id, marker_steer_id)| StaleSteer {
-                    steer_id,
-                    dispatched_run_id,
-                    marker_steer_id,
+                |(steer_id, dispatched_run_id, marker_steer_id, app_name, user_id, session_id)| {
+                    StaleSteer {
+                        steer_id,
+                        dispatched_run_id,
+                        marker_steer_id,
+                        app_name,
+                        user_id,
+                        session_id,
+                    }
                 },
             )
             .collect())
+    }
+
+    /// P3 M-P1-4①兜底面：仍有 `pending` steer 的会话（身份三元组去重，按会话首条
+    /// pending 行时间 FIFO 升序，分批 LIMIT 64）。常驻 reconcile 据此对「无活跃 run
+    /// 的会话」把滞留 pending 兜底转 follow-up。
+    ///
+    /// H-1（P3 评审，PG 方言）：不得写 `SELECT DISTINCT ... ORDER BY created_at_us`
+    /// ——PostgreSQL 强制 DISTINCT 的 ORDER BY 表达式在 select 列表（SQLSTATE 42P10，
+    /// 运行期必错且消费方静默吞错=整条兜底面失效）。改用 `GROUP BY + MIN(created_at_us)
+    /// AS first_us + ORDER BY first_us`——SQLite/PG 双方言合法且保持 FIFO 公平；
+    /// 语句抽为模块常量供防回归锚静态校验（见文件尾 tests）。
+    pub(crate) async fn pending_sessions(&self) -> AppResult<Vec<(String, String, String)>> {
+        let rows: Vec<(String, String, String)> = match self {
+            Self::Sqlite(pool) => sqlx::query_as(STEER_PENDING_SESSIONS_SQL)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("steer pending 会话列举失败：{e}")))?,
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => sqlx::query_as(STEER_PENDING_SESSIONS_SQL)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("PG steer pending 会话列举失败：{e}")))?,
+        };
+        Ok(rows)
+    }
+
+    /// P3 M-P1-4①兜底面：CAS 认领该会话全部 `pending` steer（`→ dispatched`，run 引用
+    /// 置 NULL——认领后由调用方立即转 follow-up；若认领与转换间进程崩溃，行按
+    /// `steer_reclaim_after` 超期被回收重扫，自愈不丢）。认领失败的行（桥 tick 已抢走）
+    /// 不返回——「谁先抢到谁处理」。
+    pub(crate) async fn claim_pending_session(
+        &self,
+        app_name: &str,
+        user_id: &str,
+        session_id: &str,
+    ) -> AppResult<Vec<PendingSteer>> {
+        const SELECT_SQL: &str = "\
+            SELECT steer_id, text, marker_steer_id FROM adk_native_steer_inbox \
+            WHERE app_name = $1 AND user_id = $2 AND session_id = $3 AND status = 'pending' \
+            ORDER BY created_at_us LIMIT 16";
+        let rows: Vec<(String, String, Option<String>)> = match self {
+            Self::Sqlite(pool) => sqlx::query_as(SELECT_SQL)
+                .bind(app_name)
+                .bind(user_id)
+                .bind(session_id)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("steer 读取失败：{e}")))?,
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => sqlx::query_as(SELECT_SQL)
+                .bind(app_name)
+                .bind(user_id)
+                .bind(session_id)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("PG steer 读取失败：{e}")))?,
+        };
+        let now_us = Utc::now().timestamp_micros();
+        const CLAIM_SQL: &str = "UPDATE adk_native_steer_inbox \
+             SET status = 'dispatched', dispatched_at_us = $1, dispatched_run_id = NULL \
+             WHERE steer_id = $2 AND status = 'pending'";
+        let mut out = Vec::with_capacity(rows.len());
+        for (steer_id, text, marker_steer_id) in rows {
+            let n = match self {
+                Self::Sqlite(pool) => sqlx::query(CLAIM_SQL)
+                    .bind(now_us)
+                    .bind(&steer_id)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| AppError::Database(format!("steer 兜底认领失败：{e}")))?
+                    .rows_affected(),
+                #[cfg(feature = "postgres")]
+                Self::Postgres(pool) => sqlx::query(CLAIM_SQL)
+                    .bind(now_us)
+                    .bind(&steer_id)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| AppError::Database(format!("PG steer 兜底认领失败：{e}")))?
+                    .rows_affected(),
+            };
+            if n > 0 {
+                out.push(PendingSteer {
+                    steer_id,
+                    text,
+                    marker_steer_id,
+                });
+            }
+        }
+        Ok(out)
     }
 
     pub(crate) async fn set_status(&self, steer_id: &str, status: &str) -> AppResult<()> {
@@ -1267,5 +1423,110 @@ impl DurableRunStore for SliceRunStore {
 
     async fn prune(&self, finished_before: DateTime<Utc>) -> adk_core::Result<u64> {
         self.inner.prune(finished_before).await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 防回归锚（H-1，P3 评审）：`pending_sessions` 的 PG 方言守卫
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod steer_pending_sessions_sql_tests {
+    use super::{STEER_PENDING_SESSIONS_SQL, SteerInboxStore};
+
+    /// 静态方言守卫：语句不得回退为 `SELECT DISTINCT ... ORDER BY`（PostgreSQL 42P10
+    /// ——DISTINCT 的 ORDER BY 表达式必须在 select 列表，运行期必错；唯一消费方
+    /// `followup_pending_without_active_run` 静默吞错会使整条兜底面失效），且必须
+    /// 保持「GROUP BY 三元组 + MIN(created_at_us) AS first_us（排序目标在 select
+    /// 列表）+ ORDER BY first_us」的双方言合法 FIFO 形式。
+    #[test]
+    fn steer_pending_sessions_sql_is_dual_dialect_legal() {
+        assert!(
+            !STEER_PENDING_SESSIONS_SQL
+                .to_uppercase()
+                .contains("DISTINCT"),
+            "pending_sessions SQL 不得使用 SELECT DISTINCT（PG 42P10）：{STEER_PENDING_SESSIONS_SQL}"
+        );
+        assert!(
+            STEER_PENDING_SESSIONS_SQL.contains("MIN(created_at_us) AS first_us"),
+            "排序别名必须在 select 列表：{STEER_PENDING_SESSIONS_SQL}"
+        );
+        assert!(
+            STEER_PENDING_SESSIONS_SQL.contains("GROUP BY app_name, user_id, session_id"),
+            "必须按身份三元组 GROUP BY：{STEER_PENDING_SESSIONS_SQL}"
+        );
+        assert!(
+            STEER_PENDING_SESSIONS_SQL.contains("ORDER BY first_us"),
+            "必须按 select 列表别名排序（FIFO 公平）：{STEER_PENDING_SESSIONS_SQL}"
+        );
+    }
+
+    /// 语义 + 可执行性守卫（真实 SQLite 库跑同一语句文本）：同会话多行去重为一条、
+    /// 按会话首条 pending 行时间 FIFO 升序、非 pending 状态不计入。
+    #[tokio::test]
+    async fn steer_pending_sessions_sql_executes_fifo_dedup_on_sqlite() {
+        use sqlx::Row as _;
+        use std::str::FromStr as _;
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::from_str("sqlite::memory:")
+                    .unwrap_or_else(|e| panic!("memory sqlite url: {e}")),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("memory sqlite connect: {e}"));
+        let store = SteerInboxStore::Sqlite(pool.clone());
+        store
+            .migrate()
+            .await
+            .unwrap_or_else(|e| panic!("migrate: {e}"));
+        let insert = |app: &'static str,
+                      user: &'static str,
+                      sid: &'static str,
+                      at: i64,
+                      status: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO adk_native_steer_inbox \
+                     (steer_id, app_name, user_id, session_id, text, status, created_at_us) \
+                     VALUES ($1, $2, $3, $4, 't', $5, $6)",
+                )
+                .bind(format!("steer-{app}-{sid}-{at}"))
+                .bind(app)
+                .bind(user)
+                .bind(sid)
+                .bind(status)
+                .bind(at)
+                .execute(&pool)
+                .await
+                .unwrap_or_else(|e| panic!("insert: {e}"));
+            }
+        };
+        insert("app-a", "u", "sess-a", 300, "pending").await;
+        insert("app-a", "u", "sess-a", 200, "pending").await;
+        insert("app-b", "u", "sess-b", 100, "pending").await;
+        insert("app-c", "u", "sess-c", 50, "delivered").await;
+
+        let rows = store
+            .pending_sessions()
+            .await
+            .unwrap_or_else(|e| panic!("pending_sessions: {e}"));
+        assert_eq!(
+            rows,
+            vec![
+                ("app-b".to_string(), "u".to_string(), "sess-b".to_string()),
+                ("app-a".to_string(), "u".to_string(), "sess-a".to_string()),
+            ],
+            "同会话去重为一条、按首条 pending 行 FIFO（B=100 先于 A=200）、delivered 不计入"
+        );
+        // 同一语句文本在本库直接可执行（防「语法/绑定形态漂移导致运行期错」）。
+        let exec = sqlx::query(STEER_PENDING_SESSIONS_SQL)
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("常量语句在 SQLite 执行失败：{e}"));
+        assert_eq!(exec.len(), 2, "常量语句可执行且行数一致");
+        let first_us: Vec<i64> = exec.iter().map(|r| r.get::<i64, _>("first_us")).collect();
+        assert_eq!(first_us, vec![100, 200], "first_us 聚合列在结果集中");
     }
 }
