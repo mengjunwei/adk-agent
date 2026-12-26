@@ -670,7 +670,7 @@ impl agent::native_kernel::SessionFrameBus for BusFrameBridge {
 
 ### 10.4 Part 载荷映射与 mime 口径
 
-- `Text` → UTF-8 字节；`InlineData` → 内联字节；`FileData` 与其余控制面变体（Thinking/FunctionCall/…）→ InvalidInput `artifact.unsupported_part`——框架 GCS 后端同款口径（我方是内容存储，文件引用/控制面无内联字节可存）。
+- `Text` → UTF-8 字节；`InlineData` → 内联字节；`FileData` 与控制面六变体（Thinking/FunctionCall/FunctionResponse/ServerToolCall/ServerToolResponse/EmbeddedResource）→ InvalidInput `artifact.unsupported_part`。归因口径（评审 R1 修正）：与框架 GCS 后端**真正同款**的只是控制面六变体的拒绝（`gcs.rs` plan_upload 同样 invalid_input）；GCS 对 `FileData` 实为**存 URI 引用**（空体 + mime 落对象 metadata，仅空 URI 拒）且载入可重建 FileData/Text 身份——我方无 metadata 列、载入恒重建 InlineData，收 FileData 会产 0 字节哑产物，故 FileData 的拒绝是我方**内容库口径的额外收紧**，非同款照搬（`adk_adapter.rs` 模块文档同句归因随下次触码批次同步——本批 docs-only 红线不改 .rs）。
 - 载入重建 `Part::InlineData { mime_type: 行 mime, data }`——字节内容往返保真，Part 变体不保留（框架 file 后端以 JSON 整存 Part、GCS 后端存原始字节，我方取 GCS 形态）。mime 我方 sniff 口径（magic bytes；文本兜底 octet-stream）。
 - 20MB 上限适配层前置判定 → InvalidInput `artifact.payload_too_large`（`store()` 自带 ObjectStore 超限出口不被触达）。
 
@@ -700,3 +700,5 @@ impl agent::native_kernel::SessionFrameBus for BusFrameBridge {
 2. **多实例并发**：版本号分配的互斥是实例内的；未来若适配桥被多处装配或暴露为路由，需把版本分配收敛到共享存储层（CAS/唯一索引）。
 3. **共表投影**：出站行与适配行无标记位区分（schema 零改动约束）——`list_user`/`delete_user` 的全集语义是特性而非缺陷，但消费方需知晓擦除覆盖出站附件。
 4. **versions() 文档/实现分歧**（trait 文档 ascending vs 参考实现降序）已按实现对齐；框架若未来改实现文档化口径，适配层需跟随。
+5. **delete 未参与 `save_lock` 的秩错位窄窗口**（评审 R2 备忘）：save 持锁判秩而 `delete`/`delete_user` 不持锁——同产物并发保存+删除交叠时，`SaveResponse` 回报的版本号可能事后与实际秩差一（版本行仍不可变、无数据损坏；出站域入口本就不经该锁）；未来接线生产消费方时 delete 侧同锁，或随第 2 条一并收敛存储层 CAS。
+6. **会话 purge 的 `user:` 作用域迁移语义**（评审 R3 备忘）：会话行删除时 `attachments.session_id` 走 FK ON DELETE SET NULL——该会话名下适配器落的行**静默迁入用户级作用域**（list/list_user 视角变为 `user:` 前缀、跨会话可见；owner 过滤不变仍仅属主可见），与出站域「会话删除后附件仍归用户」（设计 §2.2）同源；框架参考实现无此迁移概念（按会话目录隔离），消费方需知悉 purge 后产物归属视角变化。
