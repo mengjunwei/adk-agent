@@ -27,7 +27,7 @@ mod stores;
 
 pub use admission::{
     NativeAdmissionGate, NativeLegacyCrossGuard, NativeRoutePredicate,
-    native_policy_allows_no_confirm, session_admits_native_policy,
+    native_policy_supports_approvals, session_admits_native_policy,
 };
 pub use executor::{
     NativeExecutor, NativeModelProvider, NativeModelSpec, ResolverModelProvider,
@@ -147,9 +147,7 @@ impl From<&config::HaSection> for NativeKernelConfig {
             reconcile_interval: Duration::from_secs(
                 ha.native_kernel_reconcile_interval_secs.max(1),
             ),
-            finished_retain: Duration::from_secs(
-                ha.native_kernel_finished_retain_secs.max(3600),
-            ),
+            finished_retain: Duration::from_secs(ha.native_kernel_finished_retain_secs.max(3600)),
             ..Self::default()
         }
     }

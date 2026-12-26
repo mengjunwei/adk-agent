@@ -15,6 +15,7 @@ use adk_session::SessionService as _;
 use agent::native_kernel::NativeKernelConfig;
 use config::HaSection;
 use harness::*;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 #[test]
 fn config_switch_defaults_off_and_retain_finished_none() {
@@ -304,8 +305,10 @@ async fn t3_cross_node_cancel_via_request_cancel_to_cancelled() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn t4_p1_runtime_unexpected_confirmation_fails_explicitly_not_waiting() {
-    // PM 一.1 方案 A + 运行期防呆：P1 非免确认漏入会触发确认 → 绝不 park Waiting，显式 Failed + RunError。
+async fn t4_p2_unexpected_confirmation_parks_with_card_not_failed() {
+    // P2 替换 P1 `confirmation_leak` 运行期防呆：工具触发人工确认不再报 Failed +
+    // RunError，而是真正 park 进 `Waiting(not_before=NULL)` + 业务窄表审批卡 +
+    // legacy 同形 Held 挂起帧（`RunInterrupted{reason: RUN_HELD_REASON}`）。
     let done_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let held_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let toolset = build_registry(vec![
@@ -323,29 +326,41 @@ async fn t4_p1_runtime_unexpected_confirmation_fails_explicitly_not_waiting() {
     let fx = ClusterFixture::new(toolset).await;
     let (tenant, team, owner) = fx.add_tenant().await;
     let session = fx.session(tenant, owner).await;
+    let gate = Arc::new(approval::ApprovalGateImpl::new(fx.db.clone()));
 
     let llm = Arc::new(adk_model::ScriptedLlm::new(
-        "t4-guard",
+        "t4-p2-park",
         vec![
             ScriptedResponse::function_call("prep_step", serde_json::json!({"step": 1})),
             ScriptedResponse::function_call("danger_step", serde_json::json!({"step": 2})),
-            ScriptedResponse::text("should-not-be-reached-after-confirm"),
+            ScriptedResponse::text("approved-and-finished"),
         ],
     ));
     let models: Arc<dyn agent::native_kernel::NativeModelProvider> =
         Arc::new(MapModelProvider::with_default(llm.clone() as Arc<dyn Llm>));
     let cfg = simple_cfg();
     let stores_a = fx.stores().await;
-    let node_a = fx.spawn_node(&cfg, stores_a, models, true, None);
+    let node_a = fx.spawn_node_full(
+        &cfg,
+        stores_a,
+        models,
+        true,
+        None,
+        Some(gate.clone() as Arc<dyn tools::ApprovalStore>),
+    );
 
     let stores_b = fx.stores().await;
-    let control_b = fx.node_control(&cfg, stores_b.clone());
+    let control_b = fx.node_control_full(
+        &cfg,
+        stores_b.clone(),
+        Some(gate.clone() as Arc<dyn tools::ApprovalStore>),
+    );
     let mut bus_b = control_b
         .subscribe_session(session)
         .await
         .unwrap_or_else(|e| panic!("sub: {e}"));
 
-    let input = run_input("biz-t4-p1", "先准备再执行危险操作");
+    let input = run_input("biz-t4-p2", "先准备再执行危险操作");
     let sub = control_b
         .submit(tenant, team, owner, session, &input, OnConflict::Reject)
         .await
@@ -358,8 +373,17 @@ async fn t4_p1_runtime_unexpected_confirmation_fails_explicitly_not_waiting() {
         "终态帧唯一：{events:?}"
     );
     assert!(
-        matches!(events.last(), Some(wire::SseEvent::RunError { .. })),
-        "应发 RunError 而非 Held RunInterrupted/RunFinished：{events:?}"
+        events.iter().any(|e| matches!(
+            e,
+            wire::SseEvent::RunInterrupted { reason, .. } if reason == wire::RUN_HELD_REASON
+        )),
+        "必须发 Held 挂起帧（RunInterrupted + RUN_HELD_REASON）而非 RunError：{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, wire::SseEvent::RunError { .. })),
+        "P2 不再把人工确认当错误：{events:?}"
     );
     let rec = stores_b
         .inner_runs
@@ -369,14 +393,9 @@ async fn t4_p1_runtime_unexpected_confirmation_fails_explicitly_not_waiting() {
         .unwrap_or_else(|| panic!("missing"));
     assert_eq!(
         rec.state,
-        RunState::Failed,
-        "意外确认必须 Failed 终态，实际 {:?}",
-        rec.state
-    );
-    assert_ne!(
-        rec.state,
         RunState::Waiting,
-        "绝不许停在 Waiting 让用户看不到审批卡"
+        "工具确认必须 park 进 Waiting：{:?}",
+        rec.state
     );
     assert_eq!(
         done_calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -388,47 +407,32 @@ async fn t4_p1_runtime_unexpected_confirmation_fails_explicitly_not_waiting() {
         0,
         "需确认工具未获批绝不执行"
     );
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(rec.attempt, 1, "非重试防呆失败不重跑（attempt=1）");
-    let rec2 = stores_b
-        .inner_runs
-        .get(&sub.durable_run_id)
-        .await
-        .unwrap_or_else(|e| panic!("get: {e}"))
-        .unwrap_or_else(|| panic!("missing"));
-    assert_eq!(rec2.state, RunState::Failed, "状态保持 Failed");
-    assert_eq!(rec2.attempt, 1);
     let st = control_b
         .run_status(tenant, session)
         .await
         .unwrap_or_else(|e| panic!("st: {e}"));
-    assert!(
-        !st.unfinished && !st.running,
-        "失败后 run_status 非活跃，无残留挂起"
-    );
+    assert!(!st.running, "挂起不得报 running：{st:?}");
+    assert!(st.has_active_row, "Waiting 仍是活跃行：{st:?}");
 
-    let reader = fx.transcript_reader();
-    let rows = reader
-        .read(session, 0, 200)
-        .await
-        .unwrap_or_else(|e| panic!("read: {e}"));
-    assert!(
-        rows.iter()
-            .any(|r| r.kind == transcript::EventKind::RUN_ERROR),
-        "transcript 有 RUN_ERROR 行"
-    );
-    // High-1 顺带清理 M-5 防呆 pending：confirmation_leak 收口后框架 adk_approval_pending 零残留。
+    // 框架 pending 在册（REST 回填的 call_id↔fingerprint 映射源）——P1 防呆
+    // 「收口后清空」已随防呆退役：P2 必须**保留** pending 供回填。
     let scope =
         adk_core::ApprovalScope::new(tenant.to_string(), owner.to_string(), session.to_string());
-    let leftover = stores_b
+    let pending = stores_b
         .approvals
         .pending(&scope)
         .await
-        .unwrap_or_else(|e| panic!("query approval pending: {e}"));
-    assert!(
-        leftover.is_empty(),
-        "confirmation_leak 收口后 adk_approval_pending 必须清空：{leftover:?}"
-    );
+        .unwrap_or_else(|e| panic!("pending: {e}"));
+    assert_eq!(pending.len(), 1, "框架 pending 恰 1 条：{pending:?}");
+
+    // 业务窄表卡片（前端 GET /approvals 数据源）
+    let cards = db_entities::approval_pending::Entity::find()
+        .filter(db_entities::approval_pending::Column::SessionId.eq(session))
+        .all(fx.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("cards: {e}"));
+    assert_eq!(cards.len(), 1, "窄表卡片恰 1 条：{cards:?}");
+    assert_eq!(cards[0].tool, "danger_step");
 
     if let Some(w) = node_a.worker.as_ref() {
         w.abort();

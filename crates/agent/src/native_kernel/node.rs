@@ -45,6 +45,12 @@ pub(crate) struct PendingTerminal {
     pub sse: wire::SseEvent,
 }
 
+/// 该 `biz_run_id` 是否已有**真终态**行（RUN_FINISHED / RUN_ERROR / 非挂起 RUN_INTERRUPTED）。
+///
+/// P2 关键修正：审批挂起（park）也落一条 `RUN_INTERRUPTED`（reason = `RUN_HELD_REASON`），
+/// 但那**不是终态**——同一 durable run 唤醒续跑后还要落真 `RunFinished`。若把挂起行
+/// 当终态行，恢复轮的 `RunFinished` 会被本预查 + 终态标记双重吞掉（审批闭环断链）。
+/// 故此处显式忽略 `RUN_INTERRUPTED` 且 `text == RUN_HELD_REASON` 的挂起行。
 async fn terminal_lifecycle_row_exists(
     db: &db_core::Database,
     session_id: Uuid,
@@ -62,6 +68,10 @@ async fn terminal_lifecycle_row_exists(
         .await
         .map_err(|e| AppError::Database(format!("session_events 终态行查询失败：{e}")))?;
     Ok(rows.iter().any(|m| {
+        if m.kind == EventKind::RUN_INTERRUPTED && m.text.as_deref() == Some(wire::RUN_HELD_REASON)
+        {
+            return false; // 审批挂起行：非终态，不得拦后续真终态
+        }
         m.meta
             .as_ref()
             .and_then(|meta| meta.get("runId").and_then(Value::as_str))
@@ -122,6 +132,8 @@ pub(crate) async fn session_row_exists(
 /// 完成 SQL 尚差 ~2ms 提交」造成收到终态帧即查 `run_status`/`use_native` 读到假忙，读取端在见到未完结
 /// 标记时做最多 300ms（5ms 步长）的有界宽限轮询：标记完成立即报空闲，超时仍开则保守报未完结。
 #[allow(clippy::too_many_arguments)] // 终态发射上下文参数面
+/// 真终态唯一发射口（`on_finish`、取消补发与 EXHAUST sweep 共用）：标记键按
+/// `biz_run_id` 单次（一个 run 只有一个真终态）。
 pub(crate) async fn emit_terminal_once(
     deps: &AgentDeps,
     stores: &NativeStores,
@@ -133,7 +145,63 @@ pub(crate) async fn emit_terminal_once(
     row: transcript::NewSessionEvent,
     sse: wire::SseEvent,
 ) -> bool {
-    let key = format!("native-terminal:{queue}:{biz_run_id}");
+    emit_marked_once(
+        deps,
+        stores,
+        frames,
+        session_id,
+        tenant_id,
+        biz_run_id,
+        format!("native-terminal:{queue}:{biz_run_id}"),
+        row,
+        sse,
+    )
+    .await
+}
+
+/// 审批挂起（park）信号发射口（P2）：**不是终态**——标记键带 `lease_epoch`（同一
+/// durable run 每次 park 一个独立键），绝不占用 `native-terminal:{queue}:{biz_run_id}`
+/// 真终态标记，唤醒续跑后的 `RunFinished` 照常发射。挂起帧与 legacy 同形：
+/// `RunInterrupted { reason: RUN_HELD_REASON }`（前端据此保持审批卡、关流回 idle）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn emit_held_once(
+    deps: &AgentDeps,
+    stores: &NativeStores,
+    frames: &dyn SessionFrameBus,
+    queue: &str,
+    session_id: Uuid,
+    tenant_id: Uuid,
+    biz_run_id: &str,
+    epoch: u64,
+    row: transcript::NewSessionEvent,
+    sse: wire::SseEvent,
+) -> bool {
+    emit_marked_once(
+        deps,
+        stores,
+        frames,
+        session_id,
+        tenant_id,
+        biz_run_id,
+        format!("native-held:{queue}:{biz_run_id}:{epoch}"),
+        row,
+        sse,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // 终态发射上下文参数面
+async fn emit_marked_once(
+    deps: &AgentDeps,
+    stores: &NativeStores,
+    frames: &dyn SessionFrameBus,
+    session_id: Uuid,
+    tenant_id: Uuid,
+    biz_run_id: &str,
+    key: String,
+    row: transcript::NewSessionEvent,
+    sse: wire::SseEvent,
+) -> bool {
     match stores.steer.has_terminal_marker(&key).await {
         Ok(true) => return false,
         Ok(false) => {}
@@ -336,18 +404,37 @@ impl WorkerHooks for NativeWorkerHooks {
             .remove_if(&run.run_id, |_, v| v.epoch == run.lease_epoch)
             .map(|(_, v)| v);
         if let Some((row, sse)) = synthesize_terminal_from_state(run, &biz_run_id, candidate) {
-            emit_terminal_once(
-                &self.deps,
-                &self.stores,
-                self.frames.as_ref(),
-                &run.queue,
-                session_id,
-                tenant_id,
-                &biz_run_id,
-                row,
-                sse,
-            )
-            .await;
+            if run.state == RunState::Waiting {
+                // P2 审批挂起：发 Held 挂起信号（`RunInterrupted{reason:RUN_HELD_REASON}`，
+                // legacy 同形——前端保持审批卡并关流回 idle），但**不是终态**：用带
+                // `lease_epoch` 的独立标记键，唤醒续跑后的真 `RunFinished` 不被吞。
+                emit_held_once(
+                    &self.deps,
+                    &self.stores,
+                    self.frames.as_ref(),
+                    &run.queue,
+                    session_id,
+                    tenant_id,
+                    &biz_run_id,
+                    run.lease_epoch,
+                    row,
+                    sse,
+                )
+                .await;
+            } else {
+                emit_terminal_once(
+                    &self.deps,
+                    &self.stores,
+                    self.frames.as_ref(),
+                    &run.queue,
+                    session_id,
+                    tenant_id,
+                    &biz_run_id,
+                    row,
+                    sse,
+                )
+                .await;
+            }
         }
     }
 

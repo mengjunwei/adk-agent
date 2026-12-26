@@ -1010,6 +1010,22 @@ pub(crate) fn directive_value(payload: Value) -> Value {
     json!({ DIRECTIVE_KEY: payload })
 }
 
+/// 构造带 `invocation_id` 的审批 park 指令（P2：恢复轮按 checkpoint 的 invocation
+/// 精确对上 user 行/挂起调用，`user_turn_already_persisted` 判据同源）。
+pub fn park_directive_payload_with_invocation(
+    session_id: impl Into<String>,
+    invocation_id: Option<String>,
+    fingerprints: Vec<String>,
+) -> Value {
+    directive_value(json!({
+        "kind": "park",
+        "session_id": session_id.into(),
+        "invocation_id": invocation_id,
+        "fingerprints": fingerprints,
+        "expires_at": null,
+    }))
+}
+
 #[async_trait::async_trait]
 impl DurableRunStore for SliceRunStore {
     async fn enqueue(&self, run: NewRun) -> adk_core::Result<Enqueued> {

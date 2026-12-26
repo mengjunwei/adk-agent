@@ -14,7 +14,7 @@ use adk_core::{Llm, LlmRequest, LlmResponseStream, OnConflict, RunState};
 use agent::AgentDeps;
 use agent::native_kernel::{
     NativeAdmissionGate, NativeControlPlane, NativeKernelConfig, NativeLegacyCrossGuard,
-    NativeModelProvider, SliceRunStore, native_policy_allows_no_confirm,
+    NativeModelProvider, SliceRunStore, native_policy_supports_approvals,
     session_admits_native_policy,
 };
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
@@ -143,7 +143,12 @@ impl agent::EventSink for SharedVecSink {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn p1_admission_policy_rules_and_rollout_whitelist() {
+async fn p2_admission_admits_confirm_policies_and_ask_rules_rollout_gates() {
+    // P2 语义：native 内核已支持人工确认挂起（park + 窄表卡片 + REST 回填 + wake），
+    // 故三档审批策略与启用中的强制 Ask 规则都不再把会话挡在 legacy——P1「只放
+    // auto_approve / 排除 Ask 规则」的收窄随 `confirmation_leak` 防呆一并退役。
+    // 默认运行时开关（native_kernel_enabled=false / rollout 0%）行为不变：本测试用
+    // rollout=100 + enabled 才能观察准入面，生产缺省仍是零命中。
     let toolset = build_registry(Vec::new());
     let fx = ClusterFixture::new(toolset).await;
     let (tenant, team, owner) = fx.add_tenant().await;
@@ -160,63 +165,44 @@ async fn p1_admission_policy_rules_and_rollout_whitelist() {
         stores.inner_runs.clone(),
     ));
 
-    assert!(
-        !gate.use_native(session).await,
-        "缺省 ask_when_needed 不进 native"
-    );
-    assert!(!native_policy_allows_no_confirm(None));
-
-    set_session_policy(
-        &fx,
-        session,
-        serde_json::json!({"approvalPolicy": "auto_approve"}),
-    )
-    .await;
+    // 缺省（无 settings）→ resolve 回默认 ask_when_needed → P2 支持审批挂起 → 准入。
     assert!(
         gate.use_native(session).await,
-        "auto_approve 无 Ask 规则准入"
+        "P2：缺省 ask_when_needed 也进 native（审批挂起已生产化）"
     );
-    assert!(session_admits_native_policy(&fx.db, session).await);
+    assert!(native_policy_supports_approvals(None));
 
+    for policy in ["auto_approve", "ask_when_needed", "always_confirm"] {
+        set_session_policy(
+            &fx,
+            session,
+            serde_json::json!({ "approvalPolicy": policy }),
+        )
+        .await;
+        assert!(
+            gate.use_native(session).await,
+            "P2：{policy} 策略必须准入 native"
+        );
+        assert!(session_admits_native_policy(&fx.db, session).await);
+    }
+    // 非法策略值回默认 ask_when_needed，同样支持。
     set_session_policy(
         &fx,
         session,
-        serde_json::json!({"approvalPolicy": "always_confirm"}),
+        serde_json::json!({ "approvalPolicy": "bogus" }),
     )
     .await;
-    assert!(!gate.use_native(session).await, "always_confirm 留 legacy");
+    assert!(native_policy_supports_approvals(Some(
+        &serde_json::json!({ "approvalPolicy": "bogus" })
+    )));
     set_session_policy(
         &fx,
         session,
         serde_json::json!({"approvalPolicy": "ask_when_needed"}),
     )
     .await;
-    assert!(!gate.use_native(session).await, "ask_when_needed 留 legacy");
-    set_session_policy(
-        &fx,
-        session,
-        serde_json::json!({"approvalPolicy": "auto_approve"}),
-    )
-    .await;
 
-    let other_team = uuid::Uuid::now_v7();
-    db_entities::shell_rules::ActiveModel {
-        id: Set(uuid::Uuid::now_v7()),
-        tenant_id: Set(tenant),
-        priority: Set(10),
-        pattern: Set("rm".into()),
-        action: Set(1_i16),
-        team_id: Set(Some(other_team)),
-        enabled: Set(true),
-    }
-    .insert(fx.db.conn())
-    .await
-    .unwrap_or_else(|e| panic!("insert other team rule: {e}"));
-    assert!(
-        gate.use_native(session).await,
-        "他团队锚 Ask 规则不影响本团队"
-    );
-
+    // 强制 Ask 规则（团队锚 / 租户全域）不再排除 native——工具侧 Ask 挂起走原生 park。
     let own_rule_id = uuid::Uuid::now_v7();
     db_entities::shell_rules::ActiveModel {
         id: Set(own_rule_id),
@@ -231,26 +217,10 @@ async fn p1_admission_policy_rules_and_rollout_whitelist() {
     .await
     .unwrap_or_else(|e| panic!("insert own team rule: {e}"));
     assert!(
-        !gate.use_native(session).await,
-        "本团队启用强制 Ask 规则 → 留 legacy"
-    );
-    assert!(!session_admits_native_policy(&fx.db, session).await);
-
-    let mut m: db_entities::shell_rules::ActiveModel =
-        db_entities::shell_rules::Entity::find_by_id(own_rule_id)
-            .one(fx.db.conn())
-            .await
-            .unwrap_or_else(|e| panic!("q: {e}"))
-            .unwrap_or_else(|| panic!("rule"))
-            .into();
-    m.enabled = Set(false);
-    m.update(fx.db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("upd: {e}"));
-    assert!(
         gate.use_native(session).await,
-        "禁用团队 Ask 规则后恢复准入"
+        "P2：本团队启用强制 Ask 规则照样进 native（挂起由原生承接）"
     );
+    assert!(session_admits_native_policy(&fx.db, session).await);
 
     let global_rule_id = uuid::Uuid::now_v7();
     db_entities::shell_rules::ActiveModel {
@@ -266,14 +236,19 @@ async fn p1_admission_policy_rules_and_rollout_whitelist() {
     .await
     .unwrap_or_else(|e| panic!("global ask: {e}"));
     assert!(
-        !gate.use_native(session).await,
-        "租户全域启用 Ask 规则同样拦"
+        gate.use_native(session).await,
+        "P2：租户全域 Ask 规则同样不拦 native"
     );
     db_entities::shell_rules::Entity::delete_by_id(global_rule_id)
         .exec(fx.db.conn())
         .await
         .unwrap_or_else(|e| panic!("del: {e}"));
+    db_entities::shell_rules::Entity::delete_by_id(own_rule_id)
+        .exec(fx.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("del2: {e}"));
 
+    // 灰度面语义不变（默认开关/比例的对外行为零变化）。
     gate.set_rollout_percent(0);
     assert!(
         !gate.use_native(session).await,

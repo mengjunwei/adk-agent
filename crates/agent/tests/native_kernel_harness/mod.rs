@@ -245,6 +245,17 @@ impl ClusterFixture {
         leases: Arc<dyn agent::SessionLease>,
         cross: Option<Arc<dyn agent::deps::SessionStartCrossGuard>>,
     ) -> Arc<AgentDeps> {
+        self.make_deps_full(leases, cross, None)
+    }
+
+    /// P2：带审批域（窄表 `approval_pending` 投影 / 决定消费面）的 deps——审批闭环
+    /// 测试必须装配 `Some`（工具内确认 `hold_or_take_decision` 与 park 投影都走它）。
+    pub fn make_deps_full(
+        &self,
+        leases: Arc<dyn agent::SessionLease>,
+        cross: Option<Arc<dyn agent::deps::SessionStartCrossGuard>>,
+        approvals: Option<Arc<dyn tools::ApprovalStore>>,
+    ) -> Arc<AgentDeps> {
         let storage_cfg = config::StorageSection {
             backend: "local".into(),
             endpoint: self.dir.join("obj").display().to_string(),
@@ -272,7 +283,7 @@ impl ClusterFixture {
                 2048,
                 util_redact::Redactor::new(),
             )),
-            approvals: None,
+            approvals,
             leases: leases.clone(),
             native_cross_guard: cross,
             approval_timeout: Duration::from_secs(30),
@@ -324,9 +335,25 @@ impl ClusterFixture {
         cfg: &NativeKernelConfig,
         stores: Arc<NativeStores>,
     ) -> Arc<NativeControlPlane> {
+        self.node_control_full(cfg, stores, None)
+    }
+
+    /// P2：带审批域 deps 的控制面（`approve_by_call` 的窄表回填面需要它）。
+    pub fn node_control_full(
+        &self,
+        cfg: &NativeKernelConfig,
+        stores: Arc<NativeStores>,
+        approvals: Option<Arc<dyn tools::ApprovalStore>>,
+    ) -> Arc<NativeControlPlane> {
         Arc::new(NativeControlPlane::new(
             cfg.clone(),
-            self.make_deps(),
+            self.make_deps_full(
+                Arc::new(StoreSessionLease::new(Arc::new(
+                    adk_core::InMemoryLeaseStore::new(),
+                ))),
+                None,
+                approvals,
+            ),
             Arc::new(SliceRunStore::new(stores.inner_runs.clone())),
             stores,
             self.bus_for_node(),
@@ -341,7 +368,27 @@ impl ClusterFixture {
         start_worker: bool,
         custom_worker_cfg: Option<adk_server::background::DurableWorkerConfig>,
     ) -> Arc<SimNode> {
-        let deps = self.make_deps();
+        self.spawn_node_full(cfg, stores, models, start_worker, custom_worker_cfg, None)
+    }
+
+    /// P2：带审批域 deps 的节点（审批闭环测试用）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_node_full(
+        &self,
+        cfg: &NativeKernelConfig,
+        stores: Arc<NativeStores>,
+        models: Arc<dyn NativeModelProvider>,
+        start_worker: bool,
+        custom_worker_cfg: Option<adk_server::background::DurableWorkerConfig>,
+        approvals: Option<Arc<dyn tools::ApprovalStore>>,
+    ) -> Arc<SimNode> {
+        let deps = self.make_deps_full(
+            Arc::new(StoreSessionLease::new(Arc::new(
+                adk_core::InMemoryLeaseStore::new(),
+            ))),
+            None,
+            approvals,
+        );
         let slice_runs = Arc::new(SliceRunStore::new(stores.inner_runs.clone()));
         let executor = Arc::new(NativeExecutor::new(
             cfg.clone(),
