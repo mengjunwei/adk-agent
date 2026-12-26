@@ -1,0 +1,783 @@
+//! P2 原生审批闭环（http-api 层，走真实 approve / ask-answer / approvals 路由）：
+//! native 分流、RBAC/归属校验、幂等回执、卡片列表与回填后恢复链。
+//!
+//! 全离线假模型，零外部 LLM API、零 Redis/Docker。夹具 = `minimal_org` + 原生内核
+//! 运行时注入（`AppState::inject_native_kernel`），路由走 `build_router` 全中间件链。
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use adk_core::{Content, Llm, LlmRequest, LlmResponse, LlmResponseStream, Part, ToolEffect};
+use agent::native_kernel::{
+    NativeAdmissionGate, NativeControlPlane, NativeExecutor, NativeKernelConfig,
+    NativeModelProvider, NativeModelSpec, NativeRuntime, NativeStores, NativeWorker,
+    SessionFrameBus, SliceRunStore,
+};
+use agent::{AgentDeps, StaticToolset, StoreSessionLease, SubagentSlot};
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+// ---------------------------------------------------------------------------
+// 脚本假模型（离线；按调用次数依次吐出预设响应）
+// ---------------------------------------------------------------------------
+
+struct ScriptLlm {
+    steps: std::sync::Mutex<Vec<Vec<LlmResponse>>>,
+}
+
+impl std::fmt::Debug for ScriptLlm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScriptLlm").finish()
+    }
+}
+
+#[async_trait::async_trait]
+impl Llm for ScriptLlm {
+    fn name(&self) -> &str {
+        "p2-script"
+    }
+    async fn generate_content(
+        &self,
+        _r: LlmRequest,
+        _s: bool,
+    ) -> adk_core::Result<LlmResponseStream> {
+        let next = self
+            .steps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(0);
+        Ok(Box::pin(futures::stream::iter(
+            next.into_iter().map(Ok::<_, adk_core::AdkError>),
+        )))
+    }
+}
+
+fn fn_call(name: &str, args: serde_json::Value) -> LlmResponse {
+    let mut r = LlmResponse::new(Content {
+        role: "model".into(),
+        parts: vec![Part::FunctionCall {
+            name: name.into(),
+            args,
+            id: Some(format!("call-{name}")),
+            thought_signature: None,
+        }],
+    });
+    r.turn_complete = true;
+    r
+}
+
+fn text(t: &str) -> LlmResponse {
+    let mut r = LlmResponse::new(Content::new("model").with_text(t));
+    r.turn_complete = true;
+    r
+}
+
+struct FixedModelProvider(Arc<dyn Llm>);
+impl std::fmt::Debug for FixedModelProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FixedModelProvider").finish()
+    }
+}
+#[async_trait::async_trait]
+impl NativeModelProvider for FixedModelProvider {
+    async fn resolve_model(
+        &self,
+        _t: Uuid,
+        _s: Uuid,
+        _o: Option<Uuid>,
+    ) -> util::AppResult<NativeModelSpec> {
+        Ok(NativeModelSpec {
+            model: self.0.clone(),
+            model_id: Uuid::nil(),
+            context_window: 128_000,
+            thinking_effort: None,
+            provider_digest: "p2-fixed".into(),
+        })
+    }
+}
+
+struct FrameBus(bus::EventBus);
+impl std::fmt::Debug for FrameBus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrameBus").finish()
+    }
+}
+impl SessionFrameBus for FrameBus {
+    fn publish_frame<'a>(
+        &'a self,
+        session_id: Uuid,
+        event: wire::SseEvent,
+    ) -> futures::future::BoxFuture<'a, util::AppResult<()>> {
+        Box::pin(async move { self.0.publish_session_event(session_id, event).await })
+    }
+    fn subscribe_session<'a>(
+        &'a self,
+        session_id: Uuid,
+    ) -> futures::future::BoxFuture<'a, util::AppResult<tokio::sync::mpsc::Receiver<wire::SseEvent>>>
+    {
+        Box::pin(async move { self.0.subscribe_session(session_id).await })
+    }
+}
+
+/// 需确认计数工具（governed 路径 `requires_confirmation` → 框架 `record_held_call`）。
+struct DangerTool {
+    calls: Arc<AtomicUsize>,
+}
+impl std::fmt::Debug for DangerTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DangerTool").finish()
+    }
+}
+#[async_trait::async_trait]
+impl adk_core::Tool for DangerTool {
+    fn name(&self) -> &str {
+        "danger_step"
+    }
+    fn description(&self) -> &str {
+        "需确认的危险工具"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::NonIdempotent
+    }
+    fn requires_confirmation(&self, _args: &serde_json::Value) -> bool {
+        true
+    }
+    async fn execute(
+        &self,
+        _ctx: Arc<dyn adk_core::ToolContext>,
+        args: serde_json::Value,
+    ) -> adk_core::Result<serde_json::Value> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(serde_json::json!({ "ok": true, "args": args }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 夹具
+// ---------------------------------------------------------------------------
+
+struct Rig {
+    app: axum::Router,
+    state: http_api::state::AppState,
+    token: String,
+    tenant: Uuid,
+    team: Uuid,
+    owner: Uuid,
+    stores: Arc<NativeStores>,
+    danger: Arc<AtomicUsize>,
+    dir: std::path::PathBuf,
+    worker: Arc<NativeWorker>,
+}
+
+impl Rig {
+    async fn new(steps: Vec<Vec<LlmResponse>>) -> Self {
+        let org = http_api::test_support::minimal_org().await;
+        let dir = std::env::temp_dir().join(format!("adk-http-p2-{}", Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let run_url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.join("native-runs.db")
+                .display()
+                .to_string()
+                .replace('\\', "/")
+        );
+        let stores = Arc::new(
+            NativeStores::connect_sqlite(&run_url)
+                .await
+                .unwrap_or_else(|e| panic!("stores: {e}")),
+        );
+        let cfg = NativeKernelConfig {
+            enabled: true,
+            rollout_percent: 100,
+            queue: format!("attended-native-httpp2-{}", Uuid::now_v7().simple()),
+            lease_ttl: std::time::Duration::from_secs(6),
+            poll_interval: std::time::Duration::from_millis(25),
+            max_concurrent_runs: 2,
+            max_attempts: 2,
+            run_timeout: std::time::Duration::from_secs(30),
+            ..NativeKernelConfig::default()
+        };
+
+        let danger = Arc::new(AtomicUsize::new(0));
+        let mut reg = tools::ToolRegistry::new().with_name("http-p2-tools");
+        reg.register(Arc::new(DangerTool {
+            calls: Arc::clone(&danger),
+        }));
+        let toolset: Arc<dyn adk_core::Toolset> = Arc::new(reg);
+
+        let mut state = org.state;
+        let db = state.db.clone();
+        let deps = Arc::new(AgentDeps {
+            db: db.clone(),
+            transcript: Arc::new(transcript::TranscriptStore::new(
+                db.clone(),
+                state
+                    .test_storage
+                    .clone()
+                    .unwrap_or_else(|| panic!("storage")),
+            )),
+            sessions: Arc::new(session_store::DbSessionService::new(
+                db.clone(),
+                transcript::TranscriptStore::new(
+                    db.clone(),
+                    state
+                        .test_storage
+                        .clone()
+                        .unwrap_or_else(|| panic!("storage")),
+                ),
+            )),
+            resolver: Arc::new(llm::ModelResolver::new(Arc::new(MockSource))),
+            tools: Arc::new(StaticToolset::new(toolset)),
+            attachments: Arc::new(attachments::AttachmentNormalizer::new(
+                attachments::NormalizeConfig::default(),
+            )),
+            governor: Arc::new(tools::OutputGovernor::new(
+                2048,
+                util_redact::Redactor::new(),
+            )),
+            // 审批域（窄表 `approval_pending` 投影 + 决定消费面）——审批闭环必需。
+            approvals: Some(state.approval.clone().unwrap_or_else(|| panic!("approval"))),
+            leases: Arc::new(StoreSessionLease::new(Arc::new(
+                adk_core::InMemoryLeaseStore::new(),
+            ))),
+            native_cross_guard: None,
+            approval_timeout: std::time::Duration::from_secs(30),
+            lease_ttl: std::time::Duration::from_secs(600),
+            window_slot: None,
+            board: None,
+            subagent: Arc::new(SubagentSlot::empty()),
+            durable_runs: None,
+            memory: None,
+            attended_runs: None,
+            audit: None,
+        });
+
+        let llm: Arc<dyn Llm> = Arc::new(ScriptLlm {
+            steps: std::sync::Mutex::new(steps),
+        });
+        let gate = Arc::new(
+            NativeAdmissionGate::new(&cfg, db.clone(), stores.inner_runs.clone())
+                .with_steer_store(stores.steer.clone()),
+        );
+        let slice = Arc::new(SliceRunStore::new(stores.inner_runs.clone()));
+        let frames = Arc::new(FrameBus(state.bus.clone()));
+        let executor = Arc::new(NativeExecutor::new(
+            cfg.clone(),
+            deps.clone(),
+            Arc::new(FixedModelProvider(llm)),
+            stores.clone(),
+            slice.clone(),
+            frames.clone(),
+        ));
+        let worker = Arc::new(NativeWorker::spawn(&executor));
+        let control = Arc::new(
+            NativeControlPlane::new(cfg.clone(), deps, slice.clone(), stores.clone(), frames)
+                .with_local_worker(&worker)
+                .with_admission_gate(gate.clone()),
+        );
+        let rt = Arc::new(NativeRuntime {
+            control,
+            gate,
+            worker: Some(worker.clone()),
+            slice_runs: slice,
+        });
+        assert!(
+            state.inject_native_kernel(rt),
+            "native 运行时必须在 AppState 共享前注入"
+        );
+
+        let app = http_api::build_router(state.clone());
+        let token = format!(
+            "Bearer {}",
+            http_api::test_support::sign_access_token(org.user)
+        );
+        Self {
+            app,
+            state,
+            token,
+            tenant: org.tenant,
+            team: org.team,
+            owner: org.user,
+            stores,
+            danger,
+            dir,
+            worker,
+        }
+    }
+
+    /// 建会话（会话 settings 缺省 = 默认 ask_when_needed，P2 起同样进 native）。
+    async fn session(&self) -> Uuid {
+        let project = db_entities::fixtures::seed_project(
+            self.state.db.conn(),
+            self.tenant,
+            self.team,
+            self.owner,
+        )
+        .await;
+        let provider = db_entities::fixtures::seed_provider(
+            self.state.db.conn(),
+            self.tenant,
+            self.team,
+            self.owner,
+        )
+        .await;
+        let resp = self
+            .send(
+                Method::POST,
+                &format!("/api/teams/{}/sessions", self.team),
+                &serde_json::json!({"title":"p2-http","projectId":project,"providerId":provider}),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK, "建会话 200");
+        let v = body_json(resp).await;
+        Uuid::parse_str(v["data"]["id"].as_str().unwrap_or_default())
+            .unwrap_or_else(|e| panic!("session uuid: {e}"))
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        uri: &str,
+        body: &serde_json::Value,
+    ) -> axum::response::Response {
+        send_req(&self.app, method, uri, &self.token, body).await
+    }
+
+    /// 发起 run 并读完整 SSE 到 EOF（终态帧后服务端关流）。
+    async fn run_sse(&self, session: Uuid, text: &str) -> Vec<(String, serde_json::Value)> {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/sessions/{session}/run"))
+            .header("content-type", "application/json")
+            .header("authorization", &self.token)
+            .body(Body::from(
+                serde_json::json!({"messages":[{"role":"user","text":text}]}).to_string(),
+            ))
+            .unwrap_or_else(|e| panic!("req: {e}"));
+        let resp = self
+            .app
+            .clone()
+            .oneshot(req)
+            .await
+            .unwrap_or_else(|e| panic!("oneshot: {e}"));
+        read_sse(resp).await
+    }
+
+    async fn cleanup(self) {
+        let Self {
+            worker,
+            stores,
+            state,
+            dir,
+            ..
+        } = self;
+        worker.shutdown(std::time::Duration::from_secs(10)).await;
+        state.db.close().await;
+        if let Some(p) = stores.steer.sqlite_pool() {
+            p.close().await;
+        }
+        drop(stores);
+        drop(worker);
+        for _ in 0..40 {
+            if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+}
+
+struct MockSource;
+#[async_trait::async_trait]
+impl llm::ModelSource for MockSource {
+    async fn session_model(&self, _t: Uuid, _s: Uuid) -> util::AppResult<Option<Uuid>> {
+        Ok(None)
+    }
+    async fn global_default(&self, _t: Uuid) -> util::AppResult<Option<Uuid>> {
+        Ok(Some(Uuid::nil()))
+    }
+    async fn binding(&self, _t: Uuid, _m: Uuid) -> util::AppResult<llm::ResolvedModel> {
+        Ok(llm::ResolvedModel {
+            model_id: Uuid::nil(),
+            model_key: "mock".into(),
+            protocol: llm::ProviderProtocol::OpenAiCompatible,
+            base_url: "http://127.0.0.1:9".into(),
+            api_key: String::new(),
+            context_window: 100_000,
+            thinking: false,
+            vision: false,
+            max_output: 4096,
+        })
+    }
+}
+
+async fn send_req(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    token: &str,
+    body: &serde_json::Value,
+) -> axum::response::Response {
+    let payload = if body.as_object().map(|o| o.is_empty()).unwrap_or(false) {
+        String::new()
+    } else {
+        body.to_string()
+    };
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .header("authorization", token)
+        .body(Body::from(payload))
+        .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
+    app.clone()
+        .oneshot(req)
+        .await
+        .unwrap_or_else(|e| panic!("oneshot 失败: {e}"))
+}
+
+async fn body_json(resp: axum::response::Response) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(resp.into_body(), 8 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+async fn read_sse(resp: axum::response::Response) -> Vec<(String, serde_json::Value)> {
+    let bytes = axum::body::to_bytes(resp.into_body(), 8 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    let body = String::from_utf8_lossy(&bytes).to_string();
+    let mut out = Vec::new();
+    let mut ev_name = String::new();
+    for line in body.lines() {
+        if let Some(name) = line.strip_prefix("event: ") {
+            ev_name = name.trim().to_string();
+        } else if let Some(data) = line.strip_prefix("data: ") {
+            out.push((
+                ev_name.clone(),
+                serde_json::from_str(data.trim()).unwrap_or_default(),
+            ));
+        }
+    }
+    out
+}
+
+async fn open_cards(state: &http_api::state::AppState, session: Uuid) -> Vec<serde_json::Value> {
+    let rows = db_entities::approval_pending::Entity::find()
+        .filter(db_entities::approval_pending::Column::SessionId.eq(session))
+        .filter(db_entities::approval_pending::Column::DecisionJson.is_null())
+        .all(state.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查卡片: {e}"));
+    rows.into_iter()
+        .map(|m| {
+            serde_json::json!({
+                "requestId": m.id.to_string(),
+                "callId": m.function_call_id,
+                "tool": m.tool,
+                "preview": m.preview,
+            })
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// ① 挂起 → GET /approvals 出卡 → approve → 卡片消失 → 工具恰执行 1 次 → RunFinished
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http_native_approve_card_roundtrip_executes_tool_once() {
+    let rig = Rig::new(vec![
+        vec![fn_call("danger_step", serde_json::json!({"step": 1}))],
+        vec![text("approved-and-done")],
+    ])
+    .await;
+    let session = rig.session().await;
+
+    // run1：挂起（Held 帧 + approval_requested）
+    let frames = rig.run_sse(session, "执行危险操作").await;
+    let names: Vec<&str> = frames.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(
+        names.contains(&"approval_requested"),
+        "run1 必须下发 approval_requested：{names:?}"
+    );
+    let held = frames
+        .iter()
+        .find(|(n, _)| n == "run_interrupted")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| panic!("run1 必须有 run_interrupted（Held）：{names:?}"));
+    assert_eq!(
+        held["reason"].as_str(),
+        Some(wire::RUN_HELD_REASON),
+        "挂起帧 reason 必须是 legacy 同款稳定标记（前端据此弹卡而非报错）"
+    );
+    let call_id = frames
+        .iter()
+        .find(|(n, _)| n == "approval_requested")
+        .and_then(|(_, v)| v["functionCallId"].as_str().map(str::to_string))
+        .unwrap_or_else(|| panic!("缺 functionCallId"));
+    assert_eq!(rig.danger.load(Ordering::SeqCst), 0, "恢复前工具 0 执行");
+
+    // GET /approvals：native 卡片经窄表投影可见（前端恢复卡数据源）
+    let resp = rig
+        .send(
+            Method::GET,
+            &format!("/api/sessions/{session}/approvals"),
+            &serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    let items = v["data"]["approvals"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(items.len(), 1, "native 卡片必须出现在审批列表：{items:?}");
+    assert_eq!(items[0]["callId"].as_str(), Some(call_id.as_str()));
+    assert_eq!(items[0]["tool"].as_str(), Some("danger_step"));
+    assert!(
+        items[0]["preview"].as_str().is_some_and(|s| !s.is_empty()),
+        "卡片 preview 必须非空"
+    );
+    assert!(
+        items[0]["requestId"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "卡片 requestId 必须非空"
+    );
+
+    // approve（前端真实形态：路径 runId 为占位 UUID，寻址键是 body.approvalId=callId）
+    let resp = rig
+        .send(
+            Method::POST,
+            &format!("/api/runs/{}/approve", Uuid::now_v7()),
+            &serde_json::json!({"approvalId": call_id, "approved": true}),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK, "approve 应 200");
+    let receipt = body_json(resp).await;
+    assert_eq!(
+        receipt["code"].as_i64(),
+        Some(0),
+        "等待项存活时回填必须成功（4101 = 决定面断链回归）：{receipt}"
+    );
+
+    // 卡片消失（绝不留幽灵卡）
+    assert!(
+        open_cards(&rig.state, session).await.is_empty(),
+        "approve 后卡片必须从未决集消失"
+    );
+
+    // 恢复链（前端 approve 后的空文本 POST /run）→ 工具恰执行 1 次 → RunFinished
+    let frames2 = rig.run_sse(session, "").await;
+    let names2: Vec<&str> = frames2.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(
+        names2.contains(&"run_finished"),
+        "恢复轮必须以 run_finished 收尾：{names2:?}"
+    );
+    assert!(
+        !names2.contains(&"approval_requested"),
+        "恢复轮不得二次停靠：{names2:?}"
+    );
+    assert_eq!(rig.danger.load(Ordering::SeqCst), 1, "获批工具恰执行 1 次");
+
+    rig.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// ② RBAC / 归属：无写权 403、未知 id 4101 幂等
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http_native_approve_rbac_and_unknown_id_receipt() {
+    let rig = Rig::new(vec![
+        vec![fn_call("danger_step", serde_json::json!({"step": 2}))],
+        vec![text("done")],
+    ])
+    .await;
+    let session = rig.session().await;
+    let _ = rig.run_sse(session, "执行危险操作").await;
+
+    let cards = open_cards(&rig.state, session).await;
+    let call_id = cards[0]["callId"].as_str().unwrap_or_default().to_string();
+
+    // 未知 id：4101 幂等回执（防枚举探测口径）——HTTP 200 + code 4101
+    let resp = rig
+        .send(
+            Method::POST,
+            &format!("/api/runs/{}/approve", Uuid::now_v7()),
+            &serde_json::json!({"approvalId": "call-does-not-exist", "approved": true}),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK, "未知 id 恒 200 幂等回执");
+    let v = body_json(resp).await;
+    assert_eq!(
+        v["code"].as_i64(),
+        Some(4101),
+        "未知 id 必须 4101（不泄露存在性）：{v}"
+    );
+    assert_eq!(rig.danger.load(Ordering::SeqCst), 0, "4101 不得触发执行");
+
+    // 无写权用户（全新账号、非成员）：403 / 4101 同形（不得放行）
+    let stranger = http_api::test_support::sign_access_token(Uuid::now_v7());
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/runs/{}/approve", Uuid::now_v7()))
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {stranger}"))
+        .body(Body::from(
+            serde_json::json!({"approvalId": call_id, "approved": true}).to_string(),
+        ))
+        .unwrap_or_else(|e| panic!("req: {e}"));
+    let resp = rig
+        .app
+        .clone()
+        .oneshot(req)
+        .await
+        .unwrap_or_else(|e| panic!("oneshot: {e}"));
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "无凭据/未知用户不得回填"
+    );
+    assert_eq!(
+        rig.danger.load(Ordering::SeqCst),
+        0,
+        "非授权回填不得触发执行"
+    );
+
+    rig.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// ③ deny：工具 0 执行、run 正常收尾、卡片清理
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http_native_deny_executes_zero_tool_and_run_finishes() {
+    let rig = Rig::new(vec![
+        vec![fn_call("danger_step", serde_json::json!({"step": 3}))],
+        vec![text("understood-not-running")],
+    ])
+    .await;
+    let session = rig.session().await;
+    let _ = rig.run_sse(session, "执行危险操作").await;
+    let cards = open_cards(&rig.state, session).await;
+    let call_id = cards[0]["callId"].as_str().unwrap_or_default().to_string();
+
+    let resp = rig
+        .send(
+            Method::POST,
+            &format!("/api/runs/{}/approve", Uuid::now_v7()),
+            &serde_json::json!({"approvalId": call_id, "approved": false, "note": "不要执行"}),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let receipt = body_json(resp).await;
+    assert_eq!(
+        receipt["code"].as_i64(),
+        Some(0),
+        "deny 回填必须成功：{receipt}"
+    );
+
+    let frames = rig.run_sse(session, "").await;
+    let names: Vec<&str> = frames.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(
+        names.contains(&"run_finished"),
+        "deny 后 run 必须正常收尾：{names:?}"
+    );
+    assert_eq!(rig.danger.load(Ordering::SeqCst), 0, "被拒工具 0 执行");
+    assert!(
+        open_cards(&rig.state, session).await.is_empty(),
+        "deny 后卡片必须清理"
+    );
+
+    rig.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// ④ 重复点批准：4101 幂等、不重建 decision
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http_native_repeated_approve_is_idempotent_4101() {
+    let rig = Rig::new(vec![
+        vec![fn_call("danger_step", serde_json::json!({"step": 4}))],
+        vec![text("done")],
+    ])
+    .await;
+    let session = rig.session().await;
+    let _ = rig.run_sse(session, "执行危险操作").await;
+    let cards = open_cards(&rig.state, session).await;
+    let call_id = cards[0]["callId"].as_str().unwrap_or_default().to_string();
+    let approve_uri = format!("/api/runs/{}/approve", Uuid::now_v7());
+
+    let resp = rig
+        .send(
+            Method::POST,
+            &approve_uri,
+            &serde_json::json!({"approvalId": call_id, "approved": true}),
+        )
+        .await;
+    let first = body_json(resp).await;
+    assert_eq!(first["code"].as_i64(), Some(0), "首次回填成功：{first}");
+
+    // HTTP 重试 / 双击：4101 幂等丢弃，绝不重建 decision、不重复执行
+    for i in 0..3 {
+        let resp = rig
+            .send(
+                Method::POST,
+                &approve_uri,
+                &serde_json::json!({"approvalId": call_id, "approved": true}),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK, "重试恒 200");
+        let v = body_json(resp).await;
+        assert_eq!(
+            v["code"].as_i64(),
+            Some(4101),
+            "第 {i} 次重发必须 4101 幂等：{v}"
+        );
+    }
+
+    let _ = rig.run_sse(session, "").await;
+    assert_eq!(rig.danger.load(Ordering::SeqCst), 1, "工具恰执行 1 次");
+
+    rig.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// ⑤ 默认开关关（native_kernel_enabled=false）：审批链走 legacy 分流零变化
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http_default_off_keeps_legacy_approval_path() {
+    // 不注入 native 运行时（= 生产默认 `native_kernel_enabled=false`）：
+    // 审批端点走 legacy 双寻址路径，未知 id 恒 4101、不触发任何 native 侧动作。
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let token = format!(
+        "Bearer {}",
+        http_api::test_support::sign_access_token(org.user)
+    );
+    let resp = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/runs/{}/approve", Uuid::now_v7()),
+        &token,
+        &serde_json::json!({"approvalId": "call-legacy-none", "approved": true}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "legacy 分流恒 200 幂等回执");
+    let v = body_json(resp).await;
+    assert_eq!(
+        v["code"].as_i64(),
+        Some(4101),
+        "默认关时审批链行为与 main 一致（未知 id 4101）：{v}"
+    );
+    org.state.db.close().await;
+}

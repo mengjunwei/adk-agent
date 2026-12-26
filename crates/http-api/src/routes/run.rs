@@ -151,6 +151,28 @@ pub async fn run(
     if state.use_native_session(id).await
         && let Some(rt) = &state.native_kernel
     {
+        // P2 审批恢复链（前端 approve/ask-answer 后的空文本 resume run，`run.start('')`）：
+        // **不新建 run**——同 `concurrency_key` 的在途 run 会被 `OnConflict::Reject` 拒
+        // （4002），而前端契约是「POST /run 返回这一轮的 SSE」。故空文本且有在途 native
+        // run 时改为挂回该 run 的共享 bus 流（decide+wake 已由 approve 端点完成；
+        // `resume_target` 对停靠且已有决定的 run 补 wake，幂等收敛 approve 侧 wake 失败）。
+        let empty_resume =
+            input.messages.iter().all(|m| m.text.trim().is_empty()) && input.attachments.is_empty();
+        if empty_resume {
+            match rt.control.resume_target(s_tenant_id, id).await {
+                Ok(Some(st)) => {
+                    return native_sse_response(native_async_stream_sse(
+                        st.business_run_id,
+                        bus_rx,
+                        Some((state.db.clone(), id)),
+                    ));
+                }
+                // 无在途 run：正常提交（「分先后批准」时上一 resume 轮已收尾，第二个
+                // 决定需要新一轮 RESUME HELD CALLS 消费）。
+                Ok(None) => {}
+                Err(e) => return error_response(e, &new_trace_id()),
+            }
+        }
         match rt
             .control
             .submit(
@@ -260,10 +282,18 @@ pub async fn run_status(
             Err(e) => return error_response(e, &new_trace_id()),
         };
         return match rt.control.run_status(sctx.tenant_id, id).await {
-            Ok(st) if st.unfinished => ok_json(serde_json::json!({
-                "running": true,
-                "runId": st.business_run_id.unwrap_or_default(),
-            })),
+            Ok(st) if st.unfinished => {
+                // P2：`Waiting`（审批挂起，`not_before=NULL`）**不报 running**——与 legacy
+                // 挂起后 `RunRegistry` 已清的口径一致（前端据此不挂 run/stream、不转圈，
+                // 审批卡由 `GET /api/sessions/{id}/approvals` 恢复）。M-P1-1 的终态发射
+                // 收尾窗（`state=None` + `unfinished`）仍报 running:true，避免帧已发而
+                // 查询早于完成 SQL 的假空闲。
+                let parked = matches!(st.state, Some(adk_core::RunState::Waiting));
+                ok_json(serde_json::json!({
+                    "running": !parked,
+                    "runId": st.business_run_id.unwrap_or_default(),
+                }))
+            }
             Ok(_) => ok_json(serde_json::json!({ "running": false })),
             Err(e) => error_response(e, &new_trace_id()),
         };
@@ -927,6 +957,66 @@ async fn apply_one_decision(
             reason: body.note.clone().unwrap_or_else(|| "User declined".into()),
         }
     };
+    // ── P2 native 内核分流（RBAC/归属校验已由 `resolve_pending` 完成，与 legacy 同源）──
+    // 判定键 = `use_native_session`（全路由统一谓词，含 drain-pin）：native 会话的审批卡
+    // 走 `NativeControlPlane::approve_by_call`（框架 SQL `ApprovalStore` 决定 + 业务窄表
+    // 卡片 + wake 停靠 run）；非 native 会话一行不动走下方既有双寻址路径。
+    if state.native_kernel.is_some() && state.use_native_session(target.session_id).await {
+        let Some(rt) = state.native_kernel.as_ref() else {
+            return (receipt(), ApplyOutcome::Gone);
+        };
+        return match rt
+            .control
+            .approve_by_call(
+                target.tenant_id,
+                target.owner_user_id,
+                target.session_id,
+                &target.call_id,
+                &decision,
+            )
+            .await
+        {
+            Ok(true) => {
+                tracing::info!(
+                    approval_id = %approval_id,
+                    call_id = %target.call_id,
+                    approved = body.approved,
+                    "审批回填成功（native 内核路径）——决定已落 SQL ApprovalStore + 窄表，停靠 run 已 wake"
+                );
+                remember_rule_after_approve(gate, approval_id, remember).await;
+                emit_approval_resolved(state, &target, body.approved, body.note.as_deref()).await;
+                (ok_json(serde_json::json!({})), ApplyOutcome::Applied)
+            }
+            Ok(false) => {
+                // 不在 native 审批面（已决/已消费/纯 legacy 卡）→ 回落 legacy 双寻址。
+                legacy_apply_one_decision(state, gate, target, approval_id, body, remember).await
+            }
+            Err(e) => (error_response(e, &new_trace_id()), ApplyOutcome::Failed),
+        };
+    }
+    legacy_apply_one_decision(state, gate, target, approval_id, body, remember).await
+}
+
+/// legacy 双寻址回填主体（原 `apply_one_decision` 语义零改动）：原生收件箱主路径 →
+/// 窄面双寻址兜底；`remember_apply=false` 时跳过 remember 规则落库。
+async fn legacy_apply_one_decision(
+    state: &AppState,
+    gate: &Arc<approval::ApprovalGateImpl>,
+    target: PendingTarget,
+    approval_id: &str,
+    body: &wire::dto::ApprovalDecision,
+    remember: Option<(Option<Vec<String>>, Option<String>)>,
+) -> (Response, ApplyOutcome) {
+    let receipt = || run_not_active_receipt("run 已结束，审批已幂等丢弃");
+    let decision = if body.approved {
+        tools::ApprovalDecision::Approve {
+            answer: body.note.clone().filter(|s| !s.trim().is_empty()),
+        }
+    } else {
+        tools::ApprovalDecision::Deny {
+            reason: body.note.clone().unwrap_or_else(|| "User declined".into()),
+        }
+    };
     // 双寻址回填（审批链原生化对齐——原生收件箱主路径 + 窄面兜底）：
     // ① gate.decide_native（原生 ApprovalService.decide）：决策落宽视图 store
     //    （apply 自动唤醒 goal 停靠轮——wake 钩子在该路径退役）+ 收件箱请求转
@@ -1204,6 +1294,38 @@ pub async fn ask_answer(
     let decision = tools::ApprovalDecision::Approve {
         answer: Some(body.answer.clone()),
     };
+    // ── P2 native 内核分流（与 approve 同源判定键 `use_native_session`）──
+    // ask 文本作为 `Approve{answer}` 落框架 SQL ApprovalStore（message 承载文本）+
+    // 业务窄表（工具 `hold_or_take_decision` 的 `take_decision` 消费面），并 wake
+    // 停靠 run；未命中 native 审批面时回落下方 legacy 双寻址（历史 legacy 会话零改动）。
+    if state.native_kernel.is_some() && state.use_native_session(target.session_id).await {
+        let Some(rt) = state.native_kernel.as_ref() else {
+            return receipt();
+        };
+        match rt
+            .control
+            .approve_by_call(
+                target.tenant_id,
+                target.owner_user_id,
+                target.session_id,
+                &target.call_id,
+                &decision,
+            )
+            .await
+        {
+            Ok(true) => {
+                tracing::info!(
+                    approval_id = %body.approval_id,
+                    call_id = %target.call_id,
+                    "ask 回填成功（native 内核路径）——文本已落决定面并 wake 停靠 run"
+                );
+                emit_resolved(&state, &target, "answered", body.answer.trim()).await;
+                return ok_json(serde_json::json!({}));
+            }
+            Ok(false) => {} // 不在 native 审批面 → 落 legacy 双寻址
+            Err(e) => return error_response(e, &new_trace_id()),
+        }
+    }
     // 原生主路径：Respond 决策（apply 自动唤醒 goal 停靠轮）+ 窄联动
     match gate
         .decide_native(
@@ -1347,6 +1469,10 @@ async fn wake_parked_after_decide(state: &AppState, session_id: Uuid) {
 /// 等待项寻址结果（decide 成功后终态事件的元数据源）。
 struct PendingTarget {
     session_id: Uuid,
+    /// 等待项租户 / 属主（native 分流 `ApprovalScope` 三元组的另两元——`resolve_pending`
+    /// 已做会话可写校验，此处只作寻址口径传给 `NativeControlPlane::approve_by_call`）。
+    tenant_id: Uuid,
+    owner_user_id: Uuid,
     /// 终态事件与前端交互卡的统一寻址键（SSE functionCallId）
     call_id: String,
     tool: String,
@@ -1425,6 +1551,8 @@ async fn resolve_pending(
             if hit && writable(r.session_id).await {
                 return Some(PendingTarget {
                     session_id: r.session_id,
+                    tenant_id: r.tenant_id,
+                    owner_user_id: r.owner_user_id,
                     call_id: if r.function_call_id.is_empty() {
                         approval_id.to_string()
                     } else {
@@ -1439,16 +1567,16 @@ async fn resolve_pending(
     // （attended clear_pending_approvals），收件箱 open 请求仍在——缺失本寻址
     // 会让原生停靠项被 4101 拒批（批准主路径不可达）。tool 取不到时留空（终态
     // 映射按空工具走 exec 口径）。
-    if let Ok(Some((tenant, owner, session))) = gate.native_ownership(approval_id).await {
-        let _ = tenant;
-        let _ = owner;
-        if writable(session).await {
-            return Some(PendingTarget {
-                session_id: session,
-                call_id: approval_id.to_string(),
-                tool: String::new(),
-            });
-        }
+    if let Ok(Some((tenant, owner, session))) = gate.native_ownership(approval_id).await
+        && writable(session).await
+    {
+        return Some(PendingTarget {
+            session_id: session,
+            tenant_id: tenant,
+            owner_user_id: owner,
+            call_id: approval_id.to_string(),
+            tool: String::new(),
+        });
     }
     None
 }
