@@ -46,7 +46,8 @@ enum Cmd {
     },
     /// 备份操作指引（V1 不实现触发本体）
     Backup,
-    /// 集群诊断与成员运维（status/join/leave，经目标节点内部管理端点）
+    /// 集群成员表运维（status/join/leave，直读/直写共享 DB nodes 表；P5 起
+    /// raft/gossip 退役，成员表即集群事实源）
     Cluster(admin_cli::cluster_cmd::ClusterCli),
 }
 
@@ -180,19 +181,18 @@ async fn check_server_capability(server: Option<&str>) {
 }
 
 async fn run(cli: Cli) -> AppResult<()> {
-    // cluster 子命令走目标节点内部管理端点（纯 HTTP，不依赖本地 DB 配置），先于直写分派
-    let Cmd::Cluster(cluster) = cli.cmd else {
-        return run_direct(cli).await;
-    };
-    cluster.command.run().await
+    // P5 起全部子命令（含 cluster）都走直写 DB 分派——cluster 成员表即共享 DB
+    // nodes 表，与 bootstrap/migrate/user 等同一开库路径
+    run_direct(cli).await
 }
 
-/// 既有直写 DB 子命令分派（bootstrap/migrate/user/mcp/key-rotate/backup；先按配置开库）。
+/// 直写 DB 子命令分派（bootstrap/migrate/user/mcp/key-rotate/backup/cluster；先按配置开库）。
 async fn run_direct(cli: Cli) -> AppResult<()> {
     let cfg = config::load(cli.config.as_deref())?;
     cfg.validate()?;
     let db = admin_cli::open_db_async(&cfg).await?;
     match cli.cmd {
+        Cmd::Cluster(cluster) => cluster.command.run(&db).await?,
         Cmd::Bootstrap { username, password } => {
             let r = admin_cli::run_bootstrap(&db, &username, &password).await?;
             println!(
@@ -360,8 +360,6 @@ async fn run_direct(cli: Cli) -> AppResult<()> {
         Cmd::Backup => {
             println!("{}", admin_cli::backup_guide());
         }
-        // 不可达（run 已先行分派 cluster），穷尽匹配兜底
-        Cmd::Cluster(_) => {}
     }
     Ok(())
 }

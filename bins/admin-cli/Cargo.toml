@@ -39,7 +39,8 @@ serde.workspace = true
 serde_json.workspace = true      # mcp import JSON 格式解析
 hex.workspace = true             # key-rotate new_key 解码
 reqwest.workspace = true         # --server 在线模式 /api/health 能力校验
-consensus.workspace = true       # 集群子命令仅用 NodeRecord wire 类型（含 serde），不引实现
 
 [dev-dependencies]
-axum.workspace = true            # 集群子命令测试的本地回环假节点
+# 集群子命令数据面测试（临时库直验；test-support 提供 test_sqlite 夹具）
+db-core = { workspace = true, features = ["test-support"] }
+db-migration.workspace = true

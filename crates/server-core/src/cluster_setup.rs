@@ -1,13 +1,14 @@
 //! cluster profile 装配（设计 §5.1 启动顺序的集群分支 + §5.2 优雅关停逆序）。
 //! 启动顺序：config 校验(§5.5 交叉校验) → 节点身份解析 → db(迁移) → kv-redis(探测) →
-//! Discovery → RaftNode → NodeSync 循环 → http 监听(raft_routes + 内部集群端点 +
-//! 执行面会话门中间件) → ready。**P4 起 307/sticky/`session_assignments` 写面与
-//! 三后台回路已整体退役**：所有 run/stream/steer/cancel/events 请求本机处理
-//!（跨节点执行由共享队列 + bus 天然支撑），无 session affinity 部署形态。
-//! 首启组建（B1）：ADK_BOOTSTRAP_MEMBERS 设了即挂组建回路——在 http 监听就绪后
-//! 后台重试 RaftNode::bootstrap 至集群选出 Leader（Raft 传输 RPC 与业务端口合并，
-//! 组建必须晚于监听接受连接）；admin-cli `cluster init` 走 /internal/cluster/
-//! bootstrap 端点为手动等价入口。两入口幂等，可复跑。
+//! Discovery → RaftNode → NodeSync 循环 → http 监听(raft_routes + 执行面会话门
+//! 中间件) → ready。**P4 起 307/sticky/`session_assignments` 写面与三后台回路已
+//! 整体退役**：所有 run/stream/steer/cancel/events 请求本机处理（跨节点执行由
+//! 共享队列 + bus 天然支撑），无 session affinity 部署形态。
+//! **P5 起 `/internal/cluster/{status,bootstrap,membership}` 内部管理端点已退役**
+//!（admin-cli 三命令改直读/直写共享 DB nodes 表——成员表即集群事实源，HTTP 消费
+//! 方清零后路由一并摘除）。首启组建（B1）：ADK_BOOTSTRAP_MEMBERS 设了即挂组建
+//! 回路——在 http 监听就绪后后台重试 RaftNode::bootstrap 至集群选出 Leader（Raft
+//! 传输 RPC 与业务端口合并，组建必须晚于监听接受连接）。两入口幂等，可复跑。
 //! 关停逆序：http 停新连接 → 释放租约 → Raft shutdown → gossip leave。
 //! 其中 Raft shutdown/gossip leave 在 http 排空完成（graceful 结束或 DRAIN_TIMEOUT
 //! 强退）之后执行——排空窗口内 leader 仍在服务 raft RPC，选举扰动不与排空交叠。
@@ -104,7 +105,7 @@ pub async fn serve_cluster(
     std::fs::create_dir_all(&data_dir)
         .map_err(|e| AppError::Internal(format!("数据目录创建失败：{e}")))?;
     // 内部端点鉴权令牌（HA H3）：主密钥派生（各节点同密钥同值，主密钥不上线）——
-    // raft 出站 RPC 附头 + raft_routes/internal_cluster_routes 服务端校验同源
+    // raft 出站 RPC 附头 + raft_routes 服务端校验同源
     let internal_token =
         util_crypto::internal_endpoint_token(&util_crypto::EnvKeyProvider.master_key()?);
     let raft = Arc::new(
@@ -235,16 +236,10 @@ pub async fn serve_cluster(
     // 整体退役：assignment 行停写、无心跳续租需求；负载 gossip 上报（report_load）
     // 唯一生产消费者已删（方法保留至 P5 与 Discovery 一并评估）。
     let mut app = http_api::build_router_with_cluster(state.clone(), session_gate);
-    app = app
-        .merge(consensus::raft_routes(
-            raft.raft().clone(),
-            Some(internal_token.clone()),
-        ))
-        .merge(internal_cluster_routes(
-            Arc::clone(&raft),
-            Arc::clone(&discovery),
-            Some(internal_token),
-        ));
+    app = app.merge(consensus::raft_routes(
+        raft.raft().clone(),
+        Some(internal_token),
+    ));
 
     let listener = tokio::net::TcpListener::bind(&cfg.server.listen)
         .await
@@ -268,9 +263,8 @@ pub async fn serve_cluster(
         // 合并——组建必须在 axum::serve 开始接受连接后进行，否则并行组建节点的选主
         // 投票无从送达（TCP 背积压不受理）。后台重试至组建成功或关停：三节点冷启动
         // 时「本端组建先于对端监听完成」是常态而非错误，重试使任意启动顺序都收敛；
-        // 组建完成前 /internal/cluster/status 恒 leader=null（J1 判定锚：admin-cli
-        // status 见 leader 即组建完成）。已初始化集群复跑幂等（NotAllowed 容错 +
-        // ClusterMeta 非空不覆写），env 常驻无副作用。
+        // 组建完成以 tracing 日志为观测面（P5 起内部 status 端点已退役）。已初始化
+        // 集群复跑幂等（NotAllowed 容错 + ClusterMeta 非空不覆写），env 常驻无副作用。
         if let Some(members) = bootstrap_members {
             let raft_for_bootstrap = Arc::clone(&raft_for_stop);
             let bootstrap_shutdown = run_shutdown.clone();
@@ -363,103 +357,6 @@ pub async fn serve_cluster(
     }
 
     Ok(ServerHandle { addr, shutdown })
-}
-
-/// 内部集群管理端点（admin-cli 消费；HA H3 起带令牌鉴权——`x-adk-internal-token`
-/// 头恒时校验（util_crypto::tokens_equal），令牌=主密钥派生（各节点/运维面同密
-/// 钥同值，主密钥本体不上线路）；None=未配置放行（单机开发形态）。部署层 ACL
-///（/internal/ 仅集群网段可达）仍为外圈防线——鉴权与 ACL 双门叠加。
-/// membership 请求体为成员表清单（KB 级），axum 默认 2MB body limit 足够，不放宽；
-/// raft 快照路由的放宽见 consensus::raft_routes）。
-pub fn internal_cluster_routes(
-    raft: Arc<consensus::RaftNode>,
-    discovery: Arc<cluster::Discovery>,
-    token: Option<String>,
-) -> axum::Router {
-    use axum::extract::State;
-    use axum::response::IntoResponse;
-    use axum::routing::{get, post};
-
-    #[derive(serde::Deserialize)]
-    struct MembershipRequest {
-        nodes: Vec<consensus::NodeRecord>,
-    }
-
-    /// bootstrap 请求体与 membership 同形（成员表清单；须含目标节点自身——
-    /// initialize 要求发起节点可 campaign，服务端校验给出精确错误）。
-    #[derive(serde::Deserialize)]
-    struct BootstrapRequest {
-        nodes: Vec<consensus::NodeRecord>,
-    }
-
-    async fn status(
-        State((raft, discovery)): State<(Arc<consensus::RaftNode>, Arc<cluster::Discovery>)>,
-    ) -> axum::Json<serde_json::Value> {
-        axum::Json(serde_json::json!({
-            "node_id": raft.node_id(),
-            // advisory 口径（metrics 异步发布，open 后极小窗口恒 false）；组建判定
-            // 以 leader/meta 为准——J1 判定锚是 is_leader=true 且 meta.members 非空
-            "initialized": raft.is_initialized(),
-            "leader": raft.leader(),
-            "is_leader": raft.is_leader(),
-            "meta": raft.read_meta().await.unwrap_or_default(),
-            "members": discovery.members().await,
-        }))
-    }
-
-    /// 集群首启组建（B1；admin-cli `cluster init` 消费）：幂等——已初始化集群复跑
-    /// 安全（initialize NotAllowed 容错跳过 + ClusterMeta 非空不覆写），崩溃窗口
-    /// （配置日志已提交、ClusterMeta 未写）复跑即自愈。组建失败（多数派未可达）
-    /// 归 500，调用方复跑即重试。
-    async fn bootstrap(
-        State((raft, _)): State<(Arc<consensus::RaftNode>, Arc<cluster::Discovery>)>,
-        axum::Json(req): axum::Json<BootstrapRequest>,
-    ) -> Result<axum::Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-        raft.bootstrap_records(req.nodes)
-            .await
-            .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        Ok(axum::Json(serde_json::json!({
-            "ok": true,
-            "initialized": raft.is_initialized(),
-            "leader": raft.leader(),
-            "meta": raft.read_meta().await.unwrap_or_default(),
-        })))
-    }
-
-    async fn membership(
-        State((raft, _)): State<(Arc<consensus::RaftNode>, Arc<cluster::Discovery>)>,
-        axum::Json(req): axum::Json<MembershipRequest>,
-    ) -> Result<axum::Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-        raft.change_membership(req.nodes)
-            .await
-            .map(|_| axum::Json(serde_json::json!({ "ok": true })))
-            .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
-    }
-
-    axum::Router::new()
-        .route("/internal/cluster/status", get(status))
-        .route("/internal/cluster/bootstrap", post(bootstrap))
-        .route("/internal/cluster/membership", post(membership))
-        // 内部端点鉴权（HA H3）：令牌配置后要求 `x-adk-internal-token` 恒等；
-        // 401 不带细节（防探测）
-        .layer(axum::middleware::from_fn(
-            move |req: axum::extract::Request, next: axum::middleware::Next| {
-                let expected = token.clone();
-                async move {
-                    if consensus::verify_internal_token(
-                        req.headers()
-                            .get(consensus::INTERNAL_TOKEN_HEADER)
-                            .and_then(|v| v.to_str().ok()),
-                        &expected,
-                    ) {
-                        next.run(req).await
-                    } else {
-                        axum::http::StatusCode::UNAUTHORIZED.into_response()
-                    }
-                }
-            },
-        ))
-        .with_state((raft, discovery))
 }
 
 fn advertise_addr(cfg: &config::AppConfig) -> AppResult<String> {

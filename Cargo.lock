@@ -363,12 +363,10 @@ version = "0.1.0"
 dependencies = [
  "authn",
  "authz",
- "axum",
  "bus",
  "chrono",
  "clap",
  "config",
- "consensus",
  "db-core",
  "db-entities",
  "db-migration",
