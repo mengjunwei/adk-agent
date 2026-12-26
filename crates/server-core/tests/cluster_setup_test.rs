@@ -41,7 +41,6 @@ fn missing_node_id_cfg() -> config::AppConfig {
             backend: "redis".into(),
             addrs: vec!["127.0.0.1:1".into()],
         }),
-        cluster: Some(config::ClusterSection::default()),
         goal: None,
         telemetry: Default::default(),
         // scheduler/board/subagent 域（二期新增段）：默认关闭档——本夹具只穿 validate

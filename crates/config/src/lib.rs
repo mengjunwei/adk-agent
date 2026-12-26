@@ -80,12 +80,6 @@ impl Default for KvSection {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(default, rename_all = "lowercase")]
-pub struct ClusterSection {
-    pub seeds: Vec<String>,
-}
-
 /// `[ha]` 段：HA 化调参（接管加速，HA H1-b）。缺省保守值 = 历史行为；
 /// 集群部署按需调快（短 TTL + 密检测），互斥安全性由 lease fencing epoch 兜底。
 /// solo/cluster 两档均合法——会话租约域 solo 同样消费。
@@ -103,8 +97,8 @@ pub struct HaSection {
     /// cluster assignment 行 TTL（秒）：sticky 路由新鲜度 + 接管检测窗口基数
     /// （空闲会话的接管延迟 ≈ 本值 + 检测周期）。缺省 30（历史行为）。
     pub assignment_ttl_secs: u64,
-    /// nodes 表心跳同步间隔（秒）：gossip 视图 → 协调库 nodes 表落库节奏，
-    /// 接管的 alive 判定输入之一。缺省 5（历史行为）。
+    /// nodes 表自注册心跳间隔（秒，P5 起无 gossip——本值即节点自注册心跳与失联
+    /// 清理节奏，接管的 alive 判定输入之一）。缺省 5（历史行为）。
     pub node_sync_interval_secs: u64,
     /// attended durable run 租约 TTL（秒，HA H2）：执行心跳续租周期基数
     /// （心跳间隔 = ttl/3）与 crash 探测窗口——执行节点宕机后，恢复 worker 可
@@ -616,7 +610,6 @@ pub struct AppConfig {
     pub database: Option<DatabaseSection>,
     pub storage: Option<StorageSection>,
     pub kv: Option<KvSection>,
-    pub cluster: Option<ClusterSection>,
     /// HA 化调参段（接管加速）：缺省保守值 = 历史行为，solo/cluster 均合法
     pub ha: HaSection,
     pub goal: Option<GoalSection>,
@@ -844,11 +837,6 @@ impl AppConfig {
         self.ha.validate()?;
         match self.profile {
             Profile::Solo => {
-                if self.cluster.is_some() {
-                    return Err(AppError::Invalid(
-                        "profile=solo 不允许配置 [cluster] 段".into(),
-                    ));
-                }
                 if let Some(db) = &self.database
                     && db.backend != "sqlite"
                 {

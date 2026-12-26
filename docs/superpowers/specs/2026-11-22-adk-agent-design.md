@@ -31,7 +31,7 @@
 | D1 | 前端框架 | **React 19** + Vite SPA（Streamdown/AI Elements/TanStack Virtual 生态独占优势；性能靠 rAF 合帧+虚拟滚动） |
 | D2 | API 形态 | **REST+SSE + wire 协议 crate**（Rust 类型 ts-rs/schemars 自动导出 TS，前后端唯一类型源；不引入 GraphQL） |
 | D3 | 桌面 App 定位 | **混合双模式**：默认进程内嵌服务（本地 SQLite 可离线）；可切换连接远程集群（纯客户端，不入集群） |
-| D4 | 集群规模 | **大规模 + 强一致**：chitchat 发现 + openraft 权威元数据/Leader 选举 + 共享 DB 事务 |
+| D4 | 集群规模 | **大规模 + 强一致**：chitchat 发现 + openraft 权威元数据/Leader 选举 + 共享 DB 事务（**P5 修订**：chitchat/openraft 已退役——共享 DB nodes 表自注册心跳 + lease fencing 承担成员/互斥，见蓝图 §5 P5） |
 | D5 | 多租户 | **显式 tenant_id 列** + 自研租户作用域网关（兼作分片键） |
 | D6 | V1 范围 | MVP 分层：无知识库 RAG、无 IM 通道。MCP 属 V1 核心能力（plugin/skill 域依赖其客户端层），仅**前端管理页面**后置（管理 API 保留，前端页面二期） |
 | D7 | 架构方案 | **模块化单体 + 协议内核分层**（见 §1.0；否决微服务/微内核，防止实现向每域一服务漂移） |
@@ -131,10 +131,9 @@ adk-agent/
 │  │  ├─ kv-memory      moka 内存后端（solo / 测试）
 │  │  ├─ lease          通用分布式租约：DB CAS + 单调 generation（fencing token）+ 心跳回收
 │  │  │                 （solo 下落 SQLite 同样成立；全系统互斥的唯一出口）
-│  │  ├─ cluster        chitchat 节点发现 / 存活 / 负载 gossip（发现层，非权威）
-│  │  └─ consensus      openraft 强一致元数据 + Leader 选举（仅 cluster profile）
-│  │                    RaftStorage 自研实现（Raft log/state 落节点本地独立 SQLite 文件，
-│  │                    PRAGMA synchronous=FULL；见 §3.2 风险），业务零直接依赖
+│  │  ├─ cluster        节点自注册心跳（P5：共享 DB nodes 表 upsert + 失联清理；
+│  │  │                 chitchat 发现/openraft consensus 已随 P5 整体退役——成员/活性
+│  │  │                 事实源收敛到共享 DB，无 leader 概念，见蓝图 §5 P5 落地记录）
 │  ├─ Agent 内核层（平台无关；D8——框架采用 adk-rust 3.0.0，本层自研仅薄适配）
 │  │  ├─ wire           对外协议：REST DTO + SSE 事件枚举 + PROTOCOL_VERSION + serde alias
 │  │  │                 ts-rs + schemars 导出 TS / JSON Schema（前后端唯一类型源，自研）
@@ -444,6 +443,12 @@ struct ErrorEnvelope { code: i32, message: String, detail: Option<Json>, trace_i
 
 ### 3.1 集群分层
 
+> **P5 退役注记（2026-12-27，权威口径以蓝图 §5 P5 落地记录为准）**：本节的
+> chitchat 发现层与 openraft 权威层已整体退役——分层收敛为「共享 DB（含 nodes 表
+> 自注册心跳）→ lease（fencing）」两层；成员资格=nodes 表（admin-cli 直读直写 +
+> 节点自注册心跳），无 sticky 路由（P4 退役）、无 Leader singleton（审计归档随
+> 软删退役后 Leader 位零注册，P5 随 raft 一并删除）。下文原设计保留作决策史对照。
+
 ```
 chitchat（发现层：秒级存活/负载 gossip，脑裂容忍，视图可能过期）
    ↕
@@ -462,7 +467,7 @@ lease（fencing 层：DB 单调 generation，一切互斥的最终裁判）
 - **锁正确性**：互斥一律 leases 表 CAS + generation fencing（规避 Redlock 时钟漂移缺陷）；kv-core 不提供 Lock trait，消除双轨
 - **桌面 App**：内嵌模式不入集群；远程模式是纯客户端
 
-### 3.2 consensus 实现风险（显式标注）
+### 3.2 consensus 实现风险（显式标注；P5 起整节随 openraft 退役作废）
 
 openraft 的 RaftStorage 无官方 SQLite 参考实现，**为自研组件**：独立 SQLite 文件（与业务库分离）+ `PRAGMA synchronous=FULL` + WAL；实现期须做 log 追加吞吐基准（目标：管理面元数据写入 <1k ops/s 足够，远低于 SQLite 能力）。consensus crate 用自有 trait 门面隔离 openraft 0.9 API，0.10 stable 后再评估迁移。
 

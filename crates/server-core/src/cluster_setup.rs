@@ -1,20 +1,25 @@
 //! cluster profile 装配（设计 §5.1 启动顺序的集群分支 + §5.2 优雅关停逆序）。
-//! 启动顺序：config 校验(§5.5 交叉校验) → 节点身份解析 → db(迁移) → kv-redis(探测) →
-//! Discovery → RaftNode → NodeSync 循环 → http 监听(raft_routes + 执行面会话门
-//! 中间件) → ready。**P4 起 307/sticky/`session_assignments` 写面与三后台回路已
-//! 整体退役**：所有 run/stream/steer/cancel/events 请求本机处理（跨节点执行由
-//! 共享队列 + bus 天然支撑），无 session affinity 部署形态。
-//! **P5 起 `/internal/cluster/{status,bootstrap,membership}` 内部管理端点已退役**
-//!（admin-cli 三命令改直读/直写共享 DB nodes 表——成员表即集群事实源，HTTP 消费
-//! 方清零后路由一并摘除）。首启组建（B1）：ADK_BOOTSTRAP_MEMBERS 设了即挂组建
-//! 回路——在 http 监听就绪后后台重试 RaftNode::bootstrap 至集群选出 Leader（Raft
-//! 传输 RPC 与业务端口合并，组建必须晚于监听接受连接）。两入口幂等，可复跑。
-//! 关停逆序：http 停新连接 → 释放租约 → Raft shutdown → gossip leave。
-//! 其中 Raft shutdown/gossip leave 在 http 排空完成（graceful 结束或 DRAIN_TIMEOUT
-//! 强退）之后执行——排空窗口内 leader 仍在服务 raft RPC，选举扰动不与排空交叠。
-//! 节点身份（头部身份映射）：Raft 号 = ADK_NODE_ID（u64，运维分配）；
-//! 节点 UUID = ADK_NODE_UUID 优先，缺省时首启生成 UUIDv7 持久于数据目录 node-uuid
-//! 文件并复用（协调库行/租约 owner 的键）。
+//! 启动顺序：config 校验(§5.5 交叉校验) → 节点身份解析 → db(迁移) → kv-redis →
+//! NodeSync 自注册心跳循环 → http 监听(执行面会话门中间件) → ready。
+//! **P5 起 openraft consensus 与 chitchat Discovery 整体退役**（蓝图 §5 P5）：
+//! - 成员/活性事实源 = 共享 DB `nodes` 表——节点启动即自注册心跳
+//!   （cluster::NodeSync 周期 upsert 本节点行 + 失联行置 gone），无 raft、无本地
+//!   raft.db、无 gossip 端口（7946 不再监听）、无 leader 概念；
+//! - 集群组建 = 各节点以共享 DB 配置启动（自注册即成员），成员预登记/增减经
+//!   admin-cli `cluster join/leave` 直写注册面（M1 已迁移）；存量部署的旧 raft.db
+//!   文件直接废弃（成员以共享 DB 为准），`ADK_BOOTSTRAP_MEMBERS` 组建回路随 raft
+//!   退役（自注册取代组建，环境变量不再被读取）；
+//! - `/internal/cluster/{status,bootstrap,membership}` 与 `/internal/raft/*` 端点
+//!   已分别随 M1/M2 退役（成员表状态视图在 admin-cli `cluster status`）。
+//!
+//! **P4 起 307/sticky/`session_assignments` 写面与三后台回路已整体退役**：所有
+//! run/stream/steer/cancel/events 请求本机处理（跨节点执行由共享队列 + bus 天然
+//! 支撑），无 session affinity 部署形态。
+//! 关停顺序：http 排空（graceful 或 DRAIN_TIMEOUT 强退）→ goal/subagent 任务收割。
+//! 节点身份（头部身份映射）：节点 UUID = ADK_NODE_UUID 优先，缺省时首启生成
+//! UUIDv7 持久于数据目录 node-uuid 文件并复用（nodes 表行/租约 owner 的键）；
+//! ADK_NODE_ID 仅作多节点同机部署的数据目录隔离号（`data/node-<ADK_NODE_ID>`，
+//! 无共识语义；缺省拒启防多节点共用 node-0 目录互踩身份）。
 //!
 //! 【部署约束文档化（NTP）】
 //! lease 互斥（框架 `adk_core::LeaseStore`，经 `build_lease_store` 装配）的判定基准是
@@ -37,8 +42,8 @@
 //! transcript 交错（序号各自单调，不丢不重，但阅读时序非全局单调）。交错窗口
 //! 实际宽度 = 僵尸 run 剩余时长（可达分钟级），不是「存量写窗口」；收敛通道：
 //! A 的 durable 心跳转 stale epoch → lost 旗标 → lost watcher 本地 interrupt
-//! 收流（F-3），run 时长即交错上限。这是 gossip 容忍过期视图 + lease 最终仲裁
-//! 的组合代价，V1 接受并声明；二期可经事件 meta 节点标识区分来源。
+//! 收流（F-3），run 时长即交错上限。这是「共享 DB 心跳容忍过期视图 + lease 最终
+//! 仲裁」的组合代价，V1 接受并声明；二期可经事件 meta 节点标识区分来源。
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -48,7 +53,6 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use util::AppError;
 use util::AppResult;
-use util_crypto::KeyProvider;
 use uuid::Uuid;
 
 use crate::ServerHandle;
@@ -62,10 +66,12 @@ pub async fn serve_cluster(
     //    交叉校验——cluster 必须 mysql/postgres + s3 + redis。缺此步 cluster 节点可用
     //    sqlite backend 静默启动，运行期才在共享协调面上暴露不一致，故必须在入口拒绝）
     cfg.validate()?;
-    // 1) 节点身份：Raft 号（ADK_NODE_ID）+ 节点 UUID（ADK_NODE_UUID 或数据目录持久文件）
+    // 1) 节点身份：数据目录隔离号（ADK_NODE_ID）+ 节点 UUID（ADK_NODE_UUID 或
+    //    数据目录持久文件）。P5 起 ADK_NODE_ID 无共识语义——仅作多节点同机部署的
+    //    数据目录隔离（缺省拒启防多节点共用 node-0 目录互踩 node-uuid 身份）。
     let node_id: u64 = std::env::var("ADK_NODE_ID")
         .map_err(|_| {
-            AppError::Invalid("cluster profile 必须设置 ADK_NODE_ID（集群节点号）".into())
+            AppError::Invalid("cluster profile 必须设置 ADK_NODE_ID（节点数据目录隔离号）".into())
         })?
         .parse()
         .map_err(|_| AppError::Invalid("ADK_NODE_ID 必须是数字节点号".into()))?;
@@ -94,36 +100,11 @@ pub async fn serve_cluster(
     let kv = Arc::new(kv_redis::KvRedis::connect(&kv_cfg.addrs).await?);
     tracing::info!(descriptor = ?kv.descriptor(), "kv 后端能力探测完成");
 
-    // 3) 发现层（gossip；seeds 来自 [cluster] 段；节点 UUID 随 gossip 上报）
-    let cluster_cfg = cfg.cluster.clone().unwrap_or_default();
-    let discovery = Arc::new(
-        cluster::Discovery::new(&cluster_cfg, &self_addr, &self_node_uuid.to_string()).await?,
-    );
+    // 3) 成员注册（P5）：节点自注册心跳（共享 DB nodes 表）取代 gossip 发现与
+    //    raft 权威层——本节点行 upsert（state=active、addr/心跳刷新）+ 失联行清理
+    //    同循环承担；互达寻址 = 共享 DB 直连地址，无 gossip 端口、无 raft 目录。
 
-    // 4) 权威层（Raft；节点本地独立 SQLite 文件）
-    let data_dir = data_dir();
-    std::fs::create_dir_all(&data_dir)
-        .map_err(|e| AppError::Internal(format!("数据目录创建失败：{e}")))?;
-    // 内部端点鉴权令牌（HA H3）：主密钥派生（各节点同密钥同值，主密钥不上线）——
-    // raft 出站 RPC 附头 + raft_routes 服务端校验同源
-    let internal_token =
-        util_crypto::internal_endpoint_token(&util_crypto::EnvKeyProvider.master_key()?);
-    let raft = Arc::new(
-        consensus::RaftNode::open(
-            node_id,
-            &data_dir.join("raft.db"),
-            Some(internal_token.clone()),
-        )
-        .await?,
-    );
-    // B1 首启组建清单（装配期快败解析；真正组建在 http 监听就绪后执行——Raft
-    // 传输 RPC 与业务端口合并，对端选主投票需本端监听已接受连接，见 serve_task）
-    let bootstrap_members = match std::env::var("ADK_BOOTSTRAP_MEMBERS") {
-        Ok(raw) if !raw.trim().is_empty() => Some(parse_bootstrap_members(&raw, node_id)?),
-        _ => None,
-    };
-
-    // 5) 执行面会话门依赖（对象存储先行构造：storage 由 build_domain_services 共用）
+    // 4) 执行面会话门依赖（对象存储先行构造：storage 由 build_domain_services 共用）
     //    P4 起 sticky 路由面（SessionRouter/session_assignments 写入/三后台回路）已
     //    退役——会话互斥唯一出口留待 M3 收敛（当前 lease_bridge 仍供 NodeScoped-
     //    SessionLease 执行面 guard 使用，router/307 判定面已删）。
@@ -140,7 +121,7 @@ pub async fn serve_cluster(
     // cluster_router（路由判定中间件服务）延后到 ds 装配后构造——M5 鉴权前置需
     // ds.auth（与 handler Auth 提取器同源校验），见第 8 步后注释
 
-    // 6) 关停信号与后台任务（CancellationToken → watch 桥接：NodeSync 以 watch 为形参）
+    // 5) 关停信号与后台任务（CancellationToken → watch 桥接：NodeSync 以 watch 为形参）
     let (stop_tx, shutdown_rx) = watch::channel(false);
     {
         let shutdown_bridge = shutdown.clone();
@@ -151,15 +132,17 @@ pub async fn serve_cluster(
     }
     let stop_nodesync = shutdown_rx.clone();
     tokio::spawn(
-        // nodes 表心跳同步间隔（HA H1-b）：[ha].node_sync_interval_secs 注入（缺省 5s）
-        cluster::NodeSync::new(Arc::clone(&discovery), Arc::clone(&db))
+        // 自注册心跳间隔（HA H1-b）：[ha].node_sync_interval_secs 注入（缺省 5s）
+        cluster::NodeSync::new(Arc::clone(&db), self_node_uuid, self_addr.clone())
             .with_interval(Duration::from_secs(cfg.ha.node_sync_interval_secs))
             .spawn_loop(stop_nodesync),
     );
 
-    // 7) Leader 周期任务：无注册项（audit TTL 归档已随软删机制退役——2026-12-20
+    // 6) Leader 周期任务：无注册项（audit TTL 归档已随软删机制退役——2026-12-20
     //    owner 裁定删除一律硬删，「已归档待清理会话」集合不复存在；二期 scheduler
-    //    驱动循环（adk-core::ScheduleStore，D9）届时挂同一 Leader 位）
+    //    驱动循环（adk-core::ScheduleStore，D9）届时挂同一 Leader 位。P5 起 raft
+    //    Leader 位已随 consensus 退役——多副本安全的周期推进走 ScheduleStore CAS /
+    //    DurableRunStore 队列原子认领，不依赖任何 leader）
 
     // 8) 域服务装配段（两分支共用——与 serve_solo 同源不增删）：run 租约 owner 口径
     //    统一为节点 UUID（硬要求②，NodeScopedSessionLease 装饰器；桥接实例与
@@ -222,7 +205,8 @@ pub async fn serve_cluster(
         shutdown.clone(),
     );
     // 9) http 装配：build_router_with_cluster（公共域 state + 路由判定中间件置于
-    //    audit_mw 内层，硬要求⑤）+ raft 内部端点 + 集群管理端点
+    //    audit_mw 内层，硬要求⑤）。P5 起 raft 内部端点（/internal/raft/*）与集群
+    //    管理端点（/internal/cluster/*）均已退役——路由表只剩公共域 + 会话门。
     let state = crate::assemble_http_state(
         &cfg,
         Arc::clone(&db),
@@ -234,12 +218,8 @@ pub async fn serve_cluster(
 
     // M4 三后台回路（assignment 心跳/周期 takeover/负载上报）已随 P4 sticky 面
     // 整体退役：assignment 行停写、无心跳续租需求；负载 gossip 上报（report_load）
-    // 唯一生产消费者已删（方法保留至 P5 与 Discovery 一并评估）。
-    let mut app = http_api::build_router_with_cluster(state.clone(), session_gate);
-    app = app.merge(consensus::raft_routes(
-        raft.raft().clone(),
-        Some(internal_token),
-    ));
+    // 已随 Discovery 退役（P5）。
+    let app = http_api::build_router_with_cluster(state.clone(), session_gate);
 
     let listener = tokio::net::TcpListener::bind(&cfg.server.listen)
         .await
@@ -247,57 +227,16 @@ pub async fn serve_cluster(
     let addr: SocketAddr = listener
         .local_addr()
         .map_err(|e| AppError::Internal(format!("获取监听地址失败：{e}")))?;
-    tracing::info!(%addr, node_id, "集群节点就绪（cluster profile）");
+    tracing::info!(%addr, node_id, %self_node_uuid, %self_addr, "集群节点就绪（cluster profile；自注册心跳见 nodes 表）");
 
     // §5.2 优雅关停：graceful 挂 shutdown.cancelled()（同 solo 定稿：取消前置于排空
     // 窗口 + 排空超时兜底），任务句柄入 tasks() 注册表（join(addr) 语义不变）。
-    // 集群逆序尾步（http 排空后）：Raft shutdown → gossip leave——实现在下方
-    // serve_task 结束（graceful 排空完成或 DRAIN_TIMEOUT 强退）之后，与本文件头部
-    // §5.2 声明一致：排空窗口内 leader 仍在服务 raft RPC，选举扰动窗口不与 http
-    // 排空交叠；DRAIN_TIMEOUT 兜底保证 SSE 长连接悬挂时尾步仍可达。
+    // P5 起无 raft/gossip 尾步（consensus/Discovery 已退役）——排空完成后只剩
+    // goal/subagent 任务收割；自注册心跳随 NodeSync 的 watch 停止信号自退（心跳
+    // 行留下最后 active 态，由任意存活节点的失联清理置 gone——升级/重启场景
+    // last_heartbeat_at 停更即失联，无需显式退网）。
     let run_shutdown = shutdown.clone();
-    let raft_for_stop = Arc::clone(&raft);
-    let discovery_for_stop = Arc::clone(&discovery);
     let task = tokio::spawn(async move {
-        // B1 首启组建（ADK_BOOTSTRAP_MEMBERS 设了才挂）：Raft 传输 RPC 与业务端口
-        // 合并——组建必须在 axum::serve 开始接受连接后进行，否则并行组建节点的选主
-        // 投票无从送达（TCP 背积压不受理）。后台重试至组建成功或关停：三节点冷启动
-        // 时「本端组建先于对端监听完成」是常态而非错误，重试使任意启动顺序都收敛；
-        // 组建完成以 tracing 日志为观测面（P5 起内部 status 端点已退役）。已初始化
-        // 集群复跑幂等（NotAllowed 容错 + ClusterMeta 非空不覆写），env 常驻无副作用。
-        if let Some(members) = bootstrap_members {
-            let raft_for_bootstrap = Arc::clone(&raft_for_stop);
-            let bootstrap_shutdown = run_shutdown.clone();
-            tokio::spawn(async move {
-                let mut attempt: u64 = 0;
-                loop {
-                    if bootstrap_shutdown.is_cancelled() {
-                        return;
-                    }
-                    attempt += 1;
-                    match raft_for_bootstrap.bootstrap_records(members.clone()).await {
-                        Ok(()) => {
-                            tracing::info!(
-                                attempts = attempt,
-                                "集群组建完成（Raft 选主完成，ClusterMeta 成员表就绪）"
-                            );
-                            return;
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                error = %e,
-                                attempt,
-                                "集群组建未完成（等待对端就绪/多数派可达），2s 后重试"
-                            );
-                        }
-                    }
-                    tokio::select! {
-                        _ = bootstrap_shutdown.cancelled() => return,
-                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                    }
-                }
-            });
-        }
         // 排空超时兜底（流程测试实测修正，与 solo lib.rs 同构）：timeout 窗口只在
         // 关停信号后约束排空阶段——原实现无条件包住 serve_task，节点启动 30s 后
         // 被强制排空。select 先等 cancel（常驻期无限运行），命中后才限窗排空
@@ -330,13 +269,8 @@ pub async fn serve_cluster(
         if let Err(e) = result {
             tracing::error!(error = %e, "服务循环异常退出");
         }
-        // §5.2 集群专属逆序步（第 4/5 步，http 排空完成后才执行）：Raft shutdown →
-        // gossip leave。回归覆盖：cluster_setup_test::cluster_stack_reaches_ready
-        // （ADK_TEST_CLUSTER=1）的 join 超时断言——尾步悬挂即关停超时失败。
-        if let Err(e) = raft_for_stop.shutdown().await {
-            tracing::warn!(error = %e, "raft 关停失败（继续退网）");
-        }
-        discovery_for_stop.leave().await;
+        // 回归覆盖：cluster_setup_test::cluster_stack_reaches_ready
+        //（ADK_TEST_CLUSTER=1）的 join 超时断言——关停悬挂即超时失败。
         // goal worker 收割（Task 9 关停协作）：与 serve_solo 同款限时 join（run_loop
         // 已随 shutdown 自退——放弃执行中 run 不 finish）
         if let Some(assembly) = goal_assembly {
@@ -376,59 +310,11 @@ fn advertise_addr(cfg: &config::AppConfig) -> AppResult<String> {
     Ok(format!("http://{host}:{port}"))
 }
 
-/// ADK_BOOTSTRAP_MEMBERS 首启组建清单解析（B1）：逗号分隔的 `node_id=addr` 清单
-/// （如 `1=http://10.0.0.1:8080,2=http://10.0.0.2:8080`）。格式错误在装配期快败
-/// （启动即拒，不进重试回路）；清单必须含本节点号——initialize 要求发起节点可
-/// campaign，缺本节点号在共识层报 NotInMembers，此处前置给出可读错误。
-fn parse_bootstrap_members(raw: &str, node_id: u64) -> AppResult<Vec<consensus::NodeRecord>> {
-    let mut records = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for part in raw.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            return Err(AppError::Invalid(
-                "ADK_BOOTSTRAP_MEMBERS 存在空片段（格式：node_id=addr 逗号分隔）".into(),
-            ));
-        }
-        let (id, addr) = part.split_once('=').ok_or_else(|| {
-            AppError::Invalid(format!(
-                "ADK_BOOTSTRAP_MEMBERS 片段「{part}」非法（格式：node_id=addr）"
-            ))
-        })?;
-        let member_id: u64 = id.trim().parse().map_err(|_| {
-            AppError::Invalid(format!(
-                "ADK_BOOTSTRAP_MEMBERS 节点号「{id}」非法（须为数字）"
-            ))
-        })?;
-        let addr = addr.trim();
-        if addr.is_empty() {
-            return Err(AppError::Invalid(format!(
-                "ADK_BOOTSTRAP_MEMBERS 节点 {member_id} 的 addr 为空（格式：node_id=addr）"
-            )));
-        }
-        if !seen.insert(member_id) {
-            return Err(AppError::Invalid(format!(
-                "ADK_BOOTSTRAP_MEMBERS 重复节点号 {member_id}"
-            )));
-        }
-        records.push(consensus::NodeRecord {
-            node_id: member_id,
-            addr: addr.to_string(),
-        });
-    }
-    if !seen.contains(&node_id) {
-        return Err(AppError::Invalid(format!(
-            "ADK_BOOTSTRAP_MEMBERS 必须包含本节点号 {node_id}（initialize 要求发起节点可 campaign）"
-        )));
-    }
-    Ok(records)
-}
-
 /// 节点 UUID 解析（头部身份映射）：ADK_NODE_UUID 环境变量优先；缺省时读数据目录
 /// node-uuid 文件，不存在则生成 UUIDv7 写入并复用（首启生成、重启稳定，运维零负担）。
 /// 裁决依据（2026-12-06 主控拍板）：此方案避免动已合并迁移的列类型（nodes/
-/// session_assignments.node_id 恒为 Uuid）；持久文件节点身份与 gossip addr、Raft u64 号
-/// 三标识各自解耦——重启换 addr 不换身份，Raft 重编号不影响协调库行。
+/// session_assignments.node_id 恒为 Uuid）；持久文件节点身份与自注册 addr 解耦——
+/// 重启换 addr 不换身份（P5 起 UUID 即集群唯一节点身份，无独立共识号）。
 fn resolve_node_uuid() -> AppResult<Uuid> {
     if let Ok(v) = std::env::var("ADK_NODE_UUID") {
         return Uuid::parse_str(&v)
@@ -540,76 +426,7 @@ impl kv_core::Cache<String, String> for RedisCacheStringAdapter {
 }
 
 // ---------------------------------------------------------------------------
-// 测试（feature cluster 门控）：B1 组建清单解析 + lease 装配拒绝面。
-// （P4：NodeScopedSessionLease owner 口径/透传语义测试随装饰器退役删除——
-// 会话互斥唯一事实源是 adk_runs concurrency_key + 租约 fencing。）
+// 测试（feature cluster 门控）：B1 组建清单解析面已随 ADK_BOOTSTRAP_MEMBERS 退役
+// （P5 自注册取代组建——清单解析/快败测试随之删除；lease 装配拒绝面的覆盖在
+// build_lease_store 的 mysql 拒绝分支，运行面由 cluster_setup_test 集成用例承担）。
 // ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-
-    // B1：ADK_BOOTSTRAP_MEMBERS 清单解析（装配期快败面；纯同步零网络）
-
-    #[test]
-    fn parse_bootstrap_members_accepts_single_member() {
-        let records = super::parse_bootstrap_members("1=http://127.0.0.1:8080", 1)
-            .unwrap_or_else(|e| panic!("单成员清单必须可解析：{e}"));
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].node_id, 1);
-        assert_eq!(records[0].addr, "http://127.0.0.1:8080");
-    }
-
-    #[test]
-    fn parse_bootstrap_members_trims_and_keeps_order() {
-        let records = super::parse_bootstrap_members(
-            " 1=http://a:8080 , 2=http://b:8080 ,3=http://c:8080 ",
-            2,
-        )
-        .unwrap_or_else(|e| panic!("多成员清单必须可解析：{e}"));
-        assert_eq!(records.len(), 3);
-        assert_eq!(records[0].node_id, 1);
-        assert_eq!(records[1].node_id, 2);
-        assert_eq!(records[1].addr, "http://b:8080");
-        assert_eq!(records[2].node_id, 3);
-    }
-
-    #[test]
-    fn parse_bootstrap_members_rejects_duplicate_node_id() {
-        let err = super::parse_bootstrap_members("1=http://a:8080,1=http://b:8080", 1)
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
-        assert!(
-            err.contains("重复节点号 1"),
-            "重复节点号必须显式拒绝：{err}"
-        );
-    }
-
-    #[test]
-    fn parse_bootstrap_members_requires_self_membership() {
-        let err = super::parse_bootstrap_members("1=http://a:8080,2=http://b:8080", 3)
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
-        assert!(
-            err.contains("本节点号 3"),
-            "缺本节点号必须给出可读错误（initialize 要求发起节点可 campaign）：{err}"
-        );
-    }
-
-    #[test]
-    fn parse_bootstrap_members_rejects_malformed_fragments() {
-        for bad in [
-            "1http://a:8080",   // 缺 =
-            "x=http://a:8080",  // 节点号非数字
-            "1=",               // addr 为空
-            "1=http://a:8080,", // 尾随逗号（空片段）
-        ] {
-            let err = super::parse_bootstrap_members(bad, 1)
-                .err()
-                .map(|e| e.to_string())
-                .unwrap_or_default();
-            assert!(!err.is_empty(), "非法片段「{bad}」必须在装配期拒绝");
-        }
-    }
-}
