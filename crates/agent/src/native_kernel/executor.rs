@@ -51,6 +51,26 @@ fn sha256_hex(data: &[u8]) -> String {
     hex_lower(Sha256::digest(data).as_slice())
 }
 
+/// 会话事件中仍处于 held（等待确认）状态的全部调用（覆盖所有 author/branch 对——与
+/// 框架 `held_tool_calls`/`scan_all_held_calls` 同口径）。供 D-P2-2 残留决定 GC 判定
+/// 「该指纹是否仍有挂起调用需要该决定」。
+fn all_held_calls(events: &[adk_core::Event]) -> Vec<adk_core::HeldToolCall> {
+    let mut owners: Vec<(String, String)> = Vec::new();
+    for ev in events {
+        if ev.actions.tool_confirmation.is_some() {
+            let key = (ev.author.clone(), ev.branch.clone());
+            if !owners.contains(&key) {
+                owners.push(key);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (author, branch) in owners {
+        out.extend(adk_core::held_tool_calls(events, &author, &branch));
+    }
+    out
+}
+
 /// provider 配置摘要（M-3）：对 `base_url + api_key + model_key + protocol + context_window + thinking`
 /// 做 SHA256——只存/打十六进制摘要，**明文 api_key 绝不写进缓存 key 或日志**。
 pub fn provider_config_digest(resolved: &llm::ResolvedModel) -> String {
@@ -663,6 +683,65 @@ impl NativeExecutor {
             .await;
     }
 
+    /// P2 D-P2-2 残留清理：attempt 收尾后清该会话「已无挂起调用」的框架审批决定行
+    /// （`adk_approval_decisions`）。
+    ///
+    /// inline 确认（`ask_user` / shell·url·action 包装 / `GatedTool` —— 工具内
+    /// `hold_or_take_decision`）消费的是业务窄表决定，框架 governed 路径的
+    /// `take_approval` 不会被调用 → 框架决定行永久残留，同指纹再次挂起时被
+    /// `confirmation_decision_available` / `reconcile_approved_waits` 误当作新决定
+    /// （D-P2-2 根因）。判据：会话 events 里仍 held 的调用指纹集合——不在集合内的
+    /// 决定行（本轮已消费/已拒/历史残留）经 `take_approval` 删除；仍在集合内的保留
+    /// （「分先后批准」/并发批准决定待下一轮 resume 消费）。幂等，失败仅告警（下轮再清）。
+    async fn gc_consumed_decisions(&self, tenant_id: Uuid, owner_user_id: Uuid, session_id: Uuid) {
+        let Ok(identity) = identity_of(tenant_id, owner_user_id, session_id) else {
+            return;
+        };
+        let events = match self.deps.sessions.get_for_identity(&identity).await {
+            Ok(s) => s.events().all(),
+            Err(_) => return, // 会话已删/读失败：硬删清场负责，GC 下轮再试
+        };
+        let held: std::collections::HashSet<String> = all_held_calls(&events)
+            .into_iter()
+            .map(|h| h.request.fingerprint())
+            .collect();
+        let app = tenant_id.to_string();
+        let user = owner_user_id.to_string();
+        let fps = match self
+            .stores
+            .steer
+            .list_session_decision_fingerprints(&app, &user, session_id)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(session_id = %session_id, error = %e, "框架审批决定残留列举失败（下轮 attempt 再清）");
+                return;
+            }
+        };
+        if fps.is_empty() {
+            return;
+        }
+        let scope = adk_core::ApprovalScope::new(app, user, session_id.to_string());
+        for fp in fps {
+            if held.contains(&fp) {
+                continue; // 仍有挂起调用需要该决定（待 resume）：保留
+            }
+            match self.stores.approvals.take_approval(&scope, &fp).await {
+                Ok(Some(_)) => tracing::info!(
+                    session_id = %session_id,
+                    "清除已消费/失效的框架审批决定残留（D-P2-2 GC）"
+                ),
+                Ok(None) => {}
+                Err(e) => tracing::warn!(
+                    session_id = %session_id,
+                    error = %e,
+                    "框架审批决定残留清理失败（下轮 attempt 再清）"
+                ),
+            }
+        }
+    }
+
     async fn run_attempt(
         &self,
         record: &RunRecord,
@@ -1216,6 +1295,12 @@ impl NativeExecutor {
         {
             return Err("lease lost; attempt dropped without outcome".into());
         }
+
+        // P2 D-P2-2：attempt 收尾清残留框架审批决定（inline 确认消费窄表决定后框架 decision
+        // 行无人 take_approval；不清理会在同指纹再次挂起时被误当作新决定）。lease 仍有效
+        // 才做（被接管 attempt 不触碰共享审批面）。幂等，失败仅告警。
+        self.gc_consumed_decisions(tenant_id, owner_user_id, session_id)
+            .await;
 
         // High-1：运行过程中会话被硬删——立即按 Cancelled 收口，绝不写 Failed/RunError 会话行。
         if session_deleted || !matches!(fence.session_exists().await, Ok(true)) {

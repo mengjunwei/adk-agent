@@ -38,6 +38,37 @@ use transcript::EventKind;
 /// 防单轮长时间占用连接；余量由下一轮 reconcile 继续。
 const GC_FINISHED_RUNS_MAX_ROUNDS: usize = 20;
 
+/// P2 D-P2-3：清除会话审批挂起面——业务窄表 `approval_pending` 行（未决 + 已决，含 ask
+/// 文本通道）、本地原生收件箱内存宽视图（open 请求 withdraw）与框架 SQL
+/// `adk_approval_pending` / `adk_approval_decisions` 派生行。取消会话/取消竞态收口时调用；
+/// 幂等可重入（无行即 no-op），失败仅告警不阻断取消收口（帧/终态发射优先）。
+pub(crate) async fn cleanup_session_approvals(
+    deps: &AgentDeps,
+    stores: &NativeStores,
+    session_id: Uuid,
+) {
+    if let Some(store) = deps.approvals.as_ref() {
+        match store.cancel_session_pending(session_id).await {
+            Ok(n) if n > 0 => {
+                tracing::info!(session_id = %session_id, rows = n, "会话审批窄表卡已清理")
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(
+                session_id = %session_id,
+                error = %e,
+                "会话审批窄表清理失败（不阻断取消收口）"
+            ),
+        }
+    }
+    if let Err(e) = stores.steer.delete_session_approvals(session_id).await {
+        tracing::warn!(
+            session_id = %session_id,
+            error = %e,
+            "框架审批派生行清理失败（不阻断取消收口）"
+        );
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct PendingTerminal {
     pub epoch: u64,
@@ -410,6 +441,13 @@ impl WorkerHooks for NativeWorkerHooks {
             .map(str::to_string)
             .unwrap_or_else(|| run.run_id.clone());
         let tenant_id = Uuid::parse_str(&run.app_name).unwrap_or_default();
+        // P2 D-P2-3：取消终态收口兜底清场——取消请求与 park 落行竞态（M-1：park 指令
+        // 遇 `cancel_requested` 转 Cancelled）时 `cancel()` 的一次性清理可能早于本
+        // attempt 的 park 行写入；终态钩子再清一次（幂等），保证取消后无幽灵卡/迟到
+        // approve 假成功。
+        if run.state == RunState::Cancelled {
+            cleanup_session_approvals(&self.deps, &self.stores, session_id).await;
+        }
         let candidate = self
             .outbox
             .remove_if(&run.run_id, |_, v| v.epoch == run.lease_epoch)
@@ -868,6 +906,11 @@ impl NativeControlPlane {
                 .await
                 .map_err(|e| adk_to_app(&e))?;
         }
+        // P2 D-P2-3：取消即清该会话审批挂起面——窄表卡（未决/已决，GET /approvals
+        // 立即空）、框架 adk_approval_pending/decisions（无残留决定，迟到同指纹新 run
+        // 不被旧决定唤醒）与本地收件箱 open 请求。清理在 request_cancel 之后执行，
+        // 取消终态帧/行发射随后照常（失败不阻断收口）。
+        cleanup_session_approvals(&self.deps, &self.stores, session_id).await;
         // 修正 claim 竞态：不能用 request_cancel 之前的旧 state 判断是否需补帧（读时 Queued、随后被
         // claim 成 Running 时旧判断会对仍在执行的 run 提前发终态帧）。改为 request_cancel 后逐行
         // 回读真实当前行态：**只有回读已处于终态**（Queued/Waiting 被取消直转 Cancelled 无 worker
@@ -996,6 +1039,12 @@ impl NativeControlPlane {
     /// H-2 对账：扫 native 队列 `Waiting(not_before IS NULL)` 且 checkpoint 指纹在 SQL
     /// `ApprovalStore` 有仍有效决定的行补 `wake`（不消费决定，留给恢复 attempt 的 governed path
     /// `take_approval` 原子消费）。幂等：重复调用不会重复唤醒或重写决定。
+    ///
+    /// P2 D-P2-2 加固（防陈旧决定误唤醒）：挂起轮若已投影窄表卡行（inline 确认 / park
+    /// 投影），唤醒判据改按**本业务 run 的窄表行是否已决**对账（且框架决定仍在）——
+    /// 窄表全未决 = 用户尚未批准，即使框架 `adk_approval_decisions` 存在同指纹旧残留
+    /// （历史同参确认未清理）也绝不唤醒；无窄表行（governed 无窄面 / 窄投影失败）才
+    /// 回退框架 `has_decision` 判据（P1 H-2 语义保留）。
     pub async fn reconcile_approved_waits(&self) -> AppResult<usize> {
         let waiting = self
             .runs
@@ -1012,20 +1061,24 @@ impl NativeControlPlane {
             if r.not_before.is_some() || r.cancel_requested {
                 continue;
             }
-            let Some(adk_core::RunCheckpointRef::AwaitingApproval { fingerprints, .. }) =
-                &r.checkpoint
+            let Some(adk_core::RunCheckpointRef::AwaitingApproval {
+                session_id: cp_session,
+                fingerprints,
+                ..
+            }) = &r.checkpoint
             else {
                 continue;
             };
             if fingerprints.is_empty() {
                 continue;
             }
-            let scope = ApprovalScope::new(
-                &r.app_name,
-                &r.user_id,
-                r.session_id.as_deref().unwrap_or(""),
-            );
-            let mut decided = false;
+            let scope_session = r
+                .session_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(cp_session.as_str());
+            let scope = ApprovalScope::new(&r.app_name, &r.user_id, scope_session);
+            let mut framework_decided = false;
             for fp in fingerprints {
                 if self
                     .stores
@@ -1034,11 +1087,38 @@ impl NativeControlPlane {
                     .await
                     .unwrap_or(false)
                 {
-                    decided = true;
+                    framework_decided = true;
                     break;
                 }
             }
-            if decided {
+            if !framework_decided {
+                continue;
+            }
+            // 窄表对账（本业务 run 的卡行）：有行则要求至少一行已决，全未决 = 未批准，
+            // 框架决定只能是同指纹陈旧残留（D-P2-2 根因）→ 不唤醒。
+            let biz_run_id = r
+                .input
+                .get("run_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&r.run_id);
+            let mut narrow_state: Option<(u64, u64)> = None;
+            if let Some(store) = self.deps.approvals.as_ref()
+                && let Ok(sid) = Uuid::parse_str(cp_session)
+            {
+                match store.run_rows_state(sid, biz_run_id).await {
+                    Ok(v) => narrow_state = v,
+                    Err(e) => tracing::warn!(
+                        session_id = %cp_session,
+                        error = %e,
+                        "对账查询窄表审批行状态失败，回退框架决定判据"
+                    ),
+                }
+            }
+            let actionable = match narrow_state {
+                Some((_, decided_rows)) => decided_rows > 0,
+                None => true,
+            };
+            if actionable {
                 match self.runs.wake(&r.run_id).await {
                     Ok(()) => woken += 1,
                     Err(e) => {
@@ -1281,15 +1361,17 @@ impl NativeControlPlane {
     /// `request` 列一并存——故 `pending(scope)` 按 `function_call_id` 精确反查即得该调用
     /// 自己的 fingerprint（不同工具 / 不同参数指纹天然不同，绝不串卡）。
     ///
-    /// 双视图写（与 legacy 双视图联动桥同构，两处各按各的消费面闭环）：
-    /// ① 框架 SQL `ApprovalStore::decide`（清 pending + 写 decision）——恢复扫描门槛
-    ///    `has_decision` 转真阳性命中、governed 路径 `take_approval` 单次消费；
-    /// ② 业务窄表 `decide_by_call`（`decision_json` CAS 单次写）——`ask_user` 等工具内
-    ///    确认经 `hold_or_take_decision` 的 `take_decision` 消费文本/理由，卡片随
-    ///    `inbox_by_session`（只列 `DecisionJson IS NULL`）立即消失，绝不留幽灵卡。
-    /// ③ `wake` 停靠 run（H-2 语义：只 wake checkpoint 含该指纹的 Waiting 行）。
+    /// 双视图写（与 legacy 双视图联动桥同构，两处各按各的消费面闭环；P2 返工后顺序）：
+    /// ① 业务窄表 `decide_by_call` 的 CAS（`decision_json IS NULL`）先行原子占位（并发
+    ///    重复 approve 恰一赢家；卡片随 `inbox_by_session` 立即消失，绝不留幽灵卡）——
+    ///    `ask_user` 等工具内确认经 `hold_or_take_decision` 的 `take_decision` 消费文本/理由；
+    /// ② 框架 SQL `ApprovalStore::decide`（清 pending + 写 decision）——恢复扫描门槛
+    ///    `has_decision` 转真阳性命中、governed 路径 `take_approval` 单次消费；失败回滚
+    ///    窄表 claim（恢复未决可重试）；
+    /// ③ `wake` 停靠 run（H-2 语义：只 wake checkpoint 含该指纹的 Waiting 行；wake 失败
+    ///    返回 Err 由 `reconcile_approved_waits` 对账补偿——窄表已决 + 框架决定在 → 补唤醒）。
     ///
-    /// 幂等/防重放：`pending` 前置检查（指纹不在 pending = 已决/已消费）→ 返回
+    /// 幂等/防重放：`pending` 反查（不在 pending = 已决/已消费）与窄表 CAS 双闸 → 返回
     /// `Ok(false)`，**绝不重建 decision 行**（H-2 核心）。返回 `false` 时调用方回落
     /// legacy 双寻址路径（历史 legacy 会话零改动）。
     pub async fn approve_by_call(
@@ -1333,25 +1415,88 @@ impl NativeControlPlane {
                 ToolApproval::deny().with_message(reason.clone())
             }
         };
-        // ③ 框架面：decide + wake（H-2 幂等；pending 前置检查保证不重建 decision）。
-        let applied = self.approve(&scope, &fingerprint, tool_approval).await?;
-        if !applied {
-            return Ok(false);
+        // ③ P2 并发幂等（PLAUSIBLE-1 收口）：先以业务窄表 `decide_by_call` 的 CAS
+        //    （`WHERE decision_json IS NULL`）作原子占位——同一张卡被多节点并发 approve
+        //    时恰一个赢家（其余 CAS 落 0 行 → false → 调用方 4101 幂等回执），消灭
+        //    「pending 前置检查 → decide」窗口双 200 竞态。窄表无该 call 行（窄投影
+        //    失败/纯框架形态）→ 留痕后回退框架单面决定（旧行为兜底）；CAS 失败但行
+        //    仍在（已决/输家/迟到重试）→ false 幂等。
+        if let Some(store) = self.deps.approvals.as_ref() {
+            match store.decide_by_call(call_id, decision.clone()).await {
+                Ok(true) => {}
+                Ok(false) => match store.ownership_by_call(call_id).await {
+                    Ok(None) => tracing::warn!(
+                        session_id = %session_id,
+                        call_id = %call_id,
+                        "审批窄表无该 call 行（窄投影缺席），回退框架单面决定"
+                    ),
+                    Ok(Some(_)) => return Ok(false),
+                    Err(e) => tracing::warn!(
+                        session_id = %session_id,
+                        call_id = %call_id,
+                        error = %e,
+                        "审批窄表归属复核失败，回退框架单面决定"
+                    ),
+                },
+                Err(e) => tracing::warn!(
+                    session_id = %session_id,
+                    call_id = %call_id,
+                    error = %e,
+                    "native 审批窄表回填失败（继续写框架决定面）"
+                ),
+            }
         }
-        // ④ 业务窄面：写 decision_json（CAS 单次；已决返回 false 幂等）+ 卡片从
-        //    `inbox_by_session` 消失（只列未决行）。失败仅告警不回滚框架面决定——
-        //    框架面是执行事实源，窄面残留行由 resume 消费 / GC 兜底。
-        if let Some(store) = self.deps.approvals.as_ref()
-            && let Err(e) = store.decide_by_call(call_id, decision.clone()).await
+        // ④ 框架面：decide（清 pending + 写 decision）。失败时回滚窄表 claim 恢复未决
+        //    （pending 仍在 → 客户端可重试；绝不让「窄已决/框架无决定」撕裂）。
+        if let Err(e) = self
+            .stores
+            .approvals
+            .decide(&scope, &fingerprint, tool_approval)
+            .await
         {
-            tracing::warn!(
-                session_id = %session_id,
+            if self.deps.approvals.is_some() {
+                self.revert_narrow_claim(call_id, decision).await;
+            }
+            return Err(adk_to_app(&e));
+        }
+        // ⑤ wake 停靠 run（H-2：decide 成功但 wake 失败 → 返回 Err，双决定均已落库，
+        //    由 `reconcile_approved_waits` 周期补偿；客户端重试因 pending 已清/窄表已决
+        //    幂等返回 false → 4101，绝不重复写决定）。
+        self.wake_matching_park(&scope, &fingerprint).await?;
+        Ok(true)
+    }
+
+    /// 回滚窄表 CAS claim（框架 `decide` 失败时）：仅当行仍持本次写入的决定载荷时
+    /// 恢复未决（decision_json/decided_at 置 NULL），使客户端重试可再次占位。
+    async fn revert_narrow_claim(&self, call_id: &str, decision: &tools::ApprovalDecision) {
+        let Ok(payload) = serde_json::to_string(decision) else {
+            return;
+        };
+        let res = db_entities::approval_pending::Entity::update_many()
+            .col_expr(
+                db_entities::approval_pending::Column::DecisionJson,
+                sea_orm::sea_query::Expr::value(None::<String>),
+            )
+            .col_expr(
+                db_entities::approval_pending::Column::DecidedAt,
+                sea_orm::sea_query::Expr::value(None::<chrono::DateTime<chrono::Utc>>),
+            )
+            .filter(db_entities::approval_pending::Column::FunctionCallId.eq(call_id))
+            .filter(db_entities::approval_pending::Column::DecisionJson.eq(payload))
+            .exec(self.deps.db.conn())
+            .await;
+        match res {
+            Ok(r) if r.rows_affected > 0 => tracing::warn!(
+                call_id = %call_id,
+                "框架审批 decide 失败：窄表 claim 已回滚为未决（客户端可重试）"
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(
                 call_id = %call_id,
                 error = %e,
-                "native 审批窄表回填失败（框架决定已落，残留行由 resume 消费兜底）"
-            );
+                "框架审批 decide 失败且窄表 claim 回滚失败"
+            ),
         }
-        Ok(true)
     }
 
     /// P2：审批恢复（前端 approve 后的空文本 `POST /run`）目标解析。
@@ -1377,6 +1522,24 @@ impl NativeControlPlane {
             tracing::debug!(session_id = %session_id, woken = n, "审批恢复：补 wake 停靠 run");
         }
         Ok(Some(st))
+    }
+
+    /// P2 D-P2-4：空文本 `POST /run` 在**无在途 run** 时的判定——该会话是否仍有未消费的
+    /// 框架审批决定（`adk_approval_decisions`）。为真 = 仍有挂起调用等在下一轮
+    /// `RESUME HELD CALLS` 里被消费（「分先后批准」形态：上一 resume 轮已收尾、第二个
+    /// 决定需新一轮 run）→ 允许新建 resume run；为假 = 本轮已收尾，调用方返回空流、
+    /// **绝不 submit 空用户轮新 run**（防模型收到空消息多产一轮）。
+    ///
+    /// 框架决定行在消费后由 executor 运行尾 `gc_consumed_decisions` 清除（inline 确认）或
+    /// 由 governed `take_approval` 消费（governed 路径），故稳态下「有决定行」⇔「有待
+    /// resume 的挂起调用」；残留窗口内最坏多起一轮空 resume 也只是重派挂起调用。
+    pub async fn has_pending_approval_resume(&self, session_id: Uuid) -> AppResult<bool> {
+        Ok(self
+            .stores
+            .steer
+            .count_session_decisions(session_id)
+            .await?
+            > 0)
     }
 
     pub async fn steer(

@@ -3136,6 +3136,20 @@ async fn audit_tool_verdict(
     }
 }
 
+/// P2 D-P2-1：审批确认通道在场判据（与 `tools::gating` 的 Ask 契约对齐）。
+///
+/// 旧实现以 `tool_confirmation_handler.is_some()` 作「审批已启用」唯一信号——那是
+/// legacy attended 装配（`AdkConfirmationBridge` 注入 handler）的形状；native 内核
+/// RunConfig 装的是 `approval_store`（框架 SQL ApprovalStore，handler 恒 None）→
+/// shell/url/action 的 Ask 直接被判「Approval not enabled」denied，审批闭环不可达。
+/// 工具内确认（`hold_or_take_decision`：窄表 pending + `actions.tool_confirmation`）
+/// 只依赖审批 store 与事件流挂起，不从 handler 内联取决定；故判据放宽为「任一确认
+/// 通道在场」（approval_store 或 handler），legacy/native 双形态均照常挂起。
+fn confirmation_channel_wired(ctx: &dyn adk_core::ToolContext) -> bool {
+    ctx.run_config()
+        .is_some_and(|c| c.approval_store.is_some() || c.tool_confirmation_handler.is_some())
+}
+
 #[async_trait::async_trait]
 impl adk_core::Tool for ApprovalShellTool {
     fn name(&self) -> &str {
@@ -3294,20 +3308,16 @@ impl adk_core::Tool for ApprovalShellTool {
                     .await;
                     return self.inner.execute(ctx, args).await;
                 }
-                // 审批通道存在性检查（assemble 段注入确认桥；通道缺席 = 审批未启用，
-                // 人工确认不可达）。桥对象本身不再被工具内联调用——决定轮询改由框架
-                // resume 重入承担（confirmation_decision_available 无 approval_store
-                // 时以 handler 存在性为"决定可用"信号，镜像 governance.rs:3898）。
-                let handler = ctx
-                    .run_config()
-                    .and_then(|c| c.tool_confirmation_handler.clone())
-                    .ok_or_else(|| {
-                        // 模型可见文案英文化（登记项 4）
-                        adk_tool_error(
-                            "Approval not enabled: shell command needs manual confirmation but no confirmation channel is wired",
-                        )
-                    })?;
-                drop(handler);
+                // 审批通道存在性检查（P2 D-P2-1：任一确认通道在场即可挂起——legacy 装
+                // handler，native 装 approval_store；通道缺席 = 审批未启用，人工确认不可达）。
+                // 桥/handler 对象本身不被工具内联调用——决定轮询由框架 resume 重入承担
+                // （confirmation_decision_available：approval_store 在场以 has_decision 判）。
+                if !confirmation_channel_wired(ctx.as_ref()) {
+                    // 模型可见文案英文化（登记项 4）
+                    return Err(adk_tool_error(
+                        "Approval not enabled: shell command needs manual confirmation but no confirmation channel is wired",
+                    ));
+                }
                 let call_id = ctx.function_call_id().to_string();
                 let request = adk_core::ToolConfirmationRequest {
                     tool_name: self.inner.name().to_string(),
@@ -3578,19 +3588,16 @@ impl adk_core::Tool for ApprovalUrlTool {
                     .await;
                     return self.inner.execute(ctx, args).await;
                 }
-                let handler = ctx
-                    .run_config()
-                    .and_then(|c| c.tool_confirmation_handler.clone())
-                    .ok_or_else(|| {
-                        adk_tool_error_code(
-                            self.err_code,
-                            &format!(
-                                "Approval not enabled: {} needs manual confirmation but no confirmation channel is wired",
-                                self.label
-                            ),
-                        )
-                    })?;
-                drop(handler);
+                // P2 D-P2-1：任一确认通道在场（approval_store / handler）即可挂起。
+                if !confirmation_channel_wired(ctx.as_ref()) {
+                    return Err(adk_tool_error_code(
+                        self.err_code,
+                        &format!(
+                            "Approval not enabled: {} needs manual confirmation but no confirmation channel is wired",
+                            self.label
+                        ),
+                    ));
+                }
                 let call_id = ctx.function_call_id().to_string();
                 let request = adk_core::ToolConfirmationRequest {
                     tool_name: self.inner.name().to_string(),
@@ -3840,19 +3847,16 @@ impl adk_core::Tool for ApprovalActionTool {
                     .await;
                     return self.inner.execute(ctx, args).await;
                 }
-                let handler = ctx
-                    .run_config()
-                    .and_then(|c| c.tool_confirmation_handler.clone())
-                    .ok_or_else(|| {
-                        adk_tool_error_code(
-                            "tool.browser_action.denied",
-                            &format!(
-                                "Approval not enabled: {} needs manual confirmation but no confirmation channel is wired",
-                                self.label
-                            ),
-                        )
-                    })?;
-                drop(handler);
+                // P2 D-P2-1：任一确认通道在场（approval_store / handler）即可挂起。
+                if !confirmation_channel_wired(ctx.as_ref()) {
+                    return Err(adk_tool_error_code(
+                        "tool.browser_action.denied",
+                        &format!(
+                            "Approval not enabled: {} needs manual confirmation but no confirmation channel is wired",
+                            self.label
+                        ),
+                    ));
+                }
                 let call_id = ctx.function_call_id().to_string();
                 let request = adk_core::ToolConfirmationRequest {
                     tool_name: self.inner.name().to_string(),
@@ -4496,6 +4500,46 @@ mod tests {
                 .tool_confirmation
                 .clone()
         }
+        /// P2 D-P2-1：native 内核形状的 RunConfig——`approval_store` 在场（框架 SQL
+        /// ApprovalStore 同构，测试用 InMemoryApprovalStore）、`tool_confirmation_handler`
+        /// 恒 None（native executor 装配形状）。
+        #[allow(clippy::field_reassign_with_default)]
+        fn native(
+            tenant: uuid::Uuid,
+            session: uuid::Uuid,
+            call_id: &str,
+            owner: uuid::Uuid,
+            store: Arc<dyn adk_core::ApprovalStore>,
+        ) -> Arc<Self> {
+            let mut run_config = adk_core::RunConfig::default();
+            run_config.approval_store = Some(store);
+            Arc::new(Self {
+                app_name: tenant.to_string(),
+                user_id: owner.to_string(),
+                session_id: session.to_string(),
+                call_id: call_id.to_string(),
+                invocation_id: "inv-native-test".to_string(),
+                actions: std::sync::Mutex::new(EventActions::default()),
+                run_config,
+            })
+        }
+        /// 无任何确认通道的 RunConfig（approval_store/handler 均 None）——显式拒绝锚。
+        fn no_channel(
+            tenant: uuid::Uuid,
+            session: uuid::Uuid,
+            call_id: &str,
+            owner: uuid::Uuid,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                app_name: tenant.to_string(),
+                user_id: owner.to_string(),
+                session_id: session.to_string(),
+                call_id: call_id.to_string(),
+                invocation_id: "inv-native-test".to_string(),
+                actions: std::sync::Mutex::new(EventActions::default()),
+                run_config: adk_core::RunConfig::default(),
+            })
+        }
     }
 
     #[async_trait::async_trait]
@@ -4675,6 +4719,243 @@ mod tests {
                 .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("command"))),
             "shell 包装器同样必须转发 parameters：{decl}"
         );
+    }
+
+    /// 可命名计数桩（P2 D-P2-1 三包装 native 形状 Ask 锚）：记录 inner 是否真执行。
+    struct StubNamedTool {
+        name: &'static str,
+        called: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl adk_core::Tool for StubNamedTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "native-shape ask 锚桩"
+        }
+        async fn execute(
+            &self,
+            _ctx: Arc<dyn ToolContext>,
+            args: serde_json::Value,
+        ) -> AdkResult<serde_json::Value> {
+            self.called
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(serde_json::json!({ "stub": self.name, "echo": args }))
+        }
+    }
+
+    /// P2 D-P2-1 / D-P2-2 离线锚（真机 B6 暴露面的离线覆盖）：native 内核形状
+    /// RunConfig（`approval_store` 在场、`tool_confirmation_handler` 恒 None）下，
+    /// **真实** shell / web_fetch / browser 动作审批包装的 Ask 必须走事件流挂起
+    /// （`confirmation_pending` + `actions.tool_confirmation` + 窄表卡），绝不返回
+    /// 「Approval not enabled」denied；批准后重入取走窄决定并真执行；同工具同参数
+    /// 二次调用（新 call_id、同指纹）必须重新挂起等待第二次确认（框架决定消费后无残留）。
+    #[tokio::test]
+    async fn native_shaped_run_config_shell_url_action_ask_holds_and_second_confirm_reholds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (gate, _db) = ask_gate(uuid::Uuid::now_v7()).await;
+        let tenant = uuid::Uuid::now_v7();
+        let session = uuid::Uuid::now_v7();
+        let owner = uuid::Uuid::now_v7();
+
+        type Case = (
+            &'static str,
+            Arc<dyn Tool>,
+            serde_json::Value,
+            Arc<AtomicUsize>,
+        );
+        let make_cases = || -> Vec<Case> {
+            let shell_called = Arc::new(AtomicUsize::new(0));
+            let url_called = Arc::new(AtomicUsize::new(0));
+            let act_called = Arc::new(AtomicUsize::new(0));
+            vec![
+                (
+                    "shell",
+                    Arc::new(super::ApprovalShellTool {
+                        inner: Arc::new(StubNamedTool {
+                            name: "shell",
+                            called: Arc::clone(&shell_called),
+                        }),
+                        gate: gate.clone(),
+                    }) as Arc<dyn Tool>,
+                    serde_json::json!({"command": "native-ask-anchor --flag"}),
+                    shell_called,
+                ),
+                (
+                    "web_fetch",
+                    Arc::new(super::ApprovalUrlTool {
+                        inner: Arc::new(StubNamedTool {
+                            name: "web_fetch",
+                            called: Arc::clone(&url_called),
+                        }),
+                        gate: gate.clone(),
+                        label: "web_fetch",
+                        err_code: "tool.web_fetch.denied",
+                    }) as Arc<dyn Tool>,
+                    serde_json::json!({
+                        "url": "https://not-preapproved.example.test/private",
+                        "prompt": "native ask anchor"
+                    }),
+                    url_called,
+                ),
+                (
+                    "browser_click",
+                    Arc::new(super::ApprovalActionTool {
+                        inner: Arc::new(StubNamedTool {
+                            name: "browser_click",
+                            called: Arc::clone(&act_called),
+                        }),
+                        gate: gate.clone(),
+                        label: "browser_click",
+                    }) as Arc<dyn Tool>,
+                    serde_json::json!({"selector": "#native-ask"}),
+                    act_called,
+                ),
+            ]
+        };
+
+        let scope = adk_core::ApprovalScope::new(
+            tenant.to_string(),
+            owner.to_string(),
+            session.to_string(),
+        );
+        for (label, tool, args, called) in make_cases() {
+            // 框架 SQL ApprovalStore 同构（native executor 装的是它；handler 恒 None）
+            let fw: Arc<dyn adk_core::ApprovalStore> =
+                Arc::new(adk_core::InMemoryApprovalStore::new());
+            let call1 = format!("{label}-call-1");
+            let call2 = format!("{label}-call-2");
+
+            // ① native 形状 Ask：必须挂起（旧代码 handler=None → "Approval not enabled" Err）
+            let ctx1 = AskCtx::native(tenant, session, &call1, owner, Arc::clone(&fw));
+            let out1 = tool
+                .execute(ctx1.clone(), args.clone())
+                .await
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "{label}: native 形状 Ask 不得 denied（D-P2-1）：{} {}",
+                        e.code, e.message
+                    )
+                });
+            assert_eq!(
+                out1.get("status").and_then(|v| v.as_str()),
+                Some("confirmation_pending"),
+                "{label}: native Ask 必须挂起：{out1}"
+            );
+            let held1 = ctx1
+                .held_confirmation()
+                .unwrap_or_else(|| panic!("{label}: 必须挂 actions.tool_confirmation"));
+            assert_eq!(held1.tool_name, label, "{label}: 确认请求工具名精确");
+            assert_eq!(
+                held1.function_call_id.as_deref(),
+                Some(call1.as_str()),
+                "{label}: 确认请求 call_id 精确"
+            );
+            assert_eq!(
+                called.load(Ordering::SeqCst),
+                0,
+                "{label}: 批准前 inner 0 执行"
+            );
+            let fp = held1.fingerprint();
+            // 窄表卡已登记（前端 GET /approvals 数据源）
+            let rows = tools::ApprovalStore::list_pending(gate.as_ref(), tenant, Some(session))
+                .await
+                .unwrap_or_else(|e| panic!("{label}: list_pending: {e}"));
+            assert!(
+                rows.iter()
+                    .any(|r| r.function_call_id == call1 && r.tool == label),
+                "{label}: 窄表必须登记未决卡：{rows:?}"
+            );
+
+            // ② 模拟 native approve_by_call：窄表 CAS 先占位 + 框架 decide（native 顺序）
+            assert!(
+                tools::ApprovalStore::decide_by_call(
+                    gate.as_ref(),
+                    &call1,
+                    tools::ApprovalDecision::Approve { answer: None },
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{label}: narrow decide: {e}")),
+                "{label}: 窄表 CAS 占位成功"
+            );
+            // 注意：handle 未在 framework pending 中登记（native park 会登记）——补登记后 decide
+            fw.record_pending(&scope, &held1)
+                .await
+                .unwrap_or_else(|e| panic!("{label}: fw record_pending: {}", e.code));
+            fw.decide(&scope, &fp, adk_core::ToolApproval::approve())
+                .await
+                .unwrap_or_else(|e| panic!("{label}: fw decide: {}", e.code));
+
+            // ③ RESUME 重派（同 call_id 新 ctx）：hold_or_take_decision 取走窄决定 → inner 真执行 1 次
+            let ctx2 = AskCtx::native(tenant, session, &call1, owner, Arc::clone(&fw));
+            let out2 = tool.execute(ctx2, args.clone()).await.unwrap_or_else(|e| {
+                panic!("{label}: 批准后重入不应错误：{} {}", e.code, e.message)
+            });
+            assert_eq!(
+                out2.get("stub").and_then(|v| v.as_str()),
+                Some(label),
+                "{label}: 批准后必须执行真实 inner：{out2}"
+            );
+            assert_eq!(
+                called.load(Ordering::SeqCst),
+                1,
+                "{label}: 获批后 inner 恰执行 1 次"
+            );
+
+            // ④ 模拟 native attempt 收尾 GC：框架 take_approval 单次消费 → 无残留决定
+            let taken = fw
+                .take_approval(&scope, &fp)
+                .await
+                .unwrap_or_else(|e| panic!("{label}: take_approval: {}", e.code));
+            assert!(
+                taken.is_some(),
+                "{label}: 框架决定被单次消费（inline 路径由 GC take）"
+            );
+            assert!(
+                !fw.has_decision(&scope, &fp)
+                    .await
+                    .unwrap_or_else(|e| panic!("{label}: has_decision: {}", e.code)),
+                "{label}: 消费后框架无残留决定"
+            );
+
+            // ⑤ 同工具同参数二次调用（新 call_id、同指纹）→ 重新挂起，等第二次批准
+            let ctx3 = AskCtx::native(tenant, session, &call2, owner, Arc::clone(&fw));
+            let out3 = tool
+                .execute(ctx3.clone(), args.clone())
+                .await
+                .unwrap_or_else(|e| panic!("{label}: 二次 Ask 不应错误：{} {}", e.code, e.message));
+            assert_eq!(
+                out3.get("status").and_then(|v| v.as_str()),
+                Some("confirmation_pending"),
+                "{label}: 同参二次确认必须重新挂起（不得复用已消费决定）：{out3}"
+            );
+            let held2 = ctx3
+                .held_confirmation()
+                .unwrap_or_else(|| panic!("{label}: 二次挂起必须带确认 actions"));
+            assert_eq!(held2.fingerprint(), fp, "{label}: 同工具同参指纹相同");
+            assert_eq!(
+                held2.function_call_id.as_deref(),
+                Some(call2.as_str()),
+                "{label}: 二次挂起是新 call_id 新卡"
+            );
+            assert_eq!(
+                called.load(Ordering::SeqCst),
+                1,
+                "{label}: 二次未批准不得执行"
+            );
+
+            // ⑥ 无任何确认通道的 RunConfig：仍显式拒绝（绝不静默放行）
+            let ctx_none = AskCtx::no_channel(tenant, session, &format!("{label}-call-3"), owner);
+            let err = tool.execute(ctx_none, args.clone()).await;
+            assert!(err.is_err(), "{label}: 无确认通道必须显式拒绝而非静默放行");
+            assert_eq!(
+                called.load(Ordering::SeqCst),
+                1,
+                "{label}: 无通道拒绝也不得执行 inner"
+            );
+        }
     }
 
     /// 动作类审批路由回归锁：BROWSER_ACTION_TOOLS 名册内工具（browser_click/

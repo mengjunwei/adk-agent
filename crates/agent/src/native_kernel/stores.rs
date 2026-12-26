@@ -784,6 +784,70 @@ impl SteerInboxStore {
         .await
     }
 
+    /// P2 D-P2-3 取消清场：删除该会话框架 `adk_approval_pending` 与 `adk_approval_decisions`
+    /// 派生行（不动 steer 收件箱——取消不等于硬删）。三表 `session_id` 列为 TEXT，
+    /// SQLite/PG 占位 `$1` 兼容。
+    pub async fn delete_session_approvals(&self, session_id: uuid::Uuid) -> AppResult<()> {
+        self.delete_approval_pending(session_id).await?;
+        self.exec_sid_sql(
+            "DELETE FROM adk_approval_decisions WHERE session_id = $1",
+            &session_id.to_string(),
+        )
+        .await
+    }
+
+    /// P2 D-P2-4：该会话框架 `adk_approval_decisions` 是否有未消费决定——空文本
+    /// `POST /run` 在无在途 run 时据此判定「仍有挂起调用待 resume 轮消费」（分先后
+    /// 批准形态）还是「本轮已收尾」（返回空流，绝不新建空用户轮 run）。
+    pub async fn count_session_decisions(&self, session_id: uuid::Uuid) -> AppResult<i64> {
+        const SQL: &str = "SELECT COUNT(*) FROM adk_approval_decisions WHERE session_id = $1";
+        let sid = session_id.to_string();
+        match self {
+            Self::Sqlite(pool) => sqlx::query_scalar::<_, i64>(SQL)
+                .bind(&sid)
+                .fetch_one(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("框架审批决定行计数失败：{e}"))),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => sqlx::query_scalar::<_, i64>(SQL)
+                .bind(&sid)
+                .fetch_one(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("PG 框架审批决定行计数失败：{e}"))),
+        }
+    }
+
+    /// P2 D-P2-2 残留清理：列出该会话框架 `adk_approval_decisions` 全部指纹（由调用方
+    /// 对照会话仍 held 的调用指纹集合，删除已消费/失效的残留决定行）。
+    pub async fn list_session_decision_fingerprints(
+        &self,
+        app_name: &str,
+        user_id: &str,
+        session_id: uuid::Uuid,
+    ) -> AppResult<Vec<String>> {
+        const SQL: &str = "\
+            SELECT fingerprint FROM adk_approval_decisions \
+            WHERE app_name = $1 AND user_id = $2 AND session_id = $3";
+        let sid = session_id.to_string();
+        match self {
+            Self::Sqlite(pool) => sqlx::query_scalar::<_, String>(SQL)
+                .bind(app_name)
+                .bind(user_id)
+                .bind(&sid)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("框架审批决定行列举失败：{e}"))),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => sqlx::query_scalar::<_, String>(SQL)
+                .bind(app_name)
+                .bind(user_id)
+                .bind(&sid)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("PG 框架审批决定行列举失败：{e}"))),
+        }
+    }
+
     /// A3：`adk_runs` 终态行**按 queue 显式过滤**分批 GC。
     ///
     /// **严禁调用框架 `.prune()`**：其 SQL 无 queue/app_name 过滤（`adk-session/src/

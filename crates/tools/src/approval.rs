@@ -73,6 +73,22 @@ pub trait ApprovalStore: Send + Sync {
     async fn pending_count(&self, tenant_id: Uuid) -> AppResult<u64>;
     /// run 结束/桥超时后清理 pending（防脏数据滞留）；返回是否确有清理项。
     async fn cancel_pending(&self, function_call_id: &str) -> AppResult<bool>;
+    /// P2 D-P2-2 对账判据：某业务 run 的窄表审批行 `(总行数, 已决行数)`；
+    /// `None` = 无窄面/该 run 无行（调用方回退框架 `has_decision` 判据）。
+    /// 窄表行按 `(session_id, run_id=business run_id)` 过滤——同会话历史 run 的
+    /// 已决残留不参与本 run 的唤醒判定。
+    async fn run_rows_state(
+        &self,
+        _session_id: Uuid,
+        _run_id: &str,
+    ) -> AppResult<Option<(u64, u64)>> {
+        Ok(None)
+    }
+    /// P2 D-P2-3 取消清场：删除该会话全部窄表审批行（未决/已决）、关闭 ask 文本通道、
+    /// 收口本地原生收件箱 open 请求（withdraw）；返回删除的窄表行数。默认 no-op。
+    async fn cancel_session_pending(&self, _session_id: Uuid) -> AppResult<u64> {
+        Ok(0)
+    }
     /// 等待项归属查询（Task 13 端点过滤）：None=等待项不存在；
     /// Some((tenant_id, owner_user_id, session_id))——跨租户/非属主一律按不存在
     /// 处理（4101），防枚举探测。
