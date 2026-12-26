@@ -395,6 +395,8 @@ impl AuthService {
                 &u,
             )
             .await?;
+            // P4 起 session_assignments 停写（表保留只读供回滚）——本 DELETE 保留
+            // 用于清理历史遗留行（无新写入依赖）
             exec(
                 &txn,
                 backend,

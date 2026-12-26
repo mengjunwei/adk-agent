@@ -87,10 +87,6 @@ pub(crate) struct RecoveryDeps {
     /// 一 TranscriptStore 实例；恢复 run 的行经 AgentService 内部 deps 落库，
     /// 不走本字段）。
     pub transcript: transcript::TranscriptStore,
-    /// cluster：assignment 转移（takeover）对齐 sticky 路由；None（solo）跳过。
-    /// 字段随 cluster feature 门控（cluster crate 为可选依赖）。
-    #[cfg(feature = "cluster")]
-    pub session_router: Option<Arc<cluster::SessionRouter>>,
 }
 
 /// EXHAUST sweep 依赖窄面（从 RecoveryDeps 携出——sweep 是纯观测面，不触
@@ -256,14 +252,9 @@ async fn resume_one(deps: &RecoveryDeps, claimed: adk_core::run_store::ClaimedRu
     {
         return; // 等待超限——claim 已由 hold_until_guard_release 收口 Cancelled（F-1）
     }
-    // assignment 转移（cluster）：sticky 路由对齐恢复节点（best-effort——失败不阻
-    // 续跑，事件经 bus 全节点可达；guard 由 resume 内 acquire 正式仲裁）
-    #[cfg(feature = "cluster")]
-    if let Some(router) = &deps.session_router
-        && let Err(e) = router.takeover(session_id).await
-    {
-        tracing::warn!(session = %session_id, error = %e, "attended 恢复 takeover 失败（继续本地续跑）");
-    }
+    // P4：sticky takeover 对齐面已随 SessionRouter 退役——assignment 行停写，
+    // 恢复续跑不依赖任何路由行（事件经 bus 全节点可达；guard 由 resume 内
+    // acquire 正式仲裁，M3 起 guard 面一并退役）。
     // team_id 读取（sessions PK 点查；行已删 = 会话被删，run 判死）
     let team_id = db_entities::sessions::Entity::find_by_id(session_id)
         .one(deps.db.conn())

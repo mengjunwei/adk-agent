@@ -14,8 +14,7 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use tokio::sync::watch;
 use util::{AppError, AppResult};
 
-use crate::discovery::Discovery;
-use crate::router::MembershipView;
+use crate::discovery::{Discovery, MembershipView};
 
 /// nodes.state：active（gossip Alive 对应值）。
 const STATE_ACTIVE: i16 = 2;
