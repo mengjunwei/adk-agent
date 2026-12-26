@@ -134,6 +134,13 @@ pub struct HaSection {
     /// 原生内核后台对账（approve wake 对账、EXHAUST 终态 sweep 与周期 GC）轮询周期（秒，默认 5；
     /// 避免 500ms 高频空转全量拉表）。
     pub native_kernel_reconcile_interval_secs: u64,
+    /// 原生终态 run 行（`adk_runs` 中 `queue = 'attended-native'` 且 state 为
+    /// completed/failed/cancelled）的保留期（秒，默认 7 天）。GC 只按本队列 +
+    /// 终态 + `updated_at_us` 过保留期显式分批删（`LIMIT 500` 循环到删完或达单轮
+    /// 上限），**绝不清 legacy `attended` 与 goal/subagent `tasks` 队列**——框架
+    /// `prune` 的 SQL 无 queue 过滤会误删，故绝不调用它。下限 3600（1 小时）：
+    /// 过短会误删仍在排障/回放窗口内的终态行。
+    pub native_kernel_finished_retain_secs: u64,
 }
 
 impl Default for HaSection {
@@ -150,6 +157,7 @@ impl Default for HaSection {
             native_agent_cache_max_entries: 256,
             native_steer_reclaim_secs: 30,
             native_kernel_reconcile_interval_secs: 5,
+            native_kernel_finished_retain_secs: 7 * 24 * 3600,
         }
     }
 }
@@ -206,6 +214,12 @@ impl HaSection {
             return Err(AppError::Invalid(
                 "[ha] native_kernel_reconcile_interval_secs 必须 ≥ 1".to_string(),
             ));
+        }
+        if self.native_kernel_finished_retain_secs < 3600 {
+            return Err(AppError::Invalid(format!(
+                "[ha] native_kernel_finished_retain_secs 必须 ≥ 3600（终态 run 行保留期下限 1 小时），实际 {}",
+                self.native_kernel_finished_retain_secs
+            )));
         }
         Ok(())
     }

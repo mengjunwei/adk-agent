@@ -988,6 +988,18 @@ impl NativeExecutor {
             }
         };
 
+        // A4：容量面板七桶分解（run 前请求前测量，整个 run 恒定快照——逐帧随
+        // `context_usage` 重复携带同一快照）。legacy `service::measure_breakdown`
+        // 同一装配入口（`context_breakdown::measure_for_attempt`），七桶口径单源。
+        // fail-open：测量失败/缺席逐桶记 0，绝不影响 run 主流程；线协议字段与格式不变。
+        let breakdown = crate::context_breakdown::measure_for_attempt(
+            self.deps.as_ref(),
+            &identity,
+            &content,
+            team_tools.as_ref(),
+        )
+        .await;
+
         let typed_user = match UserId::try_from(record.user_id.as_str()) {
             Ok(u) => u,
             Err(e) => return Ok(Self::fail_directive(e.to_string(), false, None)),
@@ -1092,7 +1104,8 @@ impl NativeExecutor {
         let mut interrupted = false;
         let mut interrupt_sent = false;
         let mut stream_err: Option<adk_core::AdkError> = None;
-        let mut confirmation_leak: Option<String> = None;
+        // P2 审批挂起：本 attempt 内所有 held 调用（同一轮可能多个）。
+        let mut held_requests: Vec<adk_core::ToolConfirmationRequest> = Vec::new();
         let mut final_text = String::new();
         let mut lease_lost = false;
         let mut session_deleted = false;
@@ -1147,11 +1160,11 @@ impl NativeExecutor {
                         lease_lost = true;
                         break;
                     }
-                    // P1 方案 A 运行期防呆：意外触发工具确认绝不 park 成 Waiting——立即停流并以 Failed 收口。
+                    // P2 真审批挂起：确认事件照常经 `plan` 产出 approval_requested 帧 +
+                    // APPROVAL_REQUESTED 行（翻译层既有口径），此处只登记 held 调用，
+                    // 流结束后统一写双视图审批面 + park 进 `Waiting(not_before=NULL)`。
                     if let Some(req) = &ev.actions.tool_confirmation {
-                        confirmation_leak =
-                            Some(format!("{}（fp={}）", req.tool_name, req.fingerprint()));
-                        break;
+                        held_requests.push(req.clone());
                     }
                     if ev.llm_response.interrupted {
                         interrupted = true;
@@ -1168,7 +1181,13 @@ impl NativeExecutor {
                             .collect::<Vec<_>>()
                             .join("");
                     }
-                    for o in plan(&ev, &input.run_id, &mut deltas, spec.context_window, None) {
+                    for o in plan(
+                        &ev,
+                        &input.run_id,
+                        &mut deltas,
+                        spec.context_window,
+                        Some(&breakdown),
+                    ) {
                         if let Some(row) = o.row
                             && let Err(e) = self.append_transcript_locked(session_id, row).await
                         {
@@ -1225,35 +1244,24 @@ impl NativeExecutor {
             return Ok(directive_value(json!({ "kind": "cancelled" })));
         }
 
-        if let Some(what) = confirmation_leak {
-            let msg = format!(
-                "非免确认会话漏入 native：工具 {what} 触发人工确认（P1 灰度仅开放免确认会话）"
-            );
-            tracing::warn!(
-                session_id = %session_id,
-                durable_run_id = %record.run_id,
-                detail = %what,
-                "非免确认会话漏入 native：拒绝静默 park，显式 Failed 收口"
-            );
-            // High-1 顺带清 M-5 防呆残留：`record_held_call` 已写进框架 `adk_approval_pending` 的
-            // pending 行在本 run 直接判 Failed 后永不消费——收口前按 session scope 精确删除。
-            if let Err(e) = self.stores.steer.delete_approval_pending(session_id).await {
-                tracing::warn!(session_id = %session_id, error = %e, "confirmation_leak 清理框架 approval pending 失败");
-            }
-            let mut envelope = ErrorEnvelope::from(&AppError::Invalid(msg.clone()));
-            envelope.trace_id = input.trace_id.clone();
-            self.queue_terminal_for_run(
-                &record.run_id,
-                epoch,
-                EventKind::RUN_ERROR,
-                &input.run_id,
-                wire::SseEvent::RunError {
-                    run_id: input.run_id.clone(),
-                    envelope,
-                },
-                Some(msg.clone()),
-            );
-            return Ok(Self::fail_directive(msg, false, None));
+        // P2 真审批挂起（替换 P1 `confirmation_leak` 运行期防呆）：held 调用登记进
+        // 框架 SQL `ApprovalStore` + 业务窄表 `approval_pending`（前端审批卡数据源），
+        // 然后 park 进 `Waiting(not_before=NULL)` + `AwaitingApproval` checkpoint
+        // （fingerprints 精确）；`on_finish` 发 legacy 同形 Held 挂起帧
+        // `RunInterrupted{reason: RUN_HELD_REASON}`，前端据此关流弹卡。
+        if !held_requests.is_empty() {
+            return self
+                .park_for_approval(
+                    record,
+                    epoch,
+                    &input,
+                    &invocation_id,
+                    session_id,
+                    tenant_id,
+                    owner_user_id,
+                    &held_requests,
+                )
+                .await;
         }
 
         if let Some(e) = stream_err {
@@ -1314,6 +1322,109 @@ impl NativeExecutor {
             "durable_run_id": record.run_id,
             "text": final_text,
         }))
+    }
+
+    /// P2 审批挂起（park）：held 调用 → 双视图审批面登记 → `park` 指令（外层唯一一次
+    /// `finish` 由 `SliceRunStore` 翻译为 `set_checkpoint(AwaitingApproval)` + `wait(None)`）。
+    ///
+    /// 双视图登记（缺任一都会断链）：
+    /// - **框架 SQL `ApprovalStore`**（`adk_approval_pending`，fingerprint 键控）：
+    ///   `record_pending` 幂等；`call_id ↔ fingerprint` 映射由 `request` 列携带的
+    ///   `function_call_id` 反查（`NativeControlPlane::approve_by_call`），不同工具/
+    ///   不同参数指纹天然不同，同批次多调用绝不串卡。
+    /// - **业务窄表 `approval_pending`**（`function_call_id` 键控）：前端 `GET
+    ///   /api/sessions/{id}/approvals` 卡片列表与 REST 回填寻址的事实源（字段齐：
+    ///   callId / requestId / session_id / run_id / tool / preview / created_at）。
+    ///
+    /// 失败口径：登记失败即不上抛 park（避免「已停靠但无卡片」的死锁）——按
+    /// fail-closed 返回失败指令，run 显式 Failed + `RunError`（与 P1 防呆同形收口）。
+    #[allow(clippy::too_many_arguments)]
+    async fn park_for_approval(
+        &self,
+        record: &RunRecord,
+        epoch: u64,
+        input: &RunInput,
+        invocation_id: &str,
+        session_id: Uuid,
+        tenant_id: Uuid,
+        owner_user_id: Uuid,
+        held: &[adk_core::ToolConfirmationRequest],
+    ) -> Result<Value, String> {
+        let scope = adk_core::ApprovalScope::new(
+            tenant_id.to_string(),
+            owner_user_id.to_string(),
+            session_id.to_string(),
+        );
+        let mut fingerprints: Vec<String> = Vec::with_capacity(held.len());
+        for req in held {
+            let fingerprint = req.fingerprint();
+            // ① 框架 SQL ApprovalStore（governed 恢复扫描 / take_approval 的事实源）。
+            if let Err(e) = self.stores.approvals.record_pending(&scope, req).await {
+                let msg = format!(
+                    "审批挂起登记失败（框架 approval store）：工具 {} {e}",
+                    req.tool_name
+                );
+                tracing::warn!(session_id = %session_id, error = %e, "park 前登记框架审批 pending 失败");
+                self.queue_terminal_for_run(
+                    &record.run_id,
+                    epoch,
+                    EventKind::RUN_ERROR,
+                    &input.run_id,
+                    sse_of_error(
+                        &adk_core::AdkError::new(
+                            adk_core::ErrorComponent::Server,
+                            adk_core::ErrorCategory::Internal,
+                            "native.approval.record_failed",
+                            msg.clone(),
+                        ),
+                        &input.run_id,
+                        &input.trace_id,
+                    ),
+                    Some(msg.clone()),
+                );
+                return Ok(Self::fail_directive(msg, false, None));
+            }
+            // ② 业务窄表（前端卡片 + REST 回填寻址）。缺席（未装配审批域）不阻断 park
+            // ——卡片列表空但 run 正常停靠，REST 双寻址仍可经 `call_id` 反查 fingerprint 回填。
+            if let Some(store) = self.deps.approvals.as_ref() {
+                let call_id = req
+                    .function_call_id
+                    .clone()
+                    .unwrap_or_else(|| format!("anon-{fingerprint}"));
+                let pending = tools::ApprovalRequest {
+                    request_id: Uuid::now_v7(),
+                    tenant_id,
+                    session_id,
+                    owner_user_id,
+                    run_id: input.run_id.clone(),
+                    function_call_id: call_id.clone(),
+                    tool: req.tool_name.clone(),
+                    preview: serde_json::to_string(&req.args).unwrap_or_default(),
+                    created_at: chrono::Utc::now(),
+                };
+                if let Err(e) = store.record_pending(pending).await {
+                    // 窄表写失败不阻断 park（框架面已在，REST 回填仍可闭环）：留痕。
+                    tracing::warn!(
+                        session_id = %session_id,
+                        call_id = %call_id,
+                        error = %e,
+                        "审批窄表卡片投影失败（框架面已在，REST 回填仍可闭环）"
+                    );
+                }
+            }
+            fingerprints.push(fingerprint);
+        }
+        tracing::info!(
+            session_id = %session_id,
+            durable_run_id = %record.run_id,
+            held = fingerprints.len(),
+            "native 审批挂起：park 进 Waiting 等待用户回填"
+        );
+        Ok(super::stores::park_directive_payload_with_invocation(
+            session_id.to_string(),
+            Some(invocation_id.to_string()),
+            fingerprints,
+        ))
     }
 
     /// board 首轮注入（parity 对齐 `service.rs:344-361`：digest + drain_pending；仅在真正发送

@@ -895,27 +895,13 @@ impl AgentService {
         user_turn: &adk_core::Content,
         team_tools: &std::sync::Arc<crate::deps::TeamTools>,
     ) -> Vec<wire::dto::ContextBreakdownItem> {
-        let snapshot = self.deps().sessions.get_for_identity(identity).await.ok();
-        let state_view = snapshot
-            .as_ref()
-            .map(|s| adk_session::State::all(s.state()));
-        let history_events = snapshot
-            .as_ref()
-            .map(|s| s.events().all())
-            .unwrap_or_default();
-        crate::context_breakdown::measure(crate::context_breakdown::BreakdownInputs {
-            base_instruction: crate::prompts::assemble_base_instruction(
-                self.deps().subagent.get().is_some(),
-            ),
-            skill_prompt_chars: team_tools.skill_prompt_chars,
-            tools: team_tools.toolset.clone(),
-            app_name: identity.app_name.as_ref().to_string(),
-            user_id: identity.user_id.as_ref().to_string(),
-            session_id: identity.session_id.as_ref().to_string(),
-            state_view,
-            history_events,
-            user_turn: user_turn.clone(),
-        })
+        // 统一装配入口（A4 同源防漂移）：native 执行器走同一函数，七桶口径单源。
+        crate::context_breakdown::measure_for_attempt(
+            self.deps(),
+            identity,
+            user_turn,
+            team_tools.as_ref(),
+        )
         .await
     }
 

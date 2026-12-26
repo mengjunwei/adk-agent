@@ -34,6 +34,10 @@ use crate::identity::identity_of;
 use crate::translate::{row_lifecycle, sse_of_error};
 use transcript::EventKind;
 
+/// A3 单轮 `adk_runs` 终态行 GC 的最大批次数（每批 500 行 → 单轮上限 10000 行），
+/// 防单轮长时间占用连接；余量由下一轮 reconcile 继续。
+const GC_FINISHED_RUNS_MAX_ROUNDS: usize = 20;
+
 #[derive(Clone)]
 pub(crate) struct PendingTerminal {
     pub epoch: u64,
@@ -41,6 +45,12 @@ pub(crate) struct PendingTerminal {
     pub sse: wire::SseEvent,
 }
 
+/// 该 `biz_run_id` 是否已有**真终态**行（RUN_FINISHED / RUN_ERROR / 非挂起 RUN_INTERRUPTED）。
+///
+/// P2 关键修正：审批挂起（park）也落一条 `RUN_INTERRUPTED`（reason = `RUN_HELD_REASON`），
+/// 但那**不是终态**——同一 durable run 唤醒续跑后还要落真 `RunFinished`。若把挂起行
+/// 当终态行，恢复轮的 `RunFinished` 会被本预查 + 终态标记双重吞掉（审批闭环断链）。
+/// 故此处显式忽略 `RUN_INTERRUPTED` 且 `text == RUN_HELD_REASON` 的挂起行。
 async fn terminal_lifecycle_row_exists(
     db: &db_core::Database,
     session_id: Uuid,
@@ -58,6 +68,10 @@ async fn terminal_lifecycle_row_exists(
         .await
         .map_err(|e| AppError::Database(format!("session_events 终态行查询失败：{e}")))?;
     Ok(rows.iter().any(|m| {
+        if m.kind == EventKind::RUN_INTERRUPTED && m.text.as_deref() == Some(wire::RUN_HELD_REASON)
+        {
+            return false; // 审批挂起行：非终态，不得拦后续真终态
+        }
         m.meta
             .as_ref()
             .and_then(|meta| meta.get("runId").and_then(Value::as_str))
@@ -118,6 +132,8 @@ pub(crate) async fn session_row_exists(
 /// 完成 SQL 尚差 ~2ms 提交」造成收到终态帧即查 `run_status`/`use_native` 读到假忙，读取端在见到未完结
 /// 标记时做最多 300ms（5ms 步长）的有界宽限轮询：标记完成立即报空闲，超时仍开则保守报未完结。
 #[allow(clippy::too_many_arguments)] // 终态发射上下文参数面
+/// 真终态唯一发射口（`on_finish`、取消补发与 EXHAUST sweep 共用）：标记键按
+/// `biz_run_id` 单次（一个 run 只有一个真终态）。
 pub(crate) async fn emit_terminal_once(
     deps: &AgentDeps,
     stores: &NativeStores,
@@ -129,7 +145,63 @@ pub(crate) async fn emit_terminal_once(
     row: transcript::NewSessionEvent,
     sse: wire::SseEvent,
 ) -> bool {
-    let key = format!("native-terminal:{queue}:{biz_run_id}");
+    emit_marked_once(
+        deps,
+        stores,
+        frames,
+        session_id,
+        tenant_id,
+        biz_run_id,
+        format!("native-terminal:{queue}:{biz_run_id}"),
+        row,
+        sse,
+    )
+    .await
+}
+
+/// 审批挂起（park）信号发射口（P2）：**不是终态**——标记键带 `lease_epoch`（同一
+/// durable run 每次 park 一个独立键），绝不占用 `native-terminal:{queue}:{biz_run_id}`
+/// 真终态标记，唤醒续跑后的 `RunFinished` 照常发射。挂起帧与 legacy 同形：
+/// `RunInterrupted { reason: RUN_HELD_REASON }`（前端据此保持审批卡、关流回 idle）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn emit_held_once(
+    deps: &AgentDeps,
+    stores: &NativeStores,
+    frames: &dyn SessionFrameBus,
+    queue: &str,
+    session_id: Uuid,
+    tenant_id: Uuid,
+    biz_run_id: &str,
+    epoch: u64,
+    row: transcript::NewSessionEvent,
+    sse: wire::SseEvent,
+) -> bool {
+    emit_marked_once(
+        deps,
+        stores,
+        frames,
+        session_id,
+        tenant_id,
+        biz_run_id,
+        format!("native-held:{queue}:{biz_run_id}:{epoch}"),
+        row,
+        sse,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // 终态发射上下文参数面
+async fn emit_marked_once(
+    deps: &AgentDeps,
+    stores: &NativeStores,
+    frames: &dyn SessionFrameBus,
+    session_id: Uuid,
+    tenant_id: Uuid,
+    biz_run_id: &str,
+    key: String,
+    row: transcript::NewSessionEvent,
+    sse: wire::SseEvent,
+) -> bool {
     match stores.steer.has_terminal_marker(&key).await {
         Ok(true) => return false,
         Ok(false) => {}
@@ -192,7 +264,18 @@ pub(crate) async fn emit_terminal_once(
         tracing::warn!(session_id = %session_id, error = ?e, "终态帧 bus 发布失败（transcript 行已落可回放）");
     }
     if let Err(e) = stores.steer.complete_terminal_marker(&key).await {
-        tracing::warn!(session_id = %session_id, error = %e, "终态完成标记落库失败");
+        // 未完成标记会把 `session_pending_terminal_biz` 的分支 A（`completed_at_us IS
+        // NULL` 且 120s 内）长期挂成「未完结」——`run_status`/`use_native`/`submit` 全部
+        // 误报忙，P1 硬删回滚用例的 `run_status 不永久卡 unfinished` 在此稳定超时
+        // （本机 10~37% 复现）。此时 transcript 行已落、`terminal_lifecycle_row_exists`
+        // 预查已能防重复发射，故释放标记是安全的自愈口径：标记收敛为「已完成或不存在」，
+        // 绝不留「已抢占未完成」的悬挂态。
+        tracing::warn!(
+            session_id = %session_id,
+            error = %e,
+            "终态完成标记落库失败，释放标记自愈（防未完结标记卡住 run_status）"
+        );
+        let _ = stores.steer.release_terminal_marker(&key).await;
     }
     true
 }
@@ -332,18 +415,37 @@ impl WorkerHooks for NativeWorkerHooks {
             .remove_if(&run.run_id, |_, v| v.epoch == run.lease_epoch)
             .map(|(_, v)| v);
         if let Some((row, sse)) = synthesize_terminal_from_state(run, &biz_run_id, candidate) {
-            emit_terminal_once(
-                &self.deps,
-                &self.stores,
-                self.frames.as_ref(),
-                &run.queue,
-                session_id,
-                tenant_id,
-                &biz_run_id,
-                row,
-                sse,
-            )
-            .await;
+            if run.state == RunState::Waiting {
+                // P2 审批挂起：发 Held 挂起信号（`RunInterrupted{reason:RUN_HELD_REASON}`，
+                // legacy 同形——前端保持审批卡并关流回 idle），但**不是终态**：用带
+                // `lease_epoch` 的独立标记键，唤醒续跑后的真 `RunFinished` 不被吞。
+                emit_held_once(
+                    &self.deps,
+                    &self.stores,
+                    self.frames.as_ref(),
+                    &run.queue,
+                    session_id,
+                    tenant_id,
+                    &biz_run_id,
+                    run.lease_epoch,
+                    row,
+                    sse,
+                )
+                .await;
+            } else {
+                emit_terminal_once(
+                    &self.deps,
+                    &self.stores,
+                    self.frames.as_ref(),
+                    &run.queue,
+                    session_id,
+                    tenant_id,
+                    &biz_run_id,
+                    row,
+                    sse,
+                )
+                .await;
+            }
         }
     }
 
@@ -1103,6 +1205,180 @@ impl NativeControlPlane {
         Ok(())
     }
 
+    /// A2 批删桥（`delete_tenant` / `delete_account` 的 raw SQL 批量 `DELETE FROM sessions`
+    /// ——绕过 `SessionService::purge`，须显式接桥否则 native 派生表留孤儿行）：
+    /// 事务**开始前**对每个待删会话执行单会话 `before` 语义（取消 native 非终态 run +
+    /// 本地 `heartbeat_now`，不做不可逆物理删——业务事务仍可能回滚）。
+    /// 任一会话取消失败即上抛中止整批删除（业务表一行未删、可安全重试）。
+    /// 语义与单会话 `hard_delete_session_cleanup` 完全同源（逐会话复用，绝不另写一套）。
+    pub async fn hard_delete_sessions_cleanup(&self, sessions: &[(Uuid, Uuid)]) -> AppResult<()> {
+        for (tenant_id, session_id) in sessions {
+            self.hard_delete_session_cleanup(*tenant_id, *session_id)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// A2 批删桥：事务**提交后**（会话行已物理删除）对每个已删会话执行单会话 `after`
+    /// 语义（幂等二扫取消 + `mark_terminal_skipped` 防迟到 `on_finish` + 物理清
+    /// `adk_native_steer_inbox` / 框架 `adk_approval_pending` / `adk_approval_decisions`）。
+    /// 逐会话尽力而为：单会话失败不影响其余会话清理，最后把失败清单上抛由调用方记告警
+    ///（不回滚已提交的业务删除，残留行由 GC / 对账兜底）。
+    pub async fn post_hard_delete_sessions_cleanup(
+        &self,
+        sessions: &[(Uuid, Uuid)],
+    ) -> AppResult<()> {
+        let mut failures: Vec<String> = Vec::new();
+        for (tenant_id, session_id) in sessions {
+            if let Err(e) = self
+                .post_hard_delete_session_cleanup(*tenant_id, *session_id)
+                .await
+            {
+                // AppError 的 Display 对 Database/Internal 脱敏——此处失败清单只作
+                // 告警面（不透给客户端），细节由 warn 日志的 `error = %e` 留痕。
+                failures.push(format!("{session_id}: {e}"));
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(AppError::Database(format!(
+                "{} 个会话的 native 派生行清理失败：{}",
+                failures.len(),
+                failures.join("; ")
+            )))
+        }
+    }
+
+    /// A3：本队列终态 run 行按保留期分批 GC（显式 `queue` 过滤）。
+    ///
+    /// **绝不调用框架 `.prune()`**——其 SQL 无 queue 过滤，会误删 legacy `attended`
+    /// 与 goal/subagent `tasks` 队列的行（蓝图 §2.3 R-2）。只删 `queue = self.queue`
+    /// 且 `state IN ('completed','failed','cancelled')` 且 `updated_at_us` 早于
+    /// `config.finished_retain`（默认 7 天）的行，每批 `LIMIT 500` 循环到删完或达
+    /// 单轮上限（余量留待下轮 reconcile）。native 关闭时零动作（reconcile 循环本身
+    /// 也只在 native 装配后才启动）。返回本轮删除行数。
+    pub async fn gc_finished_runs(&self) -> AppResult<u64> {
+        if !self.config.enabled {
+            return Ok(0);
+        }
+        let retain_us = i64::try_from(self.config.finished_retain.as_micros())
+            .unwrap_or(i64::MAX)
+            .max(0);
+        let cutoff = chrono::Utc::now()
+            .timestamp_micros()
+            .saturating_sub(retain_us);
+        self.stores
+            .steer
+            .gc_finished_runs(&self.config.queue, cutoff, GC_FINISHED_RUNS_MAX_ROUNDS)
+            .await
+    }
+
+    /// P2：按前端寻址键（`function_call_id`）回填审批决定——**native 审批分流主入口**。
+    ///
+    /// `call_id ↔ (session_id, fingerprint)` 映射（任务要求）：框架 `ApprovalStore` 的
+    /// pending 行按 fingerprint 键控、但 `ToolConfirmationRequest.function_call_id` 随
+    /// `request` 列一并存——故 `pending(scope)` 按 `function_call_id` 精确反查即得该调用
+    /// 自己的 fingerprint（不同工具 / 不同参数指纹天然不同，绝不串卡）。
+    ///
+    /// 双视图写（与 legacy 双视图联动桥同构，两处各按各的消费面闭环）：
+    /// ① 框架 SQL `ApprovalStore::decide`（清 pending + 写 decision）——恢复扫描门槛
+    ///    `has_decision` 转真阳性命中、governed 路径 `take_approval` 单次消费；
+    /// ② 业务窄表 `decide_by_call`（`decision_json` CAS 单次写）——`ask_user` 等工具内
+    ///    确认经 `hold_or_take_decision` 的 `take_decision` 消费文本/理由，卡片随
+    ///    `inbox_by_session`（只列 `DecisionJson IS NULL`）立即消失，绝不留幽灵卡。
+    /// ③ `wake` 停靠 run（H-2 语义：只 wake checkpoint 含该指纹的 Waiting 行）。
+    ///
+    /// 幂等/防重放：`pending` 前置检查（指纹不在 pending = 已决/已消费）→ 返回
+    /// `Ok(false)`，**绝不重建 decision 行**（H-2 核心）。返回 `false` 时调用方回落
+    /// legacy 双寻址路径（历史 legacy 会话零改动）。
+    pub async fn approve_by_call(
+        &self,
+        tenant_id: Uuid,
+        owner_user_id: Uuid,
+        session_id: Uuid,
+        call_id: &str,
+        decision: &tools::ApprovalDecision,
+    ) -> AppResult<bool> {
+        let scope = ApprovalScope::new(
+            tenant_id.to_string(),
+            owner_user_id.to_string(),
+            session_id.to_string(),
+        );
+        // ① call_id → fingerprint 精确反查（native 审批面在场判据）。
+        let pending = self
+            .stores
+            .approvals
+            .pending(&scope)
+            .await
+            .map_err(|e| adk_to_app(&e))?;
+        let Some(entry) = pending
+            .iter()
+            .find(|p| p.request.function_call_id.as_deref() == Some(call_id))
+        else {
+            return Ok(false); // 不在 native 审批面（legacy 会话 / 已消费 / 已决）
+        };
+        let fingerprint = entry.fingerprint.clone();
+        // ② 窄决定 → 框架 ToolApproval（answer 文本 / Deny reason 经 message 承载，
+        //    与 approval 域 `tool_approval_of` 同一映射口径——模型可见）。
+        let tool_approval = match decision {
+            tools::ApprovalDecision::Approve { answer } => {
+                let mut a = ToolApproval::approve();
+                if let Some(text) = answer {
+                    a = a.with_message(text.clone());
+                }
+                a
+            }
+            tools::ApprovalDecision::Deny { reason } => {
+                ToolApproval::deny().with_message(reason.clone())
+            }
+        };
+        // ③ 框架面：decide + wake（H-2 幂等；pending 前置检查保证不重建 decision）。
+        let applied = self.approve(&scope, &fingerprint, tool_approval).await?;
+        if !applied {
+            return Ok(false);
+        }
+        // ④ 业务窄面：写 decision_json（CAS 单次；已决返回 false 幂等）+ 卡片从
+        //    `inbox_by_session` 消失（只列未决行）。失败仅告警不回滚框架面决定——
+        //    框架面是执行事实源，窄面残留行由 resume 消费 / GC 兜底。
+        if let Some(store) = self.deps.approvals.as_ref()
+            && let Err(e) = store.decide_by_call(call_id, decision.clone()).await
+        {
+            tracing::warn!(
+                session_id = %session_id,
+                call_id = %call_id,
+                error = %e,
+                "native 审批窄表回填失败（框架决定已落，残留行由 resume 消费兜底）"
+            );
+        }
+        Ok(true)
+    }
+
+    /// P2：审批恢复（前端 approve 后的空文本 `POST /run`）目标解析。
+    ///
+    /// 返回该会话当前 native 非终态 run（Queued/Running/Waiting）——前端 resume 链
+    /// 不新建 run（同 `concurrency_key` 会被 `OnConflict::Reject` 拒），而是挂回这条
+    /// durable run 的 SSE 流；`Waiting` 且已有决定时补 `wake`（approve 端点 wake 失败
+    /// 的兜底收敛，H-2 对账同语义、幂等）。
+    pub async fn resume_target(
+        &self,
+        tenant_id: Uuid,
+        session_id: Uuid,
+    ) -> AppResult<Option<NativeRunStatus>> {
+        let st = self.run_status(tenant_id, session_id).await?;
+        if !st.has_active_row {
+            return Ok(None);
+        }
+        // 停靠且尚未唤醒：有决定才补 wake（无决定时保持停靠，绝不空转一轮）。
+        if matches!(st.state, Some(RunState::Waiting))
+            && let Ok(n) = self.reconcile_approved_waits().await
+            && n > 0
+        {
+            tracing::debug!(session_id = %session_id, woken = n, "审批恢复：补 wake 停靠 run");
+        }
+        Ok(Some(st))
+    }
+
     pub async fn steer(
         &self,
         tenant_id: Uuid,
@@ -1178,6 +1454,18 @@ pub fn spawn_native_reconcile_loop(
                             .await
                         {
                             tracing::debug!(error = %e, "native 标记/steer 表周期 GC 失败下小时重试");
+                        }
+                        // A3：本队列（`attended-native`）终态 run 行按保留期分批 GC
+                        // ——显式 queue 过滤，绝不调用框架无 queue 过滤的 `.prune()`，
+                        // 也绝不碰 legacy `attended` / goal `tasks` 队列。
+                        match control.gc_finished_runs().await {
+                            Ok(n) if n > 0 => {
+                                tracing::debug!(deleted = n, "native 终态 run 行周期 GC 完成")
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                tracing::debug!(error = %e, "native 终态 run 行 GC 失败下小时重试")
+                            }
                         }
                         last_gc = tokio::time::Instant::now();
                     }

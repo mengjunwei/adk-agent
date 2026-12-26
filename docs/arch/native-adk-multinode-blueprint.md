@@ -278,7 +278,7 @@
      - **已落地预压缩 `precompact_if_needed`**：在首 attempt（非 `lease_resume`/`AwaitingApproval`）且 user turn 写入前调用，与 `service.rs:210-233` 同一函数同一触发点；崩溃恢复 attempt 不重跑摘要（测试 `parity_precompact_runs_initial_attempt_only_not_on_crash_recovery`）。
      - **已落地 board drain**：`inject_board_once` 按 `service.rs:344-361` 的 digest + `drain_pending` 合并到实际发送用户 turn 的分支（首跑或入队后用户行未落库窗；已有用户行的恢复轮不重 drain）。测试 `parity_board_pending_drained_once_into_user_turn`。
      - **已落地 `user_turn_persisted`（M-P1-5 二次加固）**：恢复判据按 checkpoint `invocation_id` 匹配非 steer user 事件（零跨节点时钟比较，steer user 行不掩盖首条未落），并扩展 `user_turn_already_persisted`：任何 `attempt > 1` 统一做入队基线 `base_event_count`（入队时写进 `NewRun.input` 顶层 JSON，旧行缺省 0）之后最后一条非 steer user 文本与本次 input 文本的**去空白精确相等**比对（复审 #1 删掉 `contains` 并排除上一轮残留同文本/子串误判，含 checkpoint 仍为 `Graph`/`None` 窗口），命中则发空 user turn 并由 `FencedSessionService` 跳过落库；`precompact` 同样限 `attempt <= 1` 首跑。确定性故障注入测试 `mp1_5_crash_between_user_persist_and_session_checkpoint_no_duplicate_user` 锁定。
-     - **剩余小项（留 P2 前评估）**：容量面板七桶分解 `measure_breakdown` 暂传 `None`（`context_usage` 仍发，仅 `breakdown` 字段为空数组——前端既有契约允许空数组）；goal/subagent `tasks` 队列自身的 `InMemoryActionLedger`（`server-core/src/lib.rs` goal 装配处）未在 P1 顺手改（attended 原生执行已全程用 SQL `ActionLedger`）。
+     - **剩余小项（留 P2 前评估）**：容量面板七桶分解 `measure_breakdown` 暂传 `None`（`context_usage` 仍发，仅 `breakdown` 字段为空数组——前端既有契约允许空数组）；goal/subagent `tasks` 队列自身的 `InMemoryActionLedger`（`server-core/src/lib.rs` goal 装配处）未在 P1 顺手改（attended 原生执行已全程用 SQL `ActionLedger`）。**P2 进展**：七桶 breakdown 已在 P2 补齐（见「P2 落地记录」A.4）；`tasks` 队列的 `InMemoryActionLedger` 仍未改，留 P3/P4 评估。
   5. **P1 评审返工批落地记录（High-1、M-P1-1/2/5、M-P1-3①②）与明确留项归属**：
      - **High-1（会话硬删）已闭环**：
        - `ensure_session` 彻底去掉 `svc.create` 分支（纯 `get_for_identity`）；worker 端遇 `NotFound` 直接返回 `cancelled` directive 收口 `Cancelled`——不重建 `sessions` 行、不写会话事件、不重试、不烧模型。HTTP `POST /run` 会话存在与归属校验仍在 `submit`/`enqueue_native_run_inner`（`get_for_identity`）保证。
@@ -299,7 +299,7 @@
 - 回退方式：灰度白名单/hash 调回 0 → 新 run 全回 legacy `attended`；`attended-native` 存量由保留的原生 worker（排空模式）跑完或显式 cancel；`native_kernel_enabled=false` 且存量排空后可下线原生 worker。
 - 人日估算：**8–11 人日**（http-api/inner 接线与测试 3d；装配 parity（附件/board/压缩/breakdown）2–3d；WSL 3 节点 PG+Redis 多进程真验与崩溃注入 2–3d；review 与灰度脚本 1–2d）。
 
-### P2 — 共享 SQL ApprovalStore 审批 + wake 生产闭环
+### P2 — 共享 SQL ApprovalStore 审批 + wake 生产闭环（已完成，本批交付，见下方「P2 落地记录」）
 
 - 工作内容：
   1. 将原生 `RunConfig.approval_store`（本切片已用 SQL `ApprovalStore`）与生产业务审批卡片/收件箱统一：
@@ -314,7 +314,49 @@
 - 灰度/回退：审批恢复接口按会话灰度开关分流；回退前必须先把 `Waiting` 的原生 run 显式 `wake` 或直接 `request_cancel` 收口并让用户重发，**不能让 legacy 窄桥接管 SQL ApprovalStore 的未决指纹**（两套 store 键不同：窄表 `function_call_id` vs 宽表 `(scope, fingerprint)`）。因此回退单元是「在途挂起 run 清单全部清零或取消」，写进灰度脚本硬检查。
 - 人日估算：**6–8 人日**（前端 resume/关流交互核对与兼容桥 2d；SQL ApprovalStore 与卡片列表统一 2d；跨节点 approve/reject/多 pending/重复决定测试与 WSL 真验 2–3d）。
 
+#### P2 落地记录（已完成；提交 `4cae54e` / `6ffe680` / `1a6c16d` / `e739954` / `a099bf4`）
+
+> 独立评审 PASS（`D:\worker-targets\native-p2-independent-review.md`，0 Blocking/High/Medium；Low×4 + 观察×2）。
+
+**A. 前置硬任务（P1 移交）**
+
+1. **启动迁移 PG 全局锁**：`db_migration::migrate` 在 PG 后端用**会话级 `pg_advisory_lock`**（`crates/db-migration/src/lock.rs`；专用物理连接 + `close_on_drop` RAII；锁键 `729_417_365_777`，与框架迁移锁族不同键空间）包裹 `Migrator::up`，成功/失败都显式解锁；SQLite/MySQL 分支零动作。**不用 `pg_advisory_xact_lock` + 外层事务**：`Migrator::up` 逐迁移 `db.begin()`（`sea-orm-migration-2.0.4/src/migrator/exec.rs:271`）会另起连接/事务，外层事务锁不住全部迁移语句；会话级锁是数据库级互斥键，「先取同键锁再迁移」即整体串行。
+2. **批删路径接 native 派生行物理清理**：`delete_tenant` / `delete_account` 的 raw SQL 批量 `DELETE FROM sessions` 绕过 `SessionService::purge`、不触发 `SessionPurgeListener`。共享层新增 `db_core::SessionBatchPurgeListener`（L1，零新增依赖边）+ 两处批删前后钩子（`before` 失败中止整批、业务零删除可重试；`after` 仅告警不回滚已提交删除）；server-core 在 native 开启时注入 `NativePurgeBridge`（复用 P1 单会话清理语义逐会话执行），关闭时置 None 行为同 main。
+3. **`adk_runs` 终态行按 queue 显式过滤分批 GC**：`SteerInboxStore::gc_finished_runs` 用主键子查询 `DELETE FROM adk_runs WHERE seq IN (SELECT seq FROM adk_runs WHERE queue = $1 AND state IN ('completed','failed','cancelled') AND updated_at_us < $2 LIMIT 500)` 循环到删完或达单轮上限（`GC_FINISHED_RUNS_MAX_ROUNDS = 20`，单轮 ≤ 10000 行）。只清 `queue = attended-native` 且终态且过保留期的行，**绝不碰 legacy `attended` 与 goal/subagent `tasks`，绝不调用框架无 queue 过滤的 `.prune()`**。配置 `[ha] native_kernel_finished_retain_secs`（默认 7 天 = `7*24*3600`，`validate` 下限 3600；`NativeKernelConfig.finished_retain` 再 `.max(3600)` 双保险）；接入 reconcile 每小时 GC 段；`!config.enabled` 零动作。
+4. **`context_usage` 七桶 breakdown 补齐**：`context_breakdown::measure_for_attempt` 作为统一装配入口，legacy `service::measure_breakdown` 改为委托、native 执行器同源调用并把 `Some(&breakdown)` 传进 `plan(...)`（原传 `None` → 空数组）。线协议字段与格式不变（`ContextBreakdownItem{source, chars}` / `ContextUsage{used, window, breakdown}`）。
+
+**B. 审批闭环（P2 主体；wire 协议与前端代码零改动，`PROTOCOL_VERSION` 保持 8）**
+
+- **准入放开**：`admission.rs` `native_policy_allows_no_confirm`（只放 `auto_approve`）→ `native_policy_supports_approvals`（`auto_approve` / `ask_when_needed` / `always_confirm` 三档全支持）；`session_admits_native_policy` 去掉 P1「排除启用 Ask 规则」收窄（工具侧 Ask 挂起由原生 park 承接）。默认 `native_kernel_enabled=false` / `rollout_percent=0` 不变；DB 读失败仍 fail-closed 留 legacy。
+- **挂起（park）双视图投影**（`executor.rs::park_for_approval`，替换 P1 `confirmation_leak` 防呆）：泵流收集 `actions.tool_confirmation`（不再 break + 报 Failed）→ ① 框架 SQL `ApprovalStore::record_pending`（`adk_approval_pending`，fingerprint 键控）；② 业务窄表 `approval_pending`（`request_id/tenant_id/session_id/owner_user_id/run_id=biz/tool/preview/created_at` 字段齐，与前端 `GET /api/sessions/{id}/approvals` 卡片对得上）；③ park 进 `Waiting(not_before=NULL)` + `AwaitingApproval` checkpoint（fingerprints 精确）；④ `on_finish(Waiting)` 经 `emit_held_once` 发 legacy 同形 Held 帧 `RunInterrupted{reason: RUN_HELD_REASON}` + 同名落行。
+  - 配套修正：`terminal_lifecycle_row_exists` 忽略 `RUN_HELD_REASON` 挂起行；挂起用带 `lease_epoch` 的独立标记键 `native-held:{queue}:{biz}:{epoch}`（不吞唤醒后的真 `RunFinished`）；`emit_marked_once` 在 `complete_terminal_marker` 失败时释放标记自愈（不留「已抢占未完成」悬挂态卡住 `run_status`）。
+  - `call_id ↔ (session_id, fingerprint)` 映射：`pending(scope)` 按 `request.function_call_id` 精确反查（不同工具/不同参数指纹天然不同，绝不串卡）。
+- **HTTP 审批分流**：`POST /api/runs/{run_id}/approve`（含 `?scope=invocation` 批量）与 `POST /api/ask-answer` 在既有 `resolve_pending`（`can_write` 同源 RBAC/归属）之后按 `use_native_session` 分流 → `NativeControlPlane::approve_by_call`（框架 `decide` + 精确 `wake` + 窄表 `decide_by_call` 卡片消失 + H-2 pending 前置检查防重放；重复 approve 4101/`Ok(false)` 绝不重建 decision）；查无即回落 legacy 双寻址路径（历史 legacy 会话一行不动）。`remember`（standing 规则 / `rememberTokens` 词前缀复核）与 `ApprovalResolved` SSE/落行与 legacy 同源。deny 走 `ToolApproval::deny().with_message(reason)`：恢复轮工具 0 执行、模型收到拒绝文本、run 正常收尾。
+- **恢复与 SSE 重挂**：前端 approve/ask 后调的是**空文本 `POST /run`**（`ChatPage.tsx:799`），不是 `run/stream`。native `POST /run` 空文本且有在途 run → `resume_target` 挂回该 run 的共享 bus 流（不新建 run，避免同 `concurrency_key` + `OnConflict::Reject` 4002）；无在途 run → 正常 `submit`（「分先后批准」时第二轮 `RESUME HELD CALLS` 消费）。同一 durable run 唤醒恢复：`attempt` 不增、user 行不重发、已完成工具不重跑、`take_approval` 单次消费。`run_status` 对 `Waiting`（审批挂起）报 `running:false`（与 legacy 挂起后 `RunRegistry` 已清同口径），前端刷新不转圈。
+- **审批列表零改 SQL**：`inbox_by_session` 窄表段读 `approval_pending` 未决行，native 卡直接可见（`requestId/callId/tool/preview/createdAt` 齐、跨租户/团队过滤同一 `ensure_access`）。
+
+**C. 评审 Low 登记（4 个，非阻断，均已在评审报告核实）**
+
+1. **同工具同参数并发调用折叠**（B7）：框架 `ToolConfirmationRequest::fingerprint` 不含 `call_id`，`adk_approval_pending` PK 为 `(app,user,session,fingerprint)`，`held_tool_calls` 文档明示「one decision resumes one call」。先点「影子卡」时 `approve_by_call` 反查 miss → 回落 legacy 窄面（卡片消失但工具不执行，恢复轮因 `confirmation_decision_available=false` 不重派，模型重发再 park，直至点中锚点卡闭环）。**legacy 全同**（`decide_native` 同样按 call_id 反查 `adk_pending`）；非 P2 回归 → 建议 P3 独立缺陷单（框架层：hold 按 (tool,args) 去重或决定面按 call_id 可寻址）。
+2. **批删 `doomed` 快照与提交间竞态窗**（A2）：`before` 收集的会话清单与事务提交之间新建的会话会被级联 `IN` 子查询删掉但不在清理清单 → native 派生行留孤儿。窗口极小（管理面批删期间新建会话），P1 fence + 500ms 会话存活探测兜住实际危害 → P3 收敛（或后台按孤儿 `session_id` 定期清理）。
+3. **`pg_advisory_lock` 无超时**（A1）：持锁进程活锁会阻塞其他节点迁移启动；进程死亡 = 连接断 = 锁自动释放，与框架 `PostgresRunStore`/`PostgresApprovalStore` 迁移先例同语义，可接受。
+4. **路由 RBAC native 403 单测观察项**（B8）：测试覆盖「未知 id → 4101 幂等」「无凭据 → 401」，未单测「已认证但非成员/无写权 → 403」的 native 分支；该 403 由 `resolve_pending`（与 legacy 共有前置）产生、分流在其后，行为同源。
+
+**D. 测试、门禁与 flake 结论**
+
+- 本批新增 30 个测试（`native_kernel_p2_approval_test` 6 / `native_approval_route_test` 5 / `native_kernel_p2_ops_test` 5 / `batch_purge_hook_test` 3 / `advisory_lock_test` 3 / `lock.rs` 单测 6 / `admission.rs` 单测 2）+ 改写既有 3 个（`t4_p2_...` 替 `t4_p1_...`、P2 准入、native legacy 会话制造方式）。
+- 门禁（tip `e739954`）：`cargo fmt --all --check` 0、`cargo clippy --workspace --all-targets -- -D warnings` 0、cluster clippy 0、`cargo test --workspace` 275 个测试二进制全 `ok`（0 failed）。
+- **flake 结论**：`native_kernel_hard_delete_test::purge_business_rollback_preserves_terminal_state_for_surviving_session` 的间歇失败根因经评审运行期 DB 取证锁定为**测试场景自竞争**（用例自身 `steer` 在 `before` 取消前被 SteerBridge 40ms tick 拉走 → P1 `SteerOutcome::Returned` 以幂等键 `steer-returned:<id>` 在取消后追加 follow-up run → 无限流 mock 下永久运行 → `run_status.unfinished` 合法恒真），**非产品缺陷、非 P2 代码**。已修**测试观测口径**（`a099bf4`：`InfinitePartialLlm.followup_terminates` 让 follow-up 正常收尾 + 终态帧断言按原 run_id 精确匹配 + 恢复原 3s/8s 观测窗），30 连跑 0 失败；`steer-returned` 语义与产品代码零改动。
+
 ### P3 — 跨节点 steer 生产化（替换本机 `AgentService::steer`）
+
+> **现状校准（P1/P2 后）**：P1 已落地共享收件箱 `adk_native_steer_inbox` + attempt 内 40ms 桥接（含 30s `dispatched` 超时回收、`SteeringMarker` 去重、`SteerOutcome::Returned` 转下一条 follow-up run、`handle_returned` 幂等键 `steer-returned:<steer_id>`）；HTTP `POST /steer` 原生会话已直连 `control.steer`（无 307 兜底）。P2 未触碰 steer 面。**P3 待办（按现状校准）**：
+> 1. **M-P1-4①**：把 stale `dispatched` 回收 + 「无活跃 run 会话的滞留 `pending` 兜底」纳入 `spawn_native_reconcile_loop`（带 limit）；
+> 2. **M-P1-4②**：`dispatched_run_id` 记 `durable_run_id:lease_epoch`，回收时核对当前 `lease_epoch` 是否已变（避免崩溃后新 attempt 极快接管时 `dispatched` 行长期滞留）；
+> 3. `handle_returned` 入队改走带跨链准入锁的 submit helper；
+> 4. 评审 Low C.1（同工具同参数并发调用折叠，框架 `fingerprint` 不含 `call_id`）——独立缺陷单（框架层按 call_id 可寻址或 hold 去重）；
+> 5. 评审 Low C.2（批删 `doomed` 快照与提交间竞态窗）——P3 收敛或后台孤儿清理；
+> 6. 原列「共享总线轻量 wake 通知 / 缩短轮询」「业务 `client_steer_id`/`delivered_event_id` 去重」仍待做。
 
 - 工作内容：
   1. 本切片 `adk_native_steer_inbox` 桥（`native_kernel.rs:2255` 与 `run_attempt` 内 40ms 拉取桥）已实证可行；生产化增强：
@@ -329,6 +371,8 @@
 - 人日估算：**3–4 人日**（本切片已实证主链路，剩余为租约化领取、Returned 语义、崩溃重领幂等与 HTTP 接线）。
 
 ### P4 — 退役 307 / sticky / `session_assignments` / `RunRegistry` / `SessionLease` 与 gossip `Discovery` 路由耦合
+
+> **现状校准（P1/P2 后）**：P1 已落地 `sse_routing_mw` 对 `use_native(session_id)` 的本机直放行（不调 `ClusterRouter::decide`、不发 307）与 `run_status`/`run_stream`/`cancel`/`steer` 原生分支，并把准入改为门槛 + drain-pin；P2 已落地审批端点（`/approve` / `/ask-answer` / `/sessions/{id}/approvals`）原生分流与恢复链（空文本 `POST /run` 挂回），前端审批卡零改动。**仍待 P4 退役**：`RunRegistry`（含 `run.rs` 的注册/关流清理）、`SessionRouter` 与 `session_assignments` 写入及 `cluster_setup.rs` 三后台回路、`ClusterRouter` 307 分支、`AgentService` 旧 `run/resume_run`、`AttendedDurable`、`attended_recovery.rs`、`SessionLease`/`StoreSessionLease`/`NodeScopedSessionLease`、legacy 审批窄桥（`AdkConfirmationBridge`、`Tables.adk_pending/adk_decisions` 内存宽视图、approve 的 legacy 双寻址与 `decide_native`）、`Discovery` gossip 路由耦合。**P4 新增前置**：`native_kernel_enabled=true` 且 `rollout_percent=100` 连续观察 ≥2 周、`adk_runs` 中 `attended` 队列无非终态行、且无 legacy-only 会话仍依赖审批窄桥。
 
 - 前置条件：P1–P3 全量（或 100% 租户）开启原生内核且连续灰度观察 ≥2 周，旧 `attended` 队列无非终态行（SQL 检查 `SELECT count(*) FROM adk_runs WHERE queue='attended' AND state IN ('queued','running','waiting')` 为 0）。
 - 工作内容（退役清单 §3.2 中 P4 项）：
@@ -345,6 +389,8 @@
 - 人日估算：**8–10 人日**（路由/注册表/租约/旧恢复代码清理 3d；测试基线重写与 307 审计测试改写 2d；WSL 无 affinity 压测与长跑观察 2–3d；文档/runbook 更新 1d）。
 
 ### P5 — 退役 openraft `consensus` / `raft_routes` 与 chitchat 残留
+
+> **现状校准（P1/P2 后）**：P1/P2 未触碰 `consensus`（openraft）、`raft_routes` 与 chitchat `Discovery`；`cluster_setup.rs` 三后台回路仍依赖 `Discovery`。P5 清单不变，前置（P4）未完成前不可摘。
 
 - 前置条件：P4 已完成；审计/scheduler/goal 等所有域确认无 Leader 选举正确性依赖（当前 `LeaderElectionDrive` 生产 0 任务，`cluster_setup.rs:208`；goal/scheduler 的周期推进走 `ScheduleStore` CAS / `DurableRunStore` 队列原子认领，`crates/consensus/src/drive.rs:7-9` 注释本身也说「Leader 仅省轮询非正确性依赖」）。
 - 工作内容：
@@ -450,5 +496,5 @@ impl agent::native_kernel::SessionFrameBus for BusFrameBridge {
 4. **模型 `LlmAgent` 装配缓存对工具集动态变化的粒度**：切片 `AgentCacheKey` 含 `tenant_id + team_id + model_id + model_name + thinking + tool_name + skill_chars`；若同一团队工具集的**工具清单内容**变了但 `toolset.name()` 和 `skill_prompt_chars` 恰好没变，缓存可能命中旧 `LlmAgent`（`LlmAgent` 内部持 `tools` Toolset 引用——本仓 `ToolRegistry`/`GatedToolset` 若是 `Arc` 不可变快照，旧缓存不会反映新 MCP 工具上线）。P1 生产装配需把 `TeamToolsetSource` 的工具集版本/代数（若 source 有版本号或缓存 epoch，参考 `bus::publish_toolset_invalidation` 工具集失效广播 `crates/bus/src/lib.rs:164`）纳入缓存 key，或监听工具集失效通知清空 `agent_cache`（`DashMap::clear()` 一行即可，不影响正确性因为下次 claim 重建）。
 5. **跨节点 steer 的崩溃领取窗口（§5 P3 已列）**：切片桥用 `pending→dispatched` 原子 UPDATE 抢占，单 attempt 单桥接任务下不会重复拉；但若执行节点在标记 `dispatched` 后、调 `Runner::steer` 完成前崩溃，该行会卡在 `dispatched` 不被重投（不会重复执行，但会少投一次）。P3 需加 `dispatched_at` 超时回收 + 会话 `SteeringMarker` 去重核对，或对未投递项以 `SteerOutcome::Returned` 语义显式通知客户端重发。
 6. **附件恢复与压缩/board parity 未在切片完全展开**：切片 `run_attempt` 暂未接 `precompact`、七桶 breakdown 测量、board digest drain 与附件归一化（`attachments` 在恢复 JSON 中为空，`durable.rs:527` 既有局限），已在 §5 P1 列为上线必补差并给出 `service.rs` 对应行号，未隐藏差异。测试全部用文本与工具/审批脚本覆盖核心多节点状态机。
-7. **审批 REST 卡片桥与前端「回填后如何恢复流」交互未做前端联调**：本切片 T4 直接测 `control.approve` + bus 订阅跨 park/恢复全过程（订阅者全程不断开 bus，能先后收到 park 的 Held `RunInterrupted` 与恢复后的 `RunFinished`）。而生产前端在收到 Held `RunInterrupted` 后按既有协议关流，审批批准后如何重挂流/发请求必须按 §5 P2 方案核实兼容（不能未经核对就断言前端零改动端到端已通）。wire 协议本身不需要新增变体或 bump 版本。
+7. **审批 REST 卡片桥与前端「回填后如何恢复流」交互未做前端联调**（**P2 已闭环**：见 §5「P2 落地记录」B —— 前端真实链为 `approval_requested` 帧 + `GET /approvals` 窄表卡 → `POST /approve` → 空文本 `POST /run` 挂回，native 已全覆盖且 wire/前端零改动；以下为切片期原文）：本切片 T4 直接测 `control.approve` + bus 订阅跨 park/恢复全过程（订阅者全程不断开 bus，能先后收到 park 的 Held `RunInterrupted` 与恢复后的 `RunFinished`）。而生产前端在收到 Held `RunInterrupted` 后按既有协议关流，审批批准后如何重挂流/发请求必须按 §5 P2 方案核实兼容（不能未经核对就断言前端零改动端到端已通）。wire 协议本身不需要新增变体或 bump 版本。
 8. **`WorkerHandle::abort()` 与优雅停机差异**：切片 T4 在 park 后 abort A（park 不占租约故安全）、T5b 用 abort 模拟崩溃。生产中 `NativeWorker::shutdown(self).await` 走框架优雅停机（`worker.rs:2007-2010`：停止认领、等在途 attempt 写完 outcome 再退出），正在执行中的 run 若 `run_timeout` 为 None 会一直跑到自然结束才停机——集群滚动发布 P1 须配 `run_timeout`（例如 5–10 分钟）或发布前先 drain 超时强制取消/放弃租约，否则滚动重启会被超长 run 卡住。本切片 `NativeKernelConfig::worker_config` 未设 `run_timeout`（`DurableWorkerConfig` 默认 `None`，`worker.rs:349`），P1 建议把 `run_timeout` 做成配置项默认 `Some(Duration::from_secs(600))`。

@@ -784,6 +784,55 @@ impl SteerInboxStore {
         .await
     }
 
+    /// A3：`adk_runs` 终态行**按 queue 显式过滤**分批 GC。
+    ///
+    /// **严禁调用框架 `.prune()`**：其 SQL 无 queue/app_name 过滤（`adk-session/src/
+    /// run_store.rs` PRUNE），会把 legacy `attended` 与 goal/subagent `tasks` 队列的行
+    /// 一并误删（蓝图 §2.3 R-2 已坐实）。本方法只删 `queue = $1`（调用方传 native 队列名）
+    /// 且 `state IN ('completed','failed','cancelled')` 且 `updated_at_us < $2`
+    /// （终态更新时间早于保留期）的行；主键子查询 + 每批 `LIMIT 500` 循环到删完或达
+    /// `max_rounds` 单轮上限（单轮封顶防长时间占连接，余量留待下轮 reconcile）。
+    /// PG/SQLite 同一 SQL 形态（`$1`/`$2` 占位、`seq` 为主键列）。返回本轮删除行数。
+    pub async fn gc_finished_runs(
+        &self,
+        queue: &str,
+        cutoff_us: i64,
+        max_rounds: usize,
+    ) -> AppResult<u64> {
+        const BATCH: u64 = 500;
+        const SQL: &str = "\
+            DELETE FROM adk_runs WHERE seq IN (\
+                SELECT seq FROM adk_runs \
+                WHERE queue = $1 AND state IN ('completed', 'failed', 'cancelled') \
+                  AND updated_at_us < $2 LIMIT 500)";
+        let mut total = 0u64;
+        for _ in 0..max_rounds.max(1) {
+            let affected = match self {
+                Self::Sqlite(pool) => sqlx::query(SQL)
+                    .bind(queue)
+                    .bind(cutoff_us)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| AppError::Database(format!("adk_runs 终态 GC 失败：{e}")))?
+                    .rows_affected(),
+                #[cfg(feature = "postgres")]
+                Self::Postgres(pool) => sqlx::query(SQL)
+                    .bind(queue)
+                    .bind(cutoff_us)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| AppError::Database(format!("PG adk_runs 终态 GC 失败：{e}")))?
+                    .rows_affected(),
+            };
+            total += affected;
+            // 不足一批 = 已删完；满批才继续下一轮。
+            if affected < BATCH {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
     /// M-P1-3 轻量 GC（按 7 天保留期）：删过期终态标记与已终态（非 pending/dispatched）steer 行。
     /// 防重安全：正常会话仍有 `terminal_lifecycle_row_exists` transcript 预查兜底；已删会话
     /// 由 `emit_terminal_once` 的会话存在性检查拦截（只会补 1 次 skipped 占位标记，绝不写业务行/帧）。
@@ -959,6 +1008,22 @@ pub fn park_directive_payload(session_id: impl Into<String>, fingerprints: Vec<S
 
 pub(crate) fn directive_value(payload: Value) -> Value {
     json!({ DIRECTIVE_KEY: payload })
+}
+
+/// 构造带 `invocation_id` 的审批 park 指令（P2：恢复轮按 checkpoint 的 invocation
+/// 精确对上 user 行/挂起调用，`user_turn_already_persisted` 判据同源）。
+pub fn park_directive_payload_with_invocation(
+    session_id: impl Into<String>,
+    invocation_id: Option<String>,
+    fingerprints: Vec<String>,
+) -> Value {
+    directive_value(json!({
+        "kind": "park",
+        "session_id": session_id.into(),
+        "invocation_id": invocation_id,
+        "fingerprints": fingerprints,
+        "expires_at": null,
+    }))
 }
 
 #[async_trait::async_trait]

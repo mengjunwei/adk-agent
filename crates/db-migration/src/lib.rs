@@ -25,6 +25,8 @@ mod m20261225_000001_plugin_archive_link;
 use sea_orm_migration::MigratorTrait;
 use util::{AppError, AppResult};
 
+pub mod lock;
+
 pub struct Migrator;
 
 #[async_trait::async_trait]
@@ -63,11 +65,29 @@ impl MigratorTrait for Migrator {
 }
 
 /// 迁移入口（server-core 启动第 3 步：db(迁移校验)，设计 §5.1）。
+///
+/// 并发首启（全新空库多进程同时起）串行化：PG 后端先在同一池上取会话级
+/// `pg_advisory_lock` 再跑 `Migrator::up`，迁移体无论成败都显式解锁（`Drop` 兜底
+/// 关物理连接释放会话锁）——QA P1 A1 已 CONFIRMED 的 `seaql_migrations` 建表竞态
+/// 修法。SQLite/MySQL 后端零改动（SQLite 单写者 + busy_timeout 已覆盖）。
 pub async fn migrate(db: &db_core::Database) -> AppResult<()> {
-    Migrator::up(db.conn(), None)
-        .await
-        .map_err(|e| AppError::Database(format!("迁移失败：{e}")))?;
-    Ok(())
+    migrate_with(db, lock::PgMigrationLock::new(db)).await
+}
+
+/// 迁移体包裹：`lock` 覆盖 `Migrator::up` 全程，成功/失败均显式解锁。
+/// 与 [`lock::migrate_with_lock`] 的分工：本函数只负责「迁移体是跑 `Migrator::up`」，
+/// 锁的取/解由调用方（`migrate` = PG advisory lock；测试 = 记录型替身）决定。
+pub async fn migrate_with<L: lock::MigrationLock>(
+    db: &db_core::Database,
+    lock: L,
+) -> AppResult<()> {
+    lock::migrate_with_lock(lock, async {
+        Migrator::up(db.conn(), None)
+            .await
+            .map_err(|e| AppError::Database(format!("迁移失败：{e}")))?;
+        Ok(())
+    })
+    .await
 }
 
 /// 协调库白名单表组（设计 §2.4：cluster 拆独立协调库预留；V1 同库逻辑分组，

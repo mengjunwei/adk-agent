@@ -94,6 +94,17 @@ async fn native_table_count_for_session(
 struct InfinitePartialLlm {
     calls: AtomicUsize,
     chunks: Arc<AtomicUsize>,
+    /// `true` = 只有**第 1 次**调用无限流，后续调用立即给终答。
+    ///
+    /// 给 `purge_business_rollback_...` 用：该用例在无限流进行中发了一条 steer，
+    /// 若 SteerBridge 的 40ms tick 在 `before` 取消前抢到它，P1 既有的
+    /// `SteerOutcome::Returned` 路径会在取消**之后**以幂等键 `steer-returned:<id>`
+    /// 追加一条 follow-up run（产品语义，正确且保留）。无限流 mock 下这条 follow-up
+    /// 会永久运行 → `run_status.unfinished` 合法地恒真 → 用例 9% 假红。
+    /// 置 `true` 让 follow-up 正常收尾（真实 LLM 下它本来也会结束），用例观测口径
+    /// 回到「原 run 的终态行/帧 + 会话最终回到非 unfinished」。
+    /// 其余用例不置位（行为与改动前逐字节一致）。
+    followup_terminates: bool,
 }
 
 #[async_trait::async_trait]
@@ -107,7 +118,13 @@ impl Llm for InfinitePartialLlm {
         _req: LlmRequest,
         _stream: bool,
     ) -> adk_core::Result<LlmResponseStream> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call > 0 && self.followup_terminates {
+            // 后续调用（steer-returned follow-up run）立即收尾：不制造永久悬挂。
+            return Ok(Box::pin(async_stream::stream! {
+                yield Ok(final_text("followup-done"));
+            }));
+        }
         let chunks = Arc::clone(&self.chunks);
         Ok(Box::pin(async_stream::stream! {
             loop {
@@ -140,6 +157,7 @@ async fn h1_hard_delete_queued_session_never_resurrected_and_cleans_derived_rows
     let llm = Arc::new(InfinitePartialLlm {
         calls: AtomicUsize::new(0),
         chunks: Arc::new(AtomicUsize::new(0)),
+        followup_terminates: false,
     });
     let models: Arc<dyn NativeModelProvider> =
         Arc::new(MapModelProvider::with_default(llm.clone() as Arc<dyn Llm>));
@@ -313,6 +331,7 @@ async fn h1_hard_delete_running_session_stops_attempt_no_new_events() {
     let llm = Arc::new(InfinitePartialLlm {
         calls: AtomicUsize::new(0),
         chunks: Arc::clone(&chunks),
+        followup_terminates: false,
     });
     let models: Arc<dyn NativeModelProvider> =
         Arc::new(MapModelProvider::with_default(llm.clone() as Arc<dyn Llm>));
@@ -542,6 +561,7 @@ async fn h1_tenant_cascade_bypass_delete_sessions_fence_stops_and_never_resurrec
     let llm = Arc::new(InfinitePartialLlm {
         calls: AtomicUsize::new(0),
         chunks: Arc::clone(&chunks),
+        followup_terminates: false,
     });
     let models: Arc<dyn NativeModelProvider> =
         Arc::new(MapModelProvider::with_default(llm.clone() as Arc<dyn Llm>));
@@ -648,6 +668,7 @@ async fn purge_business_rollback_preserves_terminal_state_for_surviving_session(
     let llm = Arc::new(InfinitePartialLlm {
         calls: AtomicUsize::new(0),
         chunks: Arc::clone(&chunks),
+        followup_terminates: true,
     });
     let models: Arc<dyn NativeModelProvider> =
         Arc::new(MapModelProvider::with_default(llm.clone() as Arc<dyn Llm>));
@@ -680,6 +701,13 @@ async fn purge_business_rollback_preserves_terminal_state_for_surviving_session(
         }
     })
     .await;
+    // 观测口径说明（P2 评审 §四取证）：这里发 steer 是为了断言回滚后 steer 行不被
+    // `before` 提前物理删。SteerBridge 的 40ms tick 若在下面 `before` 取消**之前**抢到
+    // 这条 steer，取消会让 `SteeringInbox::close()` 发出 `SteerOutcome::Returned`，
+    // 由 P1 既有路径以幂等键 `steer-returned:<steer_id>` 追加一条 follow-up run（合法
+    // 产品语义，保留）。本用例的 mock LLM 对 follow-up 调用立即给终答
+    // （`followup_terminates: true`），故 follow-up 正常收尾、不制造永久悬挂——
+    // 观测目标始终是「原 run（biz-purge-rb）的终态行/帧 + 会话最终回到非 unfinished」。
     let steer_id = control
         .steer(
             tenant,
@@ -763,11 +791,22 @@ async fn purge_business_rollback_preserves_terminal_state_for_surviving_session(
         },
     )
     .await;
-    // 4) 订阅端收到对应终态帧（SSE 不永久挂死），run_status 在宽限后回到非 unfinished。
+    // 4) 订阅端收到原 run 的终态帧（SSE 不永久挂死），run_status 在宽限后回到非 unfinished。
+    //    只认 run_id == biz-purge-rb 的终态帧：同一会话上被 steer-returned 追加入队的
+    //    follow-up run 也会有它自己的终态帧（另一 run_id），跳过而非误判——断言强度
+    //    不降（原 run 的终态帧若被跳过标记吞掉，这里必然超时失败）。
     let frame = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             match bus_rx.recv().await {
-                Some(ev) if is_terminal_sse(&ev) => break ev,
+                Some(ev)
+                    if matches!(
+                        &ev,
+                        wire::SseEvent::RunInterrupted { run_id, .. } if run_id == "biz-purge-rb"
+                    ) =>
+                {
+                    break ev;
+                }
+                Some(ev) if is_terminal_sse(&ev) => continue,
                 Some(_) => continue,
                 None => panic!("bus 提前关闭"),
             }
@@ -776,8 +815,10 @@ async fn purge_business_rollback_preserves_terminal_state_for_surviving_session(
     .await;
     assert!(
         matches!(frame, Ok(wire::SseEvent::RunInterrupted { .. })),
-        "回滚后订阅端必须收到 RunInterrupted 终态帧（未被跳过标记吞）：{frame:?}"
+        "回滚后订阅端必须收到原 run 的 RunInterrupted 终态帧（未被跳过标记吞）：{frame:?}"
     );
+    // 收敛判据：原 run 终态 + 若被 steer-returned 追加了 follow-up，它也会正常收尾
+    //（`followup_terminates: true`）——两者都终态后 run_status 必须回到非 unfinished。
     wait_until(
         "回滚后 run_status 不永久卡 unfinished",
         Duration::from_secs(3),

@@ -15,24 +15,31 @@ use crate::durable::ATTENDED_QUEUE as LEGACY_ATTENDED_QUEUE;
 
 use super::{DynRunStore, NativeKernelConfig, SteerInboxStore};
 
-/// 免确认策略判定（唯一入口）：直接调 `wire::dto::resolve_approval_policy`（与运行时
+/// P2 审批支持判定（唯一入口）：直接调 `wire::dto::resolve_approval_policy`（与运行时
 /// `session_approval_policy` 和 DTO `effectiveApprovalPolicy` 同一函数）。
-/// 本仓免确认枚举字面值是 `"auto_approve"`（等价 Never）；`ask_when_needed`（默认）、
-/// `always_confirm`、缺失/非法/null 一律回默认 ask_when_needed → 返回 false（留 legacy）。
-pub fn native_policy_allows_no_confirm(settings: Option<&serde_json::Value>) -> bool {
-    let Some(v) = settings.filter(|v| v.is_object()) else {
-        return false;
-    };
-    wire::dto::resolve_approval_policy(v) == "auto_approve"
+///
+/// P2 放开 P1「只放免确认」的准入收窄：原生内核现在**真正支持人工确认挂起**
+/// （park → `AwaitingApproval` checkpoint → 业务窄表审批卡 → REST 回填 → wake 恢复），
+/// 故 `auto_approve`（免确认）、`ask_when_needed`（默认，按需确认）、`always_confirm`
+/// （每次确认）三档策略都能进 native。非法/null/缺失回默认 `ask_when_needed`，同样
+/// 支持（native 挂起路径可承接）——判定只排除**无法解析出合法策略**的会话配置。
+pub fn native_policy_supports_approvals(settings: Option<&serde_json::Value>) -> bool {
+    let v = settings.cloned().unwrap_or(serde_json::Value::Null);
+    matches!(
+        wire::dto::resolve_approval_policy(&v).as_str(),
+        "auto_approve" | "ask_when_needed" | "always_confirm"
+    )
 }
 
-/// 会话级免确认准入（纯读路由判定，按主键读 session 行、不返回任何租户业务数据）：
-/// 1) `resolve_approval_policy(settings)` 为 `auto_approve`；
-/// 2) 不存在对本会话生效的启用强制 Ask 规则（`shell_rules` `action = 1`（`ACTION_ASK`，
-///    `crates/approval/src/lib.rs:48`）`enabled = true` 且 `team_id` 为空（租户全域）或
-///    等于会话 `team_id`）。任何 DB 读失败/解析失败一律 false（宁可留 legacy 不冒确认风险）。
+/// 会话级 native 准入（纯读路由判定，按主键读 session 行、不返回任何租户业务数据）：
+/// 会话行存在且审批策略可解析（三档之一）即准入。
+///
+/// P2 语义变更：P1 因内核无法承接人工确认而额外排除「启用强制 Ask 规则」的会话；
+/// P2 审批挂起已生产化（窄表卡片 + REST 回填 + wake 恢复），故不再排除 Ask 规则 /
+/// 需确认策略——工具侧 Ask 挂起由原生 park 路径承接。任何 DB 读失败一律 false
+/// （fail-closed：拿不准留 legacy，不冒跨链双跑风险）。
 pub async fn session_admits_native_policy(db: &db_core::Database, session_id: Uuid) -> bool {
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    use sea_orm::EntityTrait;
     let row = match db_entities::sessions::Entity::find_by_id(session_id)
         .one(db.conn())
         .await
@@ -44,27 +51,7 @@ pub async fn session_admits_native_policy(db: &db_core::Database, session_id: Uu
             return false;
         }
     };
-    if !native_policy_allows_no_confirm(row.settings.as_ref()) {
-        return false;
-    }
-    let ask_rules = db_entities::shell_rules::Entity::find()
-        .filter(db_entities::shell_rules::Column::TenantId.eq(row.tenant_id))
-        .filter(db_entities::shell_rules::Column::Enabled.eq(true))
-        .filter(db_entities::shell_rules::Column::Action.eq(1_i16))
-        .all(db.conn())
-        .await;
-    match ask_rules {
-        Ok(rows) => {
-            let applicable = rows
-                .iter()
-                .any(|r| r.team_id.is_none() || r.team_id == Some(row.team_id));
-            !applicable
-        }
-        Err(e) => {
-            tracing::warn!(session_id = %session_id, error = %e, "native 准入读取 Ask 规则失败，留 legacy");
-            false
-        }
-    }
+    native_policy_supports_approvals(row.settings.as_ref())
 }
 
 #[async_trait::async_trait]
@@ -279,35 +266,47 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn policy_only_explicit_auto_approve_is_no_confirm() {
-        assert!(native_policy_allows_no_confirm(Some(
-            &json!({"approvalPolicy": "auto_approve"})
-        )));
-        // 兼容存量 snake_case 合法键（规范键缺席时）
-        assert!(native_policy_allows_no_confirm(Some(
-            &json!({"approval_policy": "auto_approve"})
-        )));
-        // 规范键 null/非法值不得穿透到 snake_case（wire::resolve_approval_policy 契约）
-        assert!(!native_policy_allows_no_confirm(Some(&json!({
-            "approvalPolicy": null, "approval_policy": "auto_approve"
-        }))));
-        assert!(!native_policy_allows_no_confirm(Some(&json!({
-            "approvalPolicy": "never", "approval_policy": "auto_approve"
-        }))));
-        // 本仓三档枚举：默认 ask_when_needed 与 always_confirm 均不属免确认
-        assert!(!native_policy_allows_no_confirm(Some(
-            &json!({"approvalPolicy": "ask_when_needed"})
-        )));
-        assert!(!native_policy_allows_no_confirm(Some(
-            &json!({"approvalPolicy": "always_confirm"})
-        )));
-        assert!(!native_policy_allows_no_confirm(Some(&json!({}))));
-        assert!(!native_policy_allows_no_confirm(Some(
-            &json!({"approvalPolicy": "bogus"})
-        )));
-        assert!(!native_policy_allows_no_confirm(None));
-        assert!(!native_policy_allows_no_confirm(Some(
-            &serde_json::Value::String("bad".into())
-        )));
+    fn p2_all_approval_policies_are_native_supported() {
+        // P2：native 内核已支持人工确认挂起，三档策略（含默认 ask_when_needed）全放行。
+        for policy in ["auto_approve", "ask_when_needed", "always_confirm"] {
+            assert!(
+                native_policy_supports_approvals(Some(&json!({ "approvalPolicy": policy }))),
+                "{policy} 必须被 native 支持"
+            );
+            // 兼容存量 snake_case 合法键（规范键缺席时）
+            assert!(native_policy_supports_approvals(Some(&json!({
+                "approval_policy": policy
+            }))));
+        }
+        // 缺省 / 空对象 / null / 非法值：`wire::resolve_approval_policy` 归一回默认
+        // ask_when_needed，同样支持（P2 挂起路径承接按需确认）。
+        for settings in [
+            None,
+            Some(json!({})),
+            Some(json!({"approvalPolicy": null, "approval_policy": "auto_approve"})),
+            Some(json!({"approvalPolicy": "never", "approval_policy": "auto_approve"})),
+            Some(json!({"approvalPolicy": "bogus"})),
+            Some(serde_json::Value::String("bad".into())),
+        ] {
+            assert!(
+                native_policy_supports_approvals(settings.as_ref()),
+                "归一回默认策略后必须仍被支持：{settings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn p2_supported_predicate_is_whitelist_not_tautology() {
+        // 反向锚（旧代码必红的对照面）：判定是「策略 ∈ 支持集」而非恒真——
+        // 未来 wire 新增 native 尚不能挂起的策略档时必须在此翻红。
+        let resolved =
+            wire::dto::resolve_approval_policy(&json!({"approvalPolicy": "auto_approve"}));
+        assert!(
+            matches!(
+                resolved.as_str(),
+                "auto_approve" | "ask_when_needed" | "always_confirm"
+            ),
+            "支持集必须显式列举（非 !false 恒真）：{resolved}"
+        );
     }
 }

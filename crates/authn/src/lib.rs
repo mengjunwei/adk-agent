@@ -54,6 +54,9 @@ pub struct AuthService {
     issuer: util_crypto::jwt::JwtIssuer,
     /// 配对码等待表（进程内内存态：一次性、5 分钟时效；solo 单节点成立）
     pairing_slots: std::sync::Mutex<std::collections::HashMap<String, PairingSlot>>,
+    /// 批量会话硬删的 native 派生行清理钩子（A2）：由 server-core 在 native 内核
+    /// 开启时注入；`None`（默认）= 批删行为与 main 完全一致。
+    batch_purge: std::sync::RwLock<Option<std::sync::Arc<dyn db_core::SessionBatchPurgeListener>>>,
 }
 
 struct PairingSlot {
@@ -104,7 +107,28 @@ impl AuthService {
             db,
             issuer,
             pairing_slots: std::sync::Mutex::new(std::collections::HashMap::new()),
+            batch_purge: std::sync::RwLock::new(None),
         }
+    }
+
+    /// 注入/移除批量会话硬删清理钩子（幂等；native 内核关闭时调 `None`）。
+    pub fn set_session_batch_purge_listener(
+        &self,
+        listener: Option<std::sync::Arc<dyn db_core::SessionBatchPurgeListener>>,
+    ) {
+        *self
+            .batch_purge
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = listener;
+    }
+
+    fn batch_purge_listener(
+        &self,
+    ) -> Option<std::sync::Arc<dyn db_core::SessionBatchPurgeListener>> {
+        self.batch_purge
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// 本地账号登录（用户全局化：username 全局唯一，不再按租户过滤）；失败统一
@@ -333,6 +357,13 @@ impl AuthService {
             .await
             .map_err(db_err)?
             .ok_or(AppError::NotFound)?;
+        // A2：批删前收集本账号将删会话（跨租户）交 native 清理桥——`delete_account`
+        // 走 raw SQL 批量 `DELETE FROM sessions`，不触发 `SessionPurgeListener`，
+        // 不接桥会留 native 派生表孤儿行。钩子 Err 即中止（业务侧未删、可重试）。
+        let doomed = self.account_session_ids(user_id).await?;
+        if let Some(l) = self.batch_purge_listener() {
+            l.before_batch_purge(&doomed).await?;
+        }
         let txn = self.db.conn().begin().await.map_err(db_err)?;
         let result = async {
             // UUID 以绑定参数下发（SQLite uuid 列为 16 字节 blob，文本字面量比较恒不命中）。
@@ -421,7 +452,32 @@ impl AuthService {
                 return Err(e);
             }
         }
+        // A2：批删提交后物理清理 native 派生行（会话行已物理删除）。失败仅告警
+        // ——不回滚已提交的删除，残留行由 native GC / 对账兜底。
+        if let Some(l) = self.batch_purge_listener()
+            && let Err(e) = l.after_batch_purge(&doomed).await
+        {
+            tracing::warn!(
+                user_id = %user_id,
+                error = %e,
+                "账号批删 native 后置派生清理告警（业务删除已提交）"
+            );
+        }
         Ok(())
+    }
+
+    /// 批删将物理删除的会话清单 `(tenant_id, session_id)`（A2 清理桥入参；
+    /// `delete_account` 的会话可跨租户，故带租户维）。
+    async fn account_session_ids(&self, user_id: Uuid) -> AppResult<Vec<(Uuid, Uuid)>> {
+        let rows = db_entities::sessions::Entity::find()
+            .filter(db_entities::sessions::Column::OwnerUserId.eq(user_id))
+            .all(self.db.conn())
+            .await
+            .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|m| (m.tenant_id, m.id))
+            .collect::<Vec<_>>())
     }
 
     /// 平台管理员计数（最后一个平台管理员保护，Task 4.4/4.5 消费）。

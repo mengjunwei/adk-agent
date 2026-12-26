@@ -24,8 +24,12 @@ kv-core.workspace = true
 uuid.workspace = true
 sea-orm.workspace = true
 chrono.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
+# fixtures（seed_team/seed_project/seed_provider）：批删钩子测试需造含 native 会话的租户
+db-entities = { workspace = true, features = ["test-support"] }
+async-trait.workspace = true
 config.workspace = true
 db-migration.workspace = true
 kv-memory.workspace = true

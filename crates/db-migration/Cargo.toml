@@ -13,7 +13,7 @@ workspace = true
 default = ["sqlite"]
 sqlite = ["sea-orm-migration/sqlx-sqlite", "db-core/sqlite"]
 mysql = ["sea-orm-migration/sqlx-mysql", "db-core/mysql"]
-postgres = ["sea-orm-migration/sqlx-postgres", "db-core/postgres"]
+postgres = ["sea-orm-migration/sqlx-postgres", "db-core/postgres", "dep:sqlx"]
 test-support = []
 
 [dependencies]
@@ -23,6 +23,10 @@ sea-orm.workspace = true
 sea-orm-migration.workspace = true
 async-trait.workspace = true
 uuid.workspace = true
+tracing.workspace = true
+# PG 迁移会话级 advisory lock（`pg_advisory_lock`）：仅 postgres feature 需要（SQLite
+# 走单写者 + busy_timeout，无此诉求）——workspace 现有 sqlx 依赖，不新增包。
+sqlx = { workspace = true, optional = true }
 
 [dev-dependencies]
 db-entities.workspace = true

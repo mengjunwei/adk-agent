@@ -913,7 +913,12 @@ async fn middleware_native_paths_bypass_307_while_legacy_session_still_redirects
     )
     .await;
     let s_nat = rig.session(true).await;
-    let s_leg = rig.session(false).await; // 默认 settings → ask_when_needed 且非白名单/rollout? rollout=100 但策略非免确认 → false
+    // P2 语义变更：`ask_when_needed`（默认策略）已准入 native（审批挂起生产化），
+    // 故「legacy 会话」不再由策略档区分，改由灰度面制造——`rollout=0` + 仅白名单
+    // `s_nat` 命中，`s_leg` 不在白名单即留 legacy（对外默认开关/比例零变化的同一套谓词）。
+    rig.gate.set_whitelist(vec![s_nat]);
+    rig.gate.set_rollout_percent(0);
+    let s_leg = rig.session(false).await; // 默认 settings，但不在白名单 → legacy
 
     // native 四条路径：/run (GET run_status)、/run/stream、/steer、/cancel 全部直接本机处理非 307。
     let r1 = rig
