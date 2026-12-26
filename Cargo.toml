@@ -97,6 +97,7 @@ sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio",
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # 外部依赖（adk-rust 框架，D8；default-features=false 精确裁剪）
 adk-core = { version = "3.1.0", default-features = false }
+adk-artifact = "3.1.0"  # 框架产物 trait（item 150 自建产物域适配桥；依赖树既有，锁内同版）
 adk-model = { version = "3.1.0", default-features = false, features = ["openai", "anthropic"] }
 adk-agent = { version = "3.1.0", default-features = false }
 adk-eval = "3.1.0"  # TraceAnalyzer：LoopGuard 循环判定（工具调用冗余/重复识别，轻量无重依赖）

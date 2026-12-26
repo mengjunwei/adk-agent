@@ -15,7 +15,7 @@ default = ["mcp", "attachments", "audit", "approval", "sandbox", "skill"]
 # feature 与 http-api 的同款能力域联动：Inner 字段存在性由 http-api feature 决定，
 # server-core 装配必须保持一致（否则 Inner 构造缺字段/多字段）
 mcp = ["dep:mcp-admin", "http-api/mcp"]
-attachments = ["dep:artifact", "http-api/attachments"]
+attachments = ["dep:artifact", "dep:adk-artifact", "http-api/attachments"]
 audit = ["dep:audit"]
 # skill 管理面（二期 skill P2 Task 5）：透传 http-api/skill（mcp 联动同款——
 # Inner.skill 字段与路由面随 feature 编译）；运行时 kill switch 是 cfg.skill.enabled
@@ -83,6 +83,7 @@ http-api.workspace = true
 approval.workspace = true           # 审批门（等待表 + 裁决接线，ledger ①②⑦；非可选见 features 注）
 sandbox = { workspace = true, optional = true }  # SandboxShellExecutor + gate 桥（ledger ⑥）
 artifact = { workspace = true, optional = true }
+adk-artifact = { workspace = true, optional = true }  # 框架产物 trait 出口（DomainServices.adk_artifacts 注入，item 150）
 audit = { workspace = true, optional = true }  # Inner.audit 直填（ledger ⑤；crate 名即 audit）
 mcp-admin = { workspace = true, optional = true }
 skill = { workspace = true, optional = true }      # skill 管理面/工具集装配（feature "skill"，Task 5）

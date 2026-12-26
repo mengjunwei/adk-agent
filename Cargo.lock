@@ -849,6 +849,9 @@ dependencies = [
 name = "artifact"
 version = "0.1.0"
 dependencies = [
+ "adk-artifact",
+ "adk-core",
+ "async-trait",
  "chrono",
  "config",
  "db-core",
@@ -6556,6 +6559,7 @@ name = "server-core"
 version = "0.1.0"
 dependencies = [
  "adk-agent",
+ "adk-artifact",
  "adk-browser",
  "adk-core",
  "adk-model",

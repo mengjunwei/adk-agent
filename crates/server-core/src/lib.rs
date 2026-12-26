@@ -310,6 +310,14 @@ pub(crate) struct DomainServices {
     pub mcp_svc: Option<Arc<mcp_admin::McpAdminService>>,
     #[cfg(feature = "attachments")]
     pub artifacts: Option<Arc<artifact::ArtifactService>>,
+    /// 框架标准件出口（item 150）：`adk_artifact::ArtifactService` 适配桥——委托
+    /// 同一 [`DomainServices::artifacts`] 实例（同库同存储，键/版本/权限映射见
+    /// artifact::adk_adapter 模块文档与蓝图 §10）。纯库层注入点，无路由暴露，
+    /// 既有消费路径零改动；None = attachments 未装配。本批无生产消费方
+    /// （消费面=框架侧调用与测试），dead_code 显式豁免。
+    #[cfg(feature = "attachments")]
+    #[allow(dead_code)]
+    pub adk_artifacts: Option<Arc<dyn adk_artifact::ArtifactService>>,
     /// skill 管理面句柄（二期 skill P2 Task 5）：kill switch（cfg.skill.enabled）
     /// 且装配成功才 Some——assemble_http_state 经此直填 Inner.skill（None =
     /// 本节点未装配，管理端点统一 404 兜底）。
@@ -587,6 +595,16 @@ pub(crate) async fn build_domain_services(
         storage.clone(),
         db.as_ref().clone(),
     )));
+    // 框架标准件出口（item 150）：同一 artifacts 实例的 trait 适配桥——新增注入
+    // 点，不改变任何现有消费路径。
+    #[cfg(feature = "attachments")]
+    let adk_artifacts: Option<Arc<dyn adk_artifact::ArtifactService>> =
+        artifacts.as_ref().map(|svc| {
+            Arc::new(artifact::adk_adapter::AdkArtifactAdapter::new(
+                svc.clone(),
+                db.as_ref().clone(),
+            )) as _
+        });
     // 记忆后端构造（`[memory]` 域，agent::memory 装配模块唯一入口）：装配处校验
     // （cluster+sqlite 启动即拒「集群态须 PG」）→ enabled=false 返回 None（零泄漏
     // 缺省）；enabled=true 按 backend 构造 Sqlite/Postgres 记忆服务并推送 schema
@@ -766,6 +784,8 @@ pub(crate) async fn build_domain_services(
         mcp_svc,
         #[cfg(feature = "attachments")]
         artifacts,
+        #[cfg(feature = "attachments")]
+        adk_artifacts,
         #[cfg(feature = "skill")]
         skill_svc,
         plugin_svc,
@@ -4211,6 +4231,67 @@ mod tests {
         assert!(tenants.is_empty(), "装配不得自建默认租户：{tenants:?}");
         // 产出面抽查：审批门单实例在位（同 V1 装配产出）；主动取消收尾
         let _ = ds.approval_gate;
+        shutdown.cancel();
+    }
+
+    /// 框架标准件出口注入点测试（item 150）：装配产出 `adk_artifacts`（同一
+    /// artifacts 实例的 trait 桥）且可经 dyn trait 调用。serve 装配串行面避让：
+    /// 独立 ADK_DATA_DIR 临时目录——solo run store（adk-runs.db）不与他测例双池锁
+    /// （SQLITE_BUSY flake 口径）。
+    #[tokio::test]
+    #[cfg(feature = "attachments")]
+    async fn adk_artifact_bridge_injected_and_callable() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "adk-svc-adk-artifact-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&data_dir).unwrap_or_else(|e| panic!("临时数据目录创建失败: {e}"));
+        // edition 2024 起 env 变更为 unsafe；本测试进程内设置独立目录（他测例读取
+        // 亦得到隔离目录，严格更安全），无并发写同键
+        #[allow(unsafe_code)]
+        unsafe {
+            std::env::set_var("ADK_DATA_DIR", &data_dir)
+        }
+        // EnvKeyProvider 读 ADK_MASTER_KEY（serve_test 同款口径）
+        #[allow(unsafe_code)]
+        unsafe {
+            std::env::set_var("ADK_MASTER_KEY", "0102".repeat(16))
+        }
+        let db = db_core::Database::test_sqlite()
+            .await
+            .unwrap_or_else(|e| panic!("SQLite 夹具失败：{e}"));
+        db_migration::migrate(&db)
+            .await
+            .unwrap_or_else(|e| panic!("迁移失败：{e}"));
+        let cfg = config::AppConfig::default();
+        let cache: Arc<dyn kv_core::Cache<String, String>> =
+            Arc::new(kv_memory::MemoryCache::<String, String>::new(1024));
+        let pubsub: Arc<dyn kv_core::PubSub> = Arc::new(kv_memory::MemoryPubSub::new(64));
+        let storage = storage::ObjectStorage::new(&config::StorageSection::default())
+            .unwrap_or_else(|e| panic!("存储构造失败：{e}"));
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let ds = crate::build_domain_services(
+            &cfg,
+            Arc::new(db.clone()),
+            cache.clone(),
+            pubsub.clone(),
+            storage,
+            Some(Arc::new(adk_core::InMemoryLeaseStore::new())),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("空库装配失败：{e}"));
+        // 核心断言：注入点在位且可经框架 trait 调用（Some = 桥已挂同一 artifacts 实例）
+        let bridge = ds
+            .adk_artifacts
+            .clone()
+            .unwrap_or_else(|| panic!("adk_artifacts 注入点应为 Some（attachments 默认装配）"));
+        bridge
+            .health_check()
+            .await
+            .unwrap_or_else(|e| panic!("适配桥 health_check 失败: {e}"));
+        // 消费路径零回归抽查：既有 artifacts 装配面不受新增字段影响
+        assert!(ds.artifacts.is_some(), "既有 artifacts 装配面保持 Some");
         shutdown.cancel();
     }
 
