@@ -183,8 +183,41 @@ pub(crate) struct PendingSteer {
 
 pub(crate) struct StaleSteer {
     pub steer_id: String,
+    /// P3 M-P1-4②：领取引用 = `durable_run_id:lease_epoch`（旧二进制遗留行为裸
+    /// durable_run_id，无 epoch 后缀——`split_dispatched_ref` 兼容解析）。
     pub dispatched_run_id: Option<String>,
     pub marker_steer_id: Option<String>,
+    /// 回收判活/兜底转投所需的身份三元组（常驻 reconcile 无活跃 attempt 上下文，
+    /// 直接取行自带身份构造 `AdkIdentity` 查会话 marker）。
+    pub app_name: String,
+    pub user_id: String,
+    pub session_id: String,
+}
+
+/// P3 M-P1-4②：`dispatched_run_id` 列的领取引用形态 = `durable_run_id:lease_epoch`。
+pub(crate) fn format_dispatched_ref(durable_run_id: &str, epoch: u64) -> String {
+    format!("{durable_run_id}:{epoch}")
+}
+
+/// 解析领取引用 → (durable_run_id, Option<epoch>)：带合法数字后缀按
+/// `durable:epoch` 拆（durable run id 为 UUID 形态不含 `:`）；裸 run id（旧二进制
+/// 遗留行）epoch 返回 None，回收判活回退旧口径（只看 state == Running）。
+pub(crate) fn split_dispatched_ref(rec: &str) -> (&str, Option<u64>) {
+    match rec.rsplit_once(':') {
+        Some((durable, epoch))
+            if !epoch.is_empty()
+                && epoch.bytes().all(|b| b.is_ascii_digit())
+                && !durable.is_empty() =>
+        {
+            let e = epoch.parse::<u64>().ok();
+            match e {
+                Some(e) => (durable, Some(e)),
+                // 超出 u64 的数字串：保守按无 epoch（旧口径）处理
+                None => (rec, None),
+            }
+        }
+        _ => (rec, None),
+    }
 }
 
 impl SteerInboxStore {
@@ -370,12 +403,16 @@ impl SteerInboxStore {
         Ok(steer_id)
     }
 
+    /// 拉取并原子领取该会话的 `pending` steer（`pending → dispatched` CAS，单领互斥）。
+    /// `dispatched_run_ref` 记入 `dispatched_run_id` 列——P3 起为
+    /// `durable_run_id:lease_epoch`（[`format_dispatched_ref`]），崩溃接管后回收判活
+    /// 按 epoch 核对（M-P1-4②）。
     pub(crate) async fn take_pending(
         &self,
         app_name: &str,
         user_id: &str,
         session_id: &str,
-        current_run_id: &str,
+        dispatched_run_ref: &str,
     ) -> AppResult<Vec<PendingSteer>> {
         const SELECT_SQL: &str = "\
             SELECT steer_id, text, marker_steer_id FROM adk_native_steer_inbox \
@@ -407,7 +444,7 @@ impl SteerInboxStore {
             let n = match self {
                 Self::Sqlite(pool) => sqlx::query(CLAIM_SQL)
                     .bind(now_us)
-                    .bind(current_run_id)
+                    .bind(dispatched_run_ref)
                     .bind(&steer_id)
                     .execute(pool)
                     .await
@@ -416,7 +453,7 @@ impl SteerInboxStore {
                 #[cfg(feature = "postgres")]
                 Self::Postgres(pool) => sqlx::query(CLAIM_SQL)
                     .bind(now_us)
-                    .bind(current_run_id)
+                    .bind(dispatched_run_ref)
                     .bind(&steer_id)
                     .execute(pool)
                     .await
@@ -434,12 +471,23 @@ impl SteerInboxStore {
         Ok(out)
     }
 
+    /// 超期 `dispatched` 行（`dispatched_at_us < cutoff`，分批 LIMIT 64）。带身份三元组，
+    /// 供常驻 reconcile 在无活跃 attempt 上下文时做 marker 去重与回收（M-P1-4①）。
     pub(crate) async fn stale_dispatched(&self, cutoff_us: i64) -> AppResult<Vec<StaleSteer>> {
+        type SteerRefRow = (
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+            String,
+        );
         const SQL: &str = "\
-            SELECT steer_id, dispatched_run_id, marker_steer_id FROM adk_native_steer_inbox \
+            SELECT steer_id, dispatched_run_id, marker_steer_id, app_name, user_id, session_id \
+            FROM adk_native_steer_inbox \
             WHERE status = 'dispatched' AND dispatched_at_us IS NOT NULL AND dispatched_at_us < $1 \
             ORDER BY created_at_us LIMIT 64";
-        let rows: Vec<(String, Option<String>, Option<String>)> = match self {
+        let rows: Vec<SteerRefRow> = match self {
             Self::Sqlite(pool) => sqlx::query_as(SQL)
                 .bind(cutoff_us)
                 .fetch_all(pool)
@@ -450,18 +498,108 @@ impl SteerInboxStore {
                 .bind(cutoff_us)
                 .fetch_all(pool)
                 .await
-                .map_err(|e| AppError::Database(format!("steer stale 查询失败：{e}")))?,
+                .map_err(|e| AppError::Database(format!("PG steer stale 查询失败：{e}")))?,
         };
         Ok(rows
             .into_iter()
             .map(
-                |(steer_id, dispatched_run_id, marker_steer_id)| StaleSteer {
-                    steer_id,
-                    dispatched_run_id,
-                    marker_steer_id,
+                |(steer_id, dispatched_run_id, marker_steer_id, app_name, user_id, session_id)| {
+                    StaleSteer {
+                        steer_id,
+                        dispatched_run_id,
+                        marker_steer_id,
+                        app_name,
+                        user_id,
+                        session_id,
+                    }
                 },
             )
             .collect())
+    }
+
+    /// P3 M-P1-4①兜底面：仍有 `pending` steer 的会话（身份三元组去重，分批 LIMIT 64）。
+    /// 常驻 reconcile 据此对「无活跃 run 的会话」把滞留 pending 兜底转 follow-up。
+    pub(crate) async fn pending_sessions(&self) -> AppResult<Vec<(String, String, String)>> {
+        const SQL: &str = "\
+            SELECT DISTINCT app_name, user_id, session_id FROM adk_native_steer_inbox \
+            WHERE status = 'pending' ORDER BY created_at_us LIMIT 64";
+        let rows: Vec<(String, String, String)> = match self {
+            Self::Sqlite(pool) => sqlx::query_as(SQL)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("steer pending 会话列举失败：{e}")))?,
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => sqlx::query_as(SQL)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("PG steer pending 会话列举失败：{e}")))?,
+        };
+        Ok(rows)
+    }
+
+    /// P3 M-P1-4①兜底面：CAS 认领该会话全部 `pending` steer（`→ dispatched`，run 引用
+    /// 置 NULL——认领后由调用方立即转 follow-up；若认领与转换间进程崩溃，行按
+    /// `steer_reclaim_after` 超期被回收重扫，自愈不丢）。认领失败的行（桥 tick 已抢走）
+    /// 不返回——「谁先抢到谁处理」。
+    pub(crate) async fn claim_pending_session(
+        &self,
+        app_name: &str,
+        user_id: &str,
+        session_id: &str,
+    ) -> AppResult<Vec<PendingSteer>> {
+        const SELECT_SQL: &str = "\
+            SELECT steer_id, text, marker_steer_id FROM adk_native_steer_inbox \
+            WHERE app_name = $1 AND user_id = $2 AND session_id = $3 AND status = 'pending' \
+            ORDER BY created_at_us LIMIT 16";
+        let rows: Vec<(String, String, Option<String>)> = match self {
+            Self::Sqlite(pool) => sqlx::query_as(SELECT_SQL)
+                .bind(app_name)
+                .bind(user_id)
+                .bind(session_id)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("steer 读取失败：{e}")))?,
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => sqlx::query_as(SELECT_SQL)
+                .bind(app_name)
+                .bind(user_id)
+                .bind(session_id)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("PG steer 读取失败：{e}")))?,
+        };
+        let now_us = Utc::now().timestamp_micros();
+        const CLAIM_SQL: &str = "UPDATE adk_native_steer_inbox \
+             SET status = 'dispatched', dispatched_at_us = $1, dispatched_run_id = NULL \
+             WHERE steer_id = $2 AND status = 'pending'";
+        let mut out = Vec::with_capacity(rows.len());
+        for (steer_id, text, marker_steer_id) in rows {
+            let n = match self {
+                Self::Sqlite(pool) => sqlx::query(CLAIM_SQL)
+                    .bind(now_us)
+                    .bind(&steer_id)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| AppError::Database(format!("steer 兜底认领失败：{e}")))?
+                    .rows_affected(),
+                #[cfg(feature = "postgres")]
+                Self::Postgres(pool) => sqlx::query(CLAIM_SQL)
+                    .bind(now_us)
+                    .bind(&steer_id)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| AppError::Database(format!("PG steer 兜底认领失败：{e}")))?
+                    .rows_affected(),
+            };
+            if n > 0 {
+                out.push(PendingSteer {
+                    steer_id,
+                    text,
+                    marker_steer_id,
+                });
+            }
+        }
+        Ok(out)
     }
 
     pub(crate) async fn set_status(&self, steer_id: &str, status: &str) -> AppResult<()> {

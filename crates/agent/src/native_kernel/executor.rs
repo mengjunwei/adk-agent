@@ -26,8 +26,8 @@ use super::fence::{
     AttemptFence, AttemptFenceHook, FencedSessionService, PumpFenceState,
     user_turn_already_persisted, with_session_write_lock,
 };
-use super::node::{PendingTerminal, enqueue_native_run_inner};
-use super::stores::directive_value;
+use super::node::{PendingTerminal, submit_with_cross_chain_lock};
+use super::stores::{directive_value, format_dispatched_ref, split_dispatched_ref};
 use super::{NATIVE_TARGET, SessionFrameBus};
 use super::{NativeKernelConfig, NativeStores, SliceRunStore};
 use crate::builder::{AgentBuildContext, build_agent};
@@ -672,14 +672,16 @@ impl NativeExecutor {
     }
 
     /// 供测试直调一轮 steer 处理（正常路径由执行 attempt 的桥接 task 周期调用）。
+    /// P3：`epoch` 进领取引用（`durable_run_id:lease_epoch`），崩溃接管后按 epoch 判活回收。
     pub async fn process_steer_items_once(
         &self,
         runner: &adk_runner::Runner,
         identity: &adk_core::AdkIdentity,
         durable_run_id: &str,
+        epoch: u64,
     ) {
         self.steer_bridge()
-            .tick(runner, identity, durable_run_id)
+            .tick(runner, identity, durable_run_id, epoch)
             .await;
     }
 
@@ -1167,12 +1169,15 @@ impl NativeExecutor {
             let bridge_runner = Arc::clone(&runner);
             let bridge_identity = identity.clone();
             let bridge_run_id = record.run_id.clone();
+            let bridge_epoch = record.lease_epoch;
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
                         _ = stop.cancelled() => break,
                         _ = tokio::time::sleep(Duration::from_millis(40)) => {
-                            bridge.tick(&bridge_runner, &bridge_identity, &bridge_run_id).await;
+                            bridge
+                                .tick(&bridge_runner, &bridge_identity, &bridge_run_id, bridge_epoch)
+                                .await;
                         }
                     }
                 }
@@ -1572,15 +1577,32 @@ impl WorkflowExecutor for NativeExecutor {
 }
 
 // ---------------------------------------------------------------------------
-// 跨节点 steer 生产桥（M-4）：reclaim + session marker 去重 + Returned 转下一条正常消息
+// 跨节点 steer 生产桥（M-4 + P3 M-P1-4）：epoch 判活回收 + session marker 去重
+// + Returned/滞留 pending 转 follow-up（跨链准入锁内入队）
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
-struct SteerBridge {
-    deps: Arc<AgentDeps>,
-    stores: Arc<NativeStores>,
-    slice_runs: Arc<SliceRunStore>,
-    config: NativeKernelConfig,
+pub(crate) struct SteerBridge {
+    pub(crate) deps: Arc<AgentDeps>,
+    pub(crate) stores: Arc<NativeStores>,
+    pub(crate) slice_runs: Arc<SliceRunStore>,
+    pub(crate) config: NativeKernelConfig,
+}
+
+/// 领取引用判活（M-P1-4②）：`dispatched_run_id = durable_run_id:lease_epoch`——
+/// 该 run 当前行 `state == Running` **且** `lease_epoch` 与记录一致才算活。
+/// 崩溃后被新 attempt（epoch+1）接管时旧 dispatched 行**立即视为 stale 可回收**，
+/// 不再因「run 仍是 Running」而延迟到 run 结束（旧代码 169s+ 滞留根因）。
+/// 旧二进制遗留的裸 run id（无 epoch 后缀）回退旧口径（只看 state）。
+async fn dispatched_ref_alive(runs: &SliceRunStore, rec: &str) -> bool {
+    let (durable, epoch) = split_dispatched_ref(rec);
+    let Ok(Some(r)) = runs.inner().get(durable).await else {
+        return false;
+    };
+    match epoch {
+        Some(e) => r.state == RunState::Running && r.lease_epoch == e,
+        None => r.state == RunState::Running,
+    }
 }
 
 impl SteerBridge {
@@ -1596,27 +1618,40 @@ impl SteerBridge {
         }
     }
 
-    async fn tick(
-        &self,
-        runner: &adk_runner::Runner,
-        identity: &adk_core::AdkIdentity,
-        current_run_id: &str,
-    ) {
-        // 1) 回收超期 dispatched（原 attempt 非 Running 才回收——活着的 attempt 内存 inbox 不碰）。
+    /// 超期 `dispatched` 回收（P3 M-P1-4①②，活跃桥 tick 与常驻 reconcile 共用）：
+    /// - 判活按 epoch（[`dispatched_ref_alive`]）；run 引用 NULL（reconcile 兜底认领的行，
+    ///   认领后进程崩溃的残留）一律不活；
+    /// - 会话历史已带该 marker（投递成功但状态更新丢失）→ 改 `delivered`，不重投；
+    /// - 否则回 `pending`（活跃桥/常驻兜底谁先抢到谁处理，marker 去重 + 幂等键防双投）。
+    ///
+    /// 返回回收行数。
+    pub(crate) async fn reclaim_stale_dispatched(&self) -> usize {
         let cutoff = chrono::Utc::now().timestamp_micros()
             - self
                 .config
                 .steer_reclaim_after
                 .as_micros()
                 .min(i64::MAX as u128) as i64;
-        if let Ok(stale) = self.stores.steer.stale_dispatched(cutoff).await {
-            for item in stale {
-                if let Some(orig_run) = &item.dispatched_run_id
-                    && matches!(self.slice_runs.inner().get(orig_run).await, Ok(Some(r)) if r.state == RunState::Running)
-                {
-                    continue;
-                }
-                if let Some(mid) = &item.marker_steer_id
+        let Ok(stale) = self.stores.steer.stale_dispatched(cutoff).await else {
+            return 0;
+        };
+        let mut reclaimed = 0usize;
+        for item in stale {
+            let alive = match &item.dispatched_run_id {
+                Some(rec) => dispatched_ref_alive(&self.slice_runs, rec).await,
+                None => false,
+            };
+            if alive {
+                continue;
+            }
+            if let Some(mid) = &item.marker_steer_id {
+                let identity = (|| {
+                    let tenant = Uuid::parse_str(&item.app_name).ok()?;
+                    let owner = Uuid::parse_str(&item.user_id).ok()?;
+                    let session = Uuid::parse_str(&item.session_id).ok()?;
+                    crate::identity::identity_of(tenant, owner, session).ok()
+                })();
+                if let Some(identity) = &identity
                     && self.session_has_marker(identity, mid).await
                 {
                     let _ = self
@@ -1626,11 +1661,115 @@ impl SteerBridge {
                         .await;
                     continue;
                 }
-                let _ = self.stores.steer.requeue(&item.steer_id).await;
+            }
+            if self.stores.steer.requeue(&item.steer_id).await.is_ok() {
+                reclaimed += 1;
             }
         }
+        reclaimed
+    }
 
-        // 2) 拉取 pending 并投递本机 Runner::steer。
+    /// 常驻兜底（P3 M-P1-4①）：无活跃 native run 的会话，滞留 `pending` steer 转
+    /// follow-up run（用户 turn = steer 文本，与 `SteerOutcome::Returned` 同一语义与
+    /// 幂等键 `steer-returned:{steer_id}`）。覆盖「run 结束后到达 / 执行节点崩溃后
+    /// 无新 attempt 接管」的滞留面——旧代码要等下一次 run 入队才被桥拉走。与活跃
+    /// 桥 tick 的互斥：`claim_pending_session` CAS 认领（谁先抢到谁处理）+ 幂等键
+    /// 防双建 run。返回转投条数。
+    pub(crate) async fn followup_pending_without_active_run(&self) -> usize {
+        let Ok(sessions) = self.stores.steer.pending_sessions().await else {
+            return 0;
+        };
+        let mut converted = 0usize;
+        for (app, user, sid) in sessions {
+            let (Ok(tenant_id), Ok(owner_id), Ok(session_id)) = (
+                Uuid::parse_str(&app),
+                Uuid::parse_str(&user),
+                Uuid::parse_str(&sid),
+            ) else {
+                continue;
+            };
+            // 活跃 run 在（Queued/Running/Waiting）：Queued/Running 交给桥内 tick，
+            // Waiting（审批停靠）等唤醒后由新 attempt 桥投递——都不在此转投。
+            let active = self
+                .slice_runs
+                .list(
+                    adk_core::RunFilter::default()
+                        .queue(self.config.queue.clone())
+                        .app_name(app.clone())
+                        .session_id(sid.clone())
+                        .states([RunState::Queued, RunState::Running, RunState::Waiting])
+                        .limit(1),
+                )
+                .await;
+            if matches!(active, Ok(v) if !v.is_empty()) {
+                continue;
+            }
+            let Ok(items) = self
+                .stores
+                .steer
+                .claim_pending_session(&app, &user, &sid)
+                .await
+            else {
+                continue;
+            };
+            for item in items {
+                if let Some(mid) = &item.marker_steer_id {
+                    let identity = (|| {
+                        let tenant = Uuid::parse_str(&app).ok()?;
+                        let owner = Uuid::parse_str(&user).ok()?;
+                        let session = Uuid::parse_str(&sid).ok()?;
+                        crate::identity::identity_of(tenant, owner, session).ok()
+                    })();
+                    if let Some(identity) = &identity
+                        && self.session_has_marker(identity, mid).await
+                    {
+                        let _ = self
+                            .stores
+                            .steer
+                            .set_status(&item.steer_id, "delivered")
+                            .await;
+                        continue;
+                    }
+                }
+                let text = item.text.trim().to_string();
+                if text.is_empty() {
+                    let _ = self
+                        .stores
+                        .steer
+                        .set_status(&item.steer_id, "returned_empty")
+                        .await;
+                    continue;
+                }
+                match self
+                    .enqueue_followup_run(&item.steer_id, tenant_id, owner_id, session_id, &text)
+                    .await
+                {
+                    Ok(()) => converted += 1,
+                    Err(e) => {
+                        tracing::warn!(
+                            steer_id = %item.steer_id,
+                            error = %e,
+                            "无活跃 run 滞留 pending steer 转 follow-up 失败，回 pending 下轮重试"
+                        );
+                        let _ = self.stores.steer.requeue(&item.steer_id).await;
+                    }
+                }
+            }
+        }
+        converted
+    }
+
+    async fn tick(
+        &self,
+        runner: &adk_runner::Runner,
+        identity: &adk_core::AdkIdentity,
+        current_run_id: &str,
+        current_epoch: u64,
+    ) {
+        // 1) 回收超期 dispatched（epoch 判活——本 attempt 仍持该 epoch 才算活）。
+        self.reclaim_stale_dispatched().await;
+
+        // 2) 拉取 pending 并投递本机 Runner::steer（领取引用带 epoch）。
         let Ok(items) = self
             .stores
             .steer
@@ -1638,7 +1777,7 @@ impl SteerBridge {
                 identity.app_name.as_ref(),
                 identity.user_id.as_ref(),
                 identity.session_id.as_ref(),
-                current_run_id,
+                &format_dispatched_ref(current_run_id, current_epoch),
             )
             .await
         else {
@@ -1757,6 +1896,31 @@ impl SteerBridge {
         ) else {
             return;
         };
+        match self
+            .enqueue_followup_run(steer_id, tenant_id, owner_id, session_id, text.trim())
+            .await
+        {
+            Ok(()) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "steer Returned 转下一条消息入队失败，回 pending 重试");
+                let _ = self.stores.steer.requeue(steer_id).await;
+            }
+        }
+    }
+
+    /// Returned / 滞留 pending → follow-up run 的统一入队口（P3 M-P1-4③）：
+    /// 走与 `POST /run` submit 完全相同的 `session:{id}` 跨链准入锁路径（锁内查
+    /// legacy `attended` 非终态 + enqueue），消除与 purge/取消/新 POST 的竞态窗。
+    /// 幂等键 `steer-returned:{steer_id}`：多次重试/并发节点同时转投都返回同一
+    /// follow-up run（DurableRunStore 唯一索引原子兜底），绝不丢消息也绝不重复开 run。
+    async fn enqueue_followup_run(
+        &self,
+        steer_id: &str,
+        tenant_id: Uuid,
+        owner_id: Uuid,
+        session_id: Uuid,
+        text: &str,
+    ) -> AppResult<()> {
         let team_row = self
             .deps
             .db
@@ -1766,9 +1930,8 @@ impl SteerBridge {
         let team_id = match team_row {
             Ok(Some(r)) => r.team_id,
             other => {
-                tracing::warn!(session_id = %session_id, ok = other.is_ok(), "steer Returned 读取会话 team_id 失败，回 pending 重试");
-                let _ = self.stores.steer.requeue(steer_id).await;
-                return;
+                tracing::warn!(session_id = %session_id, ok = other.is_ok(), "steer follow-up 读取会话 team_id 失败");
+                return Err(AppError::Invalid("会话行不存在，无法解析 team_id".into()));
             }
         };
         let biz_id = Uuid::now_v7().to_string();
@@ -1777,15 +1940,13 @@ impl SteerBridge {
             trace_id: format!("trace-steer-returned-{steer_id}"),
             messages: vec![wire::dto::RunMessage {
                 role: "user".into(),
-                text,
+                text: text.to_string(),
             }],
             attachments: Vec::new(),
             model_override: None,
             thinking: false,
         };
-        // 确定性幂等键 `steer-returned:{steer_id}`：多次重试/并发节点同时转投都返回同一 follow-up run，
-        // 由 DurableRunStore 唯一索引原子兜底，绝不丢消息也绝不重复开 run。
-        match enqueue_native_run_inner(
+        let res = submit_with_cross_chain_lock(
             &self.deps,
             &self.slice_runs,
             &self.stores.steer,
@@ -1798,19 +1959,20 @@ impl SteerBridge {
             adk_core::OnConflict::Enqueue,
             format!("steer-returned:{steer_id}"),
         )
-        .await
-        {
+        .await;
+        match res {
             Ok(_) => {
                 let _ = self
                     .stores
                     .steer
                     .set_status(steer_id, "followup_enqueued")
                     .await;
+                Ok(())
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "steer Returned 转下一条消息入队失败，回 pending 重试");
-                let _ = self.stores.steer.requeue(steer_id).await;
-            }
+            // Conflict（并发键被新 POST 占用 / legacy 互斥 / 锁忙 / 终态收尾 409）：
+            // 回 pending 让活跃 run 的桥 tick 经 `Runner::steer` 投递或下轮重试——
+            // 绝不在此标记已投递防丢消息。
+            Err(e) => Err(e),
         }
     }
 }
