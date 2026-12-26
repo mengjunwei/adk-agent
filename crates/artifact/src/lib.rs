@@ -5,6 +5,10 @@ use sha2::{Digest, Sha256};
 use util::{AppError, AppResult};
 use uuid::Uuid;
 
+/// 框架标准件适配桥（item 150）：`adk_artifact::ArtifactService` trait 出口——
+/// 键/版本/权限/Part 映射口径见模块文档与蓝图 §10。
+pub mod adk_adapter;
+
 pub const MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
 
 fn now_utc() -> sea_orm::prelude::DateTimeUtc {

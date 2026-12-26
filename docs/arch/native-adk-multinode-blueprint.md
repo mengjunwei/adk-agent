@@ -630,3 +630,75 @@ impl agent::native_kernel::SessionFrameBus for BusFrameBridge {
 6. **附件恢复与压缩/board parity 未在切片完全展开**：切片 `run_attempt` 暂未接 `precompact`、七桶 breakdown 测量、board digest drain 与附件归一化（`attachments` 在恢复 JSON 中为空，`durable.rs:527` 既有局限），已在 §5 P1 列为上线必补差并给出 `service.rs` 对应行号，未隐藏差异。测试全部用文本与工具/审批脚本覆盖核心多节点状态机。
 7. **审批 REST 卡片桥与前端「回填后如何恢复流」交互未做前端联调**（**P2 已闭环**：见 §5「P2 落地记录」B —— 前端真实链为 `approval_requested` 帧 + `GET /approvals` 窄表卡 → `POST /approve` → 空文本 `POST /run` 挂回，native 已全覆盖且 wire/前端零改动；以下为切片期原文）：本切片 T4 直接测 `control.approve` + bus 订阅跨 park/恢复全过程（订阅者全程不断开 bus，能先后收到 park 的 Held `RunInterrupted` 与恢复后的 `RunFinished`）。而生产前端在收到 Held `RunInterrupted` 后按既有协议关流，审批批准后如何重挂流/发请求必须按 §5 P2 方案核实兼容（不能未经核对就断言前端零改动端到端已通）。wire 协议本身不需要新增变体或 bump 版本。
 8. **`WorkerHandle::abort()` 与优雅停机差异**：切片 T4 在 park 后 abort A（park 不占租约故安全）、T5b 用 abort 模拟崩溃。生产中 `NativeWorker::shutdown(self).await` 走框架优雅停机（`worker.rs:2007-2010`：停止认领、等在途 attempt 写完 outcome 再退出），正在执行中的 run 若 `run_timeout` 为 None 会一直跑到自然结束才停机——集群滚动发布 P1 须配 `run_timeout`（例如 5–10 分钟）或发布前先 drain 超时强制取消/放弃租约，否则滚动重启会被超长 run 卡住。本切片 `NativeKernelConfig::worker_config` 未设 `run_timeout`（`DurableWorkerConfig` 默认 `None`，`worker.rs:349`），P1 建议把 `run_timeout` 做成配置项默认 `Some(Duration::from_secs(600))`。
+
+---
+
+## 10. 自建产物域 → 框架 adk_artifact::ArtifactService 适配（item 150，2026-12-27）
+
+**范围红线**：`crates/artifact` 既有出站域 API/行为/测试零变化；`server-core` 装配仅**新增**注入点（`DomainServices.adk_artifacts`，attachments feature 门控）；wire/前端/schema 零改动；无 HTTP 路由暴露框架接口——纯库层适配 + 测试。适配桥委托与既有 `DomainServices.artifacts` **同一** `artifact::ArtifactService` 实例（同库同存储）。
+
+### 10.1 键映射（框架三元组 → 我方存储身份）
+
+| 框架参数 | 我方落点 | 校验 |
+|---|---|---|
+| `app_name` | `attachments.tenant_id` | 须为 UUID（非法 → InvalidInput `artifact.invalid_identifier`） |
+| `user_id` | `attachments.owner_user_id` | 同上 |
+| `session_id` | `attachments.session_id` | 须为 UUID；保留段 `"user"` 全量拒绝（`artifact.reserved_session_id`，与框架同码同文案） |
+| `file_name` 带 `user:` 前缀 | 用户级作用域 → `session_id = NULL` 行 | 恰好复用出站域「会话归属解除」空档语义 |
+| `file_name` | 对象 key `uploads/{tenant}/{user}/{attachmentId}/{名}` 末段 | 框架名校验（空/路径分隔/`..`，同框架规则同码）→ `user:` 后裸名 → `sanitize_filename` → ASCII 小写（与 `storage::normalize_key` 同形） |
+
+逻辑名身份与物理 key 同形 ⇒ `Report.TXT` 与 `report.txt` 在适配层是同一产物的两个版本（我方身份口径的映射收敛；框架按原名分身）。校验序与 `InMemoryArtifactService` 一致：文件名 → 保留会话段 → 三元组 UUID 形（三元组全量校验，`user:` 名亦不豁免会话参数）。
+
+### 10.2 版本语义
+
+每次保存 = 一条新 attachments 行 + 一个新对象（**行即不可变版本**）。版本号 = 同 (tenant, user, 作用域, 逻辑名) 行集按 `(created_at, id)` 升序的 1 基**秩**：
+
+- 不带版本保存 → 追加下一秩；实例内 `save_lock` 互斥使「并发保存各得其一版」契约成立（模块化单体 = 单进程单装配实例；跨进程并发不在契约面——适配桥无路由暴露，不构成该场景）。
+- 已存在版本 → `ErrorCategory::Conflict`（`artifact.version_exists`，与框架同码）。
+- **已知取舍一（空洞版本）**：带 `v > 行数+1` 的保存 → InvalidInput `artifact.version_gap`；非正版本号（`v <= 0`）同码拒绝（秩从 1 起；参考实现对 `Some(0)` 的物化是未文档化边角，不复刻）。框架参考实现允许跳版物化；共享表无版本元数据列（schema 零改动红线）下秩语义不可表示中间占位。
+- **已知取舍二（序号压缩）**：删除中间版本后，剩余行秩重排（原 v3 顶到秩 2）；框架保号（`[3,1]`）vs 适配器 `[2,1]`。内容等价处有测试锁定（`delete_version_semantics_and_rank_compression`）。
+- `versions()` 返回**降序**（新→旧）：trait 文档写 ascending，但 InMemory/File 两个参考实现行为均降序——适配层从实现。
+- 删不存在版本 → Ok 幂等（与两参考实现一致）。
+
+### 10.3 权限映射（框架 trait 无权限概念——适配层安全核心）
+
+- **读/列/删全部行查询恒以 `(tenant_id = app_name, owner_user_id = user_id)` 双过滤**——行集永不出寻址身份的作用域：跨用户/跨租户访问按 NotFound/空集收敛（与框架 not_found 口径一致，不泄漏存在性）。
+- `load` 复用出站域 `read()`：属主校验 + sha256 digest 兜底（防御纵深，行集已过滤故属主校验恒过）。
+- `user:` 作用域 = session NULL 行；list 合并「会话行 ∪ 用户级行」并按框架口径以 `user:` 前缀回显。
+- 写面身份存在性由 FK 兜底：`owner_user_id` FK→users、`session_id` FK→sessions（不存在的会话 id 落库即败 → Internal）。
+- 实例内保存互斥（见 10.2）。
+
+### 10.4 Part 载荷映射与 mime 口径
+
+- `Text` → UTF-8 字节；`InlineData` → 内联字节；`FileData` 与控制面六变体（Thinking/FunctionCall/FunctionResponse/ServerToolCall/ServerToolResponse/EmbeddedResource）→ InvalidInput `artifact.unsupported_part`。归因口径（评审 R1 修正）：与框架 GCS 后端**真正同款**的只是控制面六变体的拒绝（`gcs.rs` plan_upload 同样 invalid_input）；GCS 对 `FileData` 实为**存 URI 引用**（空体 + mime 落对象 metadata，仅空 URI 拒）且载入可重建 FileData/Text 身份——我方无 metadata 列、载入恒重建 InlineData，收 FileData 会产 0 字节哑产物，故 FileData 的拒绝是我方**内容库口径的额外收紧**，非同款照搬（`adk_adapter.rs` 模块文档同句归因随下次触码批次同步——本批 docs-only 红线不改 .rs）。
+- 载入重建 `Part::InlineData { mime_type: 行 mime, data }`——字节内容往返保真，Part 变体不保留（框架 file 后端以 JSON 整存 Part、GCS 后端存原始字节，我方取 GCS 形态）。mime 我方 sniff 口径（magic bytes；文本兜底 octet-stream）。
+- 20MB 上限适配层前置判定 → InvalidInput `artifact.payload_too_large`（`store()` 自带 ObjectStore 超限出口不被触达）。
+
+### 10.5 共表语义与装配注入
+
+- **共表**：适配器与出站附件共用 attachments 表（schema 零改动）。HTTP 上传行出现在适配层 list/list_user 视图（session NULL 行以 `user:` 前缀投影），适配层落的行对出站域 `/api/files/{id}` 读路径可见——同一用户产物库的两个入口，非隔离命名空间。`delete_user`（主体擦除）按行集全集执行，含出站入口行。
+- **装配**：`DomainServices.adk_artifacts: Option<Arc<dyn adk_artifact::ArtifactService>>`（`#[cfg(feature = "attachments")]`），`build_domain_services` 内由同一 artifacts 实例构造 `AdkArtifactAdapter` 注入；结构体 literal 单点（lib.rs:744 段）同步。`server-core` 的 `attachments` feature 增 `dep:adk-artifact`；`crates/artifact` 增 `adk-artifact`/`adk-core`（trait 签名必需）/`async-trait`（均为依赖树既有件，根 `[workspace.dependencies]` 注册 `adk-artifact = "3.1.0"`，锁内同版零新增包）。
+
+### 10.6 测试对照（离线；SQLite 临时文件 + local 对象存储，`adk_adapter_test.rs` 9 例 + server-core 注入点 1 例）
+
+| 测试函数 | 验证点 |
+|---|---|
+| `save_load_roundtrip_versions_and_conflict_match_inmemory` | save→load 往返（字节保真）、版本号从 1 追加、显式重写 Conflict（类别+码一致）、versions 降序 [2,1]、缺失名/越界版本/缺失 versions not_found——与 InMemory 参照逐步对拍 |
+| `list_session_filter_and_user_scope_shared_match_inmemory` | list 会话过滤 ∪ 用户级合并、`user:` 前缀回显、`user:` 跨会话可读、保留会话段拒绝——双侧对拍 |
+| `cross_user_and_cross_tenant_isolation` | 跨用户 load/versions not_found、list 空集、delete 幂等零副作用、跨租户 not_found |
+| `oversize_and_non_content_parts_rejected` | >20MB / FileData / FunctionCall → InvalidInput，被拒零残留 |
+| `explicit_gap_version_rejected_next_appendable` | 空洞版本 `artifact.version_gap` 拒绝、下一秩可追加 |
+| `concurrent_saves_get_distinct_versions` | 5 并发保存版本互异连续 {1..5}、versions [5,4,3,2,1] |
+| `delete_version_semantics_and_rank_compression` | 删指定版本、序号压缩取舍（适配器 [2,1] vs 参照保号 [3,1] 对照锁定）、幂等删、全删收口 |
+| `list_user_delete_user_subject_face` | 主体导出含出站入口行（共表）、排序 (session,name,version)、擦除计数与收口 |
+| `health_check_and_invalid_identifiers` | 健康探针、穿越/空名（同码双侧）、非 UUID 三元组 InvalidInput、保留会话段 save |
+| `adk_artifact_bridge_injected_and_callable`（server-core lib） | 装配注入点 Some、dyn trait health_check 可调、既有 artifacts 面不受影响；独立 ADK_DATA_DIR 避让 adk-runs.db 双池锁 |
+
+### 10.7 遗留与风险
+
+1. **秩语义两取舍**（10.2）在框架重度依赖跳版/保号的消费方出现前需回看——当前框架生态（ScopedArtifacts）恒 `version: None`，不受影响。
+2. **多实例并发**：版本号分配的互斥是实例内的；未来若适配桥被多处装配或暴露为路由，需把版本分配收敛到共享存储层（CAS/唯一索引）。
+3. **共表投影**：出站行与适配行无标记位区分（schema 零改动约束）——`list_user`/`delete_user` 的全集语义是特性而非缺陷，但消费方需知晓擦除覆盖出站附件。
+4. **versions() 文档/实现分歧**（trait 文档 ascending vs 参考实现降序）已按实现对齐；框架若未来改实现文档化口径，适配层需跟随。
+5. **delete 未参与 `save_lock` 的秩错位窄窗口**（评审 R2 备忘）：save 持锁判秩而 `delete`/`delete_user` 不持锁——同产物并发保存+删除交叠时，`SaveResponse` 回报的版本号可能事后与实际秩差一（版本行仍不可变、无数据损坏；出站域入口本就不经该锁）；未来接线生产消费方时 delete 侧同锁，或随第 2 条一并收敛存储层 CAS。
+6. **会话 purge 的 `user:` 作用域迁移语义**（评审 R3 备忘）：会话行删除时 `attachments.session_id` 走 FK ON DELETE SET NULL——该会话名下适配器落的行**静默迁入用户级作用域**（list/list_user 视角变为 `user:` 前缀、跨会话可见；owner 过滤不变仍仅属主可见），与出站域「会话删除后附件仍归用户」（设计 §2.2）同源；框架参考实现无此迁移概念（按会话目录隔离），消费方需知悉 purge 后产物归属视角变化。
