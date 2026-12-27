@@ -1,9 +1,10 @@
-//! 审计域：AuditRecorder 实现（写 audit_logs 分区表）+ 检索。会话级 TTL 归档已随
-//! 软删机制退役（2026-12-20 owner 裁定：删除一律硬删，无「已归档会话」待清理面）。
-//! 依赖 http-api 属设计钦定例外（trait 定义在 http-api，§1.2 audit 条目）；
-//! 本 crate 不含任何 axum 代码。
+//! 审计实现面（原 audit crate 整体并入，item 170 期 3；协议 trait 真身归本 crate
+//! 的 [`super`] 协议面——上游 adk-auth 内嵌审计同形，L 层逆向边消灭）：
+//! AuditRecorder 实现（写 audit_logs 分区表）+ 检索 + 治理审计桥。会话级 TTL 归档
+//! 已随软删机制退役（2026-12-20 owner 裁定：删除一律硬删，无「已归档会话」待清理面）。
+//! 本模块不含任何 axum 代码。
+use super::{AuditEntry, AuditRecorder};
 use futures::future::BoxFuture;
-use http_api::audit::{AuditEntry, AuditRecorder};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
@@ -153,12 +154,12 @@ impl AuditRecorder for AuditRecorderImpl {
 /// 审计检索协议实现（Task 13 ledger ⑤）：server-core 装配以本实现直填
 /// `Inner.audit_query`（trait 归 http-api；inventory 注册链已移除——装配直填即直接
 /// 链接，天然免疫 gc-sections 丢弃）。
-impl http_api::audit::AuditQueryProvider for AuditRecorderImpl {
+impl super::AuditQueryProvider for AuditRecorderImpl {
     fn query(
         &self,
         tenant_id: Uuid,
-        filter: http_api::audit::AuditQueryFilter,
-    ) -> BoxFuture<'static, util::AppResult<Vec<http_api::audit::AuditLogRow>>> {
+        filter: super::AuditQueryFilter,
+    ) -> BoxFuture<'static, util::AppResult<Vec<super::AuditLogRow>>> {
         let this = AuditRecorderImpl {
             db: self.db.clone(),
             redactor: util::redact::Redactor::new(),
@@ -173,7 +174,7 @@ impl http_api::audit::AuditQueryProvider for AuditRecorderImpl {
             let rows = this.query(tenant_id, q).await?;
             Ok(rows
                 .into_iter()
-                .map(|d| http_api::audit::AuditLogRow {
+                .map(|d| super::AuditLogRow {
                     id: d.id,
                     created_at: d.created_at,
                     team_id: d.team_id,
@@ -360,7 +361,7 @@ impl adk_core::audit_log::AuditRecorder for AdkAuditBridge {
             "actor": actor_json,
             "ext": draft.ext,
         });
-        let entry = http_api::audit::AuditEntry {
+        let entry = super::AuditEntry {
             tenant_id: Some(tenant),
             team_id: team,
             user_id: user,
@@ -369,7 +370,7 @@ impl adk_core::audit_log::AuditRecorder for AdkAuditBridge {
             resource_id: session,
             detail: Some(detail),
             ip: "unknown".to_string(),
-            trace_id: http_api::error_map::new_trace_id(),
+            trace_id: util::id::new_trace_id(),
             timestamp: chrono::Utc::now(),
         };
         self.inner

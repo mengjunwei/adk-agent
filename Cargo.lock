@@ -1004,34 +1004,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "audit"
+name = "auth"
 version = "0.1.0"
 dependencies = [
  "adk-core",
  "async-trait",
- "chrono",
- "config",
- "db-core",
- "db-entities",
- "db-migration",
- "futures",
- "http-api",
- "sea-orm",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "tracing",
- "transcript",
- "util",
- "uuid",
-]
-
-[[package]]
-name = "auth"
-version = "0.1.0"
-dependencies = [
- "async-trait",
+ "auth",
  "chrono",
  "config",
  "db-core",
@@ -6391,7 +6369,6 @@ dependencies = [
  "approval",
  "async-trait",
  "attachments",
- "audit",
  "auth",
  "axum",
  "base64 0.22.1",
@@ -8076,6 +8053,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "ts-rs",
  "uuid",

@@ -306,7 +306,7 @@ pub(crate) struct DomainServices {
     /// ——单实例多消费，审查 M-2 口径）。具体类型（非 dyn）持有以支持双 trait coerce
     /// （AuditRecorder / AuditQueryProvider）。
     #[cfg(feature = "audit")]
-    pub audit: Arc<audit::AuditRecorderImpl>,
+    pub audit: Arc<auth::audit::AuditRecorderImpl>,
     /// 治理审计挂点（对账裁定项二，audit feature）：框架 AuditTrail（AdkAuditBridge
     /// 后端 = 上 audit 实例）——attended（AgentDeps）已直填，goal 装配经
     /// assemble_goal_for_serve 从此携出注入 GoalAssemblyInput。feature 关闭时无此
@@ -411,8 +411,8 @@ pub(crate) async fn build_domain_services(
     // 构造移入域装配段——DomainServices.audit 携出，http state 双填（audit/
     // audit_query）与框架治理审计（AuditTrail 适配器）共享同一实例（审查 M-2 口径）。
     #[cfg(feature = "audit")]
-    let audit_impl: Arc<audit::AuditRecorderImpl> =
-        Arc::new(audit::AuditRecorderImpl::new(db.as_ref().clone()));
+    let audit_impl: Arc<auth::audit::AuditRecorderImpl> =
+        Arc::new(auth::audit::AuditRecorderImpl::new(db.as_ref().clone()));
     // 治理审计接线（对账裁定项二）：框架 adk_core::AuditTrail 挂点——AdkAuditBridge
     // 以同一 AuditRecorderImpl 实例为后端（写路径复用：脱敏 + trace_id 并入），
     // attended（AgentDeps.audit）与 goal worker（GoalWorkerConfig.audit）两路径
@@ -422,8 +422,8 @@ pub(crate) async fn build_domain_services(
     #[cfg(feature = "audit")]
     let adk_audit_trail = adk_core::audit_log::AuditTrail::new(std::sync::Arc::new(
         // 组织基座 Task 4.5：租户归属随请求上下文走（审计行按 actor 租户/会话
-        // 反查落，见 audit::AdkAuditBridge），桥级默认租户（V1 单租户遗留）移除
-        audit::AdkAuditBridge::new(audit_impl.clone()),
+        // 反查落，见 auth::audit::AdkAuditBridge），桥级默认租户（V1 单租户遗留）移除
+        auth::audit::AdkAuditBridge::new(audit_impl.clone()),
     ))
     // 旁路语义（评审 I1 收口）：审计写失败只 Warn 不拒已裁决的动作——与注释群
     // "审计是旁路，不得挡已裁决的放行/拒绝"一致；框架默认 Block 的 fail-closed
@@ -5150,8 +5150,8 @@ mod tests {
     /// standing/deny 裁决与框架 governed path 事件落 audit_logs 表的闭环断言面
     /// （原 AuditSpy 只验透传接线；现经适配器直落表，断言升级为真库行）。
     fn adk_audit_trail_of(db: &db_core::Database) -> adk_core::audit_log::AuditTrail {
-        adk_core::audit_log::AuditTrail::new(std::sync::Arc::new(audit::AdkAuditBridge::new(
-            std::sync::Arc::new(audit::AuditRecorderImpl::new(db.clone())),
+        adk_core::audit_log::AuditTrail::new(std::sync::Arc::new(auth::audit::AdkAuditBridge::new(
+            std::sync::Arc::new(auth::audit::AuditRecorderImpl::new(db.clone())),
         )))
         // 旁路语义（与 attended 接线同款，评审 I1 收口）
         .with_failure_mode(adk_core::audit_log::AuditFailureMode::Warn)
@@ -5161,7 +5161,7 @@ mod tests {
     /// 覆盖（last-writer-wins 污染）曾致「落库成功」读数不可信——此 recorder
     /// per-test 独立计数/存错，结局零污染。
     struct CapturingRecorder {
-        inner: audit::AdkAuditBridge,
+        inner: auth::audit::AdkAuditBridge,
         calls: std::sync::atomic::AtomicUsize,
         oks: std::sync::atomic::AtomicUsize,
         digests: std::sync::atomic::AtomicUsize,
@@ -5459,9 +5459,9 @@ mod tests {
         // 治理审计挂点（捕获 recorder 直包真库——落表闭环断言 + 本测试专属结局观测；
         // get_mut 失败显式 panic：装配必达语义下静默丢失不容许）
         let cap = std::sync::Arc::new(CapturingRecorder {
-            inner: audit::AdkAuditBridge::new(std::sync::Arc::new(audit::AuditRecorderImpl::new(
-                db.clone(),
-            ))),
+            inner: auth::audit::AdkAuditBridge::new(std::sync::Arc::new(
+                auth::audit::AuditRecorderImpl::new(db.clone()),
+            )),
             calls: std::sync::atomic::AtomicUsize::new(0),
             oks: std::sync::atomic::AtomicUsize::new(0),
             digests: std::sync::atomic::AtomicUsize::new(0),

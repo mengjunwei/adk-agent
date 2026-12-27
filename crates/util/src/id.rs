@@ -21,3 +21,12 @@ static DEFAULT: OnceLock<UuidV7Generator> = OnceLock::new();
 pub fn new_id() -> Uuid {
     DEFAULT.get_or_init(|| UuidV7Generator).new_id()
 }
+
+/// 32 hex trace id（与 telemetry traceparent 同源口径；原 http-api error_map
+/// 产物，item 170 期 3 随 audit 实现面并入 auth 下沉——L0 id 基元，trace 关联
+/// 的唯一生成出口）。
+pub fn new_trace_id() -> String {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(Uuid::now_v7().as_bytes());
+    d.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}

@@ -184,13 +184,15 @@ adk-agent/
 │  │  │                 + refresh 轮换（无黑名单，消除 fail-closed）
 │  │  │                 authz——组织树 / 角色 / 授权簿 grants / 祖孙闭包继承 / 六步判定
 │  │  │                 + 短 TTL 缓存（kv-core 随并入带入）
-│  │  ├─ mcp            MCP 域服务：L2 装配薄适配（配置映射/命名空间/探活）+ admin 模块
-│  │  │                 管理面（原 mcp-admin crate，item 160 期 4 并入，feature "admin"
-│  │  │                 门控）：mcp_servers 配置 CRUD/加密/失效广播；配置消费走
-│  │  │                 adk-tool McpToolset（初始配置经 admin-cli 导入；前端管理页二期）
-│  │  └─ audit          审计记录服务 + 分区归档（实现 AuditRecorder 接口——接口定义在
-│  │                    http-api 并经 inventory 注册挂载 tower layer；audit 自身不含
-│  │                    axum 代码；feature 关闭时 layer 无注册者自动 no-op）
+│  │  │                 audit——审计协议面（AuditRecorder/AuditQueryProvider）+ 实现
+│  │  │                 （audit_logs 分区表落库 + 治理审计桥；feature "audit" 门控，
+│  │  │                 item 170 期 3 随原 audit crate 并入——上游 adk-auth 内嵌审计
+│  │  │                 精确同形，唯一 L 层逆向边 audit→http-api 消灭；http-api 经
+│  │  │                 re-export shim 消费 call site 零断）
+│  │  └─ mcp            MCP 域服务：L2 装配薄适配（配置映射/命名空间/探活）+ admin 模块
+│  │                    管理面（原 mcp-admin crate，item 160 期 4 并入，feature "admin"
+│  │                    门控）：mcp_servers 配置 CRUD/加密/失效广播；配置消费走
+│  │                    adk-tool McpToolset（初始配置经 admin-cli 导入；前端管理页二期）
 │  └─ 装配层
 │     ├─ server-core    trait→实现 DI 绑定 / 模块生命周期（见 §5）/ solo/cluster 装配 / 入网退网
 │     ├─ http-api       axum REST+SSE：统一信封 / 错误码分段 / 两段式删除 / 上传 / 静态托管
@@ -232,7 +234,7 @@ adk-agent/
 | `auth`（不可关） | auth（authn/authz 模块）/db-* | 认证与租户隔离基座，恒开 |
 | `mcp` | mcp（含 admin 管理面模块） | 无 MCP 管理 API/探测；agent 的 MCP 工具挂载仍在（adk-tool McpToolset 随 `agent` 恒开）；skill 域（已落地）依赖此管理面为**运行时工具供给**（mcp 动态工具不进 allowed-tools 快照，Permissive 兜底）而非 crate feature——adk-skill/adk-plugin 3.0.0 均无 mcp feature（mcp 在 adk-tool），原"feature 图声明 `= ["mcp"]`"表述与锁定源码不符，2026-12-06 偏差留痕更正 |
 | `attachments` | attachments（含 artifact 模块） | 无图片/文档归一化与出站产物服务；>64KB 事件外置路径仍在（storage 属基座） |
-| `audit` | audit | 审计 tower layer 无注册者，自动 no-op |
+| `audit` | auth 的 audit 模块（实现面；协议面无条件编译） | 审计 tower layer 无注册者，自动 no-op |
 | `sandbox-*` | approval（含 sandbox 模块） | 无沙箱时 shell 执行默认拒绝（Deny-all），需显式审批策略开启 |
 | `oidc` | auth/authn 的 SSO 模块 | 仅本地账号登录 |
 | 二期域（`scheduler`/`skill`/`plugin`/`board`/…） | 各自 crate | 落地时按同模式追加 feature |

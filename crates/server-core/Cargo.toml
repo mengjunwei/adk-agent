@@ -16,7 +16,7 @@ default = ["mcp", "attachments", "audit", "approval", "sandbox", "skill"]
 # server-core 装配必须保持一致（否则 Inner 构造缺字段/多字段）
 mcp = ["mcp/admin", "mcp/sqlite", "http-api/mcp"]
 attachments = ["attachments/artifact", "dep:adk-artifact", "http-api/attachments"]
-audit = ["dep:audit"]
+audit = ["auth/audit"]  # 透传改一行（原 dep:audit——audit 实现面已并入 auth::audit，item 170 期 3）
 # skill 管理面（二期 skill P2 Task 5）：透传 http-api/skill（mcp 联动同款——
 # Inner.skill 字段与路由面随 feature 编译）；运行时 kill switch 是 cfg.skill.enabled
 # （默认 false）——feature 控编译面，开关控装配面，双层自洽
@@ -75,7 +75,6 @@ adk-runner.workspace = true         # Runner 类型具名（GoalAssemblyInput �
 http-api.workspace = true
 approval.workspace = true           # 审批门（等待表 + 裁决接线，ledger ①②⑦；非可选见 features 注）
 adk-artifact = { workspace = true, optional = true }  # 框架产物 trait 出口（DomainServices.adk_artifacts 注入，item 150）
-audit = { workspace = true, optional = true }  # Inner.audit 直填（ledger ⑤；crate 名即 audit）
 skill = { workspace = true, optional = true }      # skill 管理面/工具集装配（feature "skill"，Task 5）
 plugin.workspace = true                        # 插件域（上传安装/启停联动/卸载级联）
 serde.workspace = true

@@ -36,7 +36,6 @@ bus = { path = "crates/bus" }
 # authn/authz 已并列合并为 auth（authn/authz 双模块，item 160 期 7；auth 带 kv-core）
 auth = { path = "crates/auth" }
 session = { path = "crates/session" }
-audit = { path = "crates/audit" }
 approval = { path = "crates/approval" }
 http-api = { path = "crates/http-api" }
 server-core = { path = "crates/server-core" }

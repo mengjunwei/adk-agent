@@ -1,7 +1,6 @@
 //! AppError -> ErrorEnvelope -> HTTP status 分段映射（§2.5 分段 × HTTP 语义）。
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use sha2::{Digest, Sha256};
 use util::{AppError, ErrorEnvelope};
 
 /// 分段 → HTTP status：
@@ -29,11 +28,9 @@ pub fn status_of(code: i32) -> StatusCode {
     }
 }
 
-/// 32 hex trace id（与 telemetry traceparent 同源口径）。
-pub fn new_trace_id() -> String {
-    let d = Sha256::digest(uuid::Uuid::now_v7().as_bytes());
-    d.iter().take(16).map(|b| format!("{b:02x}")).collect()
-}
+/// 32 hex trace id（真身下沉 `util::id::new_trace_id`，item 170 期 3 随 audit
+/// 实现面归 auth 下沉 L0——本 re-export 保 http-api call site 零改动）。
+pub use util::id::new_trace_id;
 
 /// 错误链保全律出口日志（真机排障唯一细节出口）：信封对用户面脱敏（Database/
 /// Internal 等的 Display 不含内层细节——设计定稿不可动），转换前以 `?err` Debug
