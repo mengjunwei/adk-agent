@@ -190,7 +190,10 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
         Arc::new(kv_core::memory::MemoryCache::<String, String>::new(1024)),
     ));
     // 组织管理服务（过渡期路由解析默认团队、管理面写入经此）——夹具期即用。
-    let tenant_team = Arc::new(::auth::authz::TenantTeamService::new(db.clone(), authz.clone()));
+    let tenant_team = Arc::new(::auth::authz::TenantTeamService::new(
+        db.clone(),
+        authz.clone(),
+    ));
     // 内置角色 + perm_items 播种（ensure_tenant_roles 内含 seed_perm_items）。
     tenant_team
         .ensure_tenant_roles(tenant)

@@ -132,7 +132,6 @@ tauri-build = "2"
 # 内部 crate：kv-redis/cluster 为本计划新增 path 项；admin-cli 复用计划 4 既有 path。
 # P5 起 consensus（openraft）/chitchat/rusqlite 已整体退役（蓝图 §5 P5——成员/活性
 # 事实源收敛到共享 DB nodes 表，无 raft、无 gossip）
-cluster = { path = "crates/cluster" }
 # 外部依赖（集群层新增）：版本号已按 crates.io 实查（2026-12-06）：
 # redis 1.8.3（2.0 尚为 rc 预发布，锁 1.8 stable）
 redis = { version = "1.8", default-features = false, features = ["tokio-comp", "connection-manager"] }

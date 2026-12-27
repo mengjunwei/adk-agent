@@ -155,7 +155,7 @@ mod tests {
             return; // 环境夹具不可用静默跳过（惯例）
         };
         let default_ns =
-            crate::NodeSync::new(Arc::new(db), uuid::Uuid::now_v7(), "http://a".into());
+            super::NodeSync::new(Arc::new(db), uuid::Uuid::now_v7(), "http://a".into());
         assert_eq!(
             default_ns.interval(),
             Duration::from_secs(5),
@@ -175,7 +175,7 @@ mod tests {
     async fn sync_once_registers_self_idempotently() {
         let db = test_db().await;
         let me = uuid::Uuid::now_v7();
-        let ns = crate::NodeSync::new(Arc::new(db.clone()), me, "http://10.0.0.1:8080".into());
+        let ns = super::NodeSync::new(Arc::new(db.clone()), me, "http://10.0.0.1:8080".into());
         ns.sync_once()
             .await
             .unwrap_or_else(|e| panic!("首注册失败：{e}"));
@@ -221,7 +221,7 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("种子行插入失败：{e}"));
         }
-        let ns = crate::NodeSync::new(Arc::new(db.clone()), me, "http://10.0.0.1:8080".into());
+        let ns = super::NodeSync::new(Arc::new(db.clone()), me, "http://10.0.0.1:8080".into());
         ns.sync_once()
             .await
             .unwrap_or_else(|e| panic!("同步失败：{e}"));

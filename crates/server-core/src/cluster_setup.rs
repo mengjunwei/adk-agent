@@ -3,7 +3,7 @@
 //! NodeSync 自注册心跳循环 → http 监听(执行面会话门中间件) → ready。
 //! **P5 起 openraft consensus 与 chitchat Discovery 整体退役**（蓝图 §5 P5）：
 //! - 成员/活性事实源 = 共享 DB `nodes` 表——节点启动即自注册心跳
-//!   （cluster::NodeSync 周期 upsert 本节点行 + 失联行置 gone），无 raft、无本地
+//!   （crate::cluster::NodeSync 周期 upsert 本节点行 + 失联行置 gone），无 raft、无本地
 //!   raft.db、无 gossip 端口（7946 不再监听）、无 leader 概念；
 //! - 集群组建 = 各节点以共享 DB 配置启动（自注册即成员），成员预登记/增减经
 //!   admin-cli `cluster join/leave` 直写注册面（M1 已迁移）；存量部署的旧 raft.db
@@ -133,7 +133,7 @@ pub async fn serve_cluster(
     let stop_nodesync = shutdown_rx.clone();
     tokio::spawn(
         // 自注册心跳间隔（HA H1-b）：[ha].node_sync_interval_secs 注入（缺省 5s）
-        cluster::NodeSync::new(Arc::clone(&db), self_node_uuid, self_addr.clone())
+        crate::cluster::NodeSync::new(Arc::clone(&db), self_node_uuid, self_addr.clone())
             .with_interval(Duration::from_secs(cfg.ha.node_sync_interval_secs))
             .spawn_loop(stop_nodesync),
     );

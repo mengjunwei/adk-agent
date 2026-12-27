@@ -16,10 +16,10 @@ cargo test --workspace
 
 - 裸 `cargo build` / `cargo test` 只覆盖 default-members（bins/server + 桌面壳及其依赖树），不是全量——全量验证必须带 `--workspace`。
 - 单 crate / 单测：`cargo test -p http-api`、`cargo test -p http-api skills_route_test`。集成测试在 `crates/*/tests/`，http-api 经 test_support 夹具（临时文件 SQLite + kv-core memory 后端）进程内起 router，无需网络端口。
-- cluster feature 不在默认集，其腐化不被上面三绿捕获；验证 cluster 面（CI cluster-feature job 同款；P5 起 consensus crate 已退役，item 160 期 5 起 kv-redis 并入 kv-core——五 crate 口径 + server-core/cluster 形态）：
+- cluster feature 不在默认集，其腐化不被上面三绿捕获；验证 cluster 面（CI cluster-feature job 同款；P5 起 consensus crate 已退役，item 160 期 5/8 起 kv-redis 并入 kv-core、cluster 并入 server-core——四 crate 口径 + server-core/cluster 形态）：
 
 ```sh
-cargo clippy -p http-api -p server-core -p server -p cluster -p kv-core --features server-core/cluster --all-targets -- -D warnings
+cargo clippy -p http-api -p server-core -p server -p kv-core --features server-core/cluster --all-targets -- -D warnings
 cargo test -p http-api -p server-core --features cluster
 ```
 

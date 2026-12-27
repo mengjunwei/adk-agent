@@ -2,6 +2,12 @@
 //! 能力域 feature 在此汇聚（agent/auth 恒开；mcp/attachments/audit/approval/sandbox/
 //! skill 可关、oidc/cluster 可选），域服务经 http-api 的 AppState 注入——主装配零 cfg 散布
 //! （§1.3）。
+/// cluster 模块（原 cluster crate，item 160 期 8 并入）：节点自注册心跳 NodeSync
+/// （共享 DB nodes 表，P5 形态——无 raft/gossip）；feature "cluster" 门控，单消费方
+/// （cluster_setup 装配链）收拢进装配层。
+#[cfg(feature = "cluster")]
+pub mod cluster;
+
 use sea_orm::EntityTrait;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};

@@ -137,9 +137,9 @@ adk-agent/
 │  │  │                 feature "redis" 不进 default（cluster 装配链开启，solo 面零变化）
 │  │  ├─ lease          通用分布式租约：DB CAS + 单调 generation（fencing token）+ 心跳回收
 │  │  │                 （solo 下落 SQLite 同样成立；全系统互斥的唯一出口）
-│  │  ├─ cluster        节点自注册心跳（P5：共享 DB nodes 表 upsert + 失联清理；
-│  │  │                 chitchat 发现/openraft consensus 已随 P5 整体退役——成员/活性
-│  │  │                 事实源收敛到共享 DB，无 leader 概念，见蓝图 §5 P5 落地记录）
+│  │  └─ （cluster 已于 item 160 期 8 并入 server-core 的 cluster feature 模块——
+│  │     节点自注册心跳 NodeSync：共享 DB nodes 表 upsert + 失联清理；chitchat/
+│  │     openraft 已随 P5 退役，单消费方收拢进装配层）
 │  ├─ Agent 内核层（平台无关；D8——框架采用 adk-rust 3.0.0，本层自研仅薄适配）
 │  │  ├─ wire           对外协议：REST DTO + SSE 事件枚举 + PROTOCOL_VERSION + serde alias
 │  │  │                 ts-rs + schemars 导出 TS / JSON Schema（前后端唯一类型源，自研）
