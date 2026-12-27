@@ -4203,11 +4203,30 @@ mod tests {
     use goal::RunEventForwarder as _;
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
+    /// run store 数据目录指到临时唯一位置（serve_test 同款先例）：ADK_DATA_DIR 未设
+    /// 时 native 池落 `./data` 固定路径，并行空库装配用例冷建同一 `adk-runs.db`
+    /// 双池撞锁（SQLITE_BUSY，lib.rs:4237 空库装配竞争根治——DevOps 方案 c）。
+    #[allow(unsafe_code)] // edition 2024 起 env 变更为 unsafe；经装配锁串行后无并发读写
+    fn set_temp_data_dir() {
+        let dir =
+            std::env::temp_dir().join(format!("adk-svc-data-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).ok();
+        unsafe { std::env::set_var("ADK_DATA_DIR", &*dir.to_string_lossy()) };
+    }
+
+    /// 本 mod 装配用例进程内串行锁（serve_test SERVE_LOCK 同款口径）：串行域 =
+    /// env 写入（ADK_DATA_DIR/ADK_MASTER_KEY）→ build_domain_services 装配 →
+    /// 断言收尾——杜绝 env 覆写竞争与同库双池（两用例各持独立临时目录，锁保
+    /// 串行域内 env 读到的恒为本用例目录）。
+    static ASSEMBLY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// serve 装配段空库烟测：装配不产生租户行（默认租户依赖清零）、审批门单实例在位。
     #[tokio::test]
     async fn serve_has_no_default_tenant_dependency() {
+        let _assembly_guard = ASSEMBLY_LOCK.lock().await;
+        set_temp_data_dir();
         // EnvKeyProvider 读 ADK_MASTER_KEY（JwtIssuer 构造需要；serve_test 同款口径）
-        #[allow(unsafe_code)] // edition 2024 起 env 变更为 unsafe；本测试进程内无并发读同键
+        #[allow(unsafe_code)] // edition 2024 起 env 变更为 unsafe；装配锁串行域内无并发读同键
         unsafe {
             std::env::set_var("ADK_MASTER_KEY", "0102".repeat(16))
         }
@@ -4248,22 +4267,13 @@ mod tests {
 
     /// 框架标准件出口注入点测试（item 150）：装配产出 `adk_artifacts`（同一
     /// artifacts 实例的 trait 桥）且可经 dyn trait 调用。serve 装配串行面避让：
-    /// 独立 ADK_DATA_DIR 临时目录——solo run store（adk-runs.db）不与他测例双池锁
-    /// （SQLITE_BUSY flake 口径）。
+    /// ASSEMBLY_LOCK + set_temp_data_dir——solo run store（adk-runs.db）不与他测例
+    /// 双池锁（SQLITE_BUSY flake 口径；本用例历史一次红即 env 覆写竞争，锁根治）。
     #[tokio::test]
     #[cfg(feature = "attachments")]
     async fn adk_artifact_bridge_injected_and_callable() {
-        let data_dir = std::env::temp_dir().join(format!(
-            "adk-svc-adk-artifact-{}",
-            uuid::Uuid::now_v7().simple()
-        ));
-        std::fs::create_dir_all(&data_dir).unwrap_or_else(|e| panic!("临时数据目录创建失败: {e}"));
-        // edition 2024 起 env 变更为 unsafe；本测试进程内设置独立目录（他测例读取
-        // 亦得到隔离目录，严格更安全），无并发写同键
-        #[allow(unsafe_code)]
-        unsafe {
-            std::env::set_var("ADK_DATA_DIR", &data_dir)
-        }
+        let _assembly_guard = ASSEMBLY_LOCK.lock().await;
+        set_temp_data_dir();
         // EnvKeyProvider 读 ADK_MASTER_KEY（serve_test 同款口径）
         #[allow(unsafe_code)]
         unsafe {
