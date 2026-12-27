@@ -30,7 +30,7 @@ fn m3_provider_digest_hex_no_plaintext_and_turn_persisted_invocation_rule() {
         base_url: "https://api.example.test/v1".into(),
         api_key: "sk-super-secret-plaintext-key-xyz".into(),
         context_window: 128_000,
-        thinking: true,
+        thinking: llm::ThinkingCapability::Enabled,
         vision: false,
         max_output: 4096,
     };

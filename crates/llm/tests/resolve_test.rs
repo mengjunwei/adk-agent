@@ -29,7 +29,7 @@ impl ModelSource for FakeSource {
             base_url: "https://example.invalid/v1".into(),
             api_key: "sk-test".into(),
             context_window: 128_000,
-            thinking: false,
+            thinking: llm::ThinkingCapability::Disabled,
             vision: false,
             max_output: 8192,
         })
@@ -44,7 +44,7 @@ fn stub() -> ResolvedModel {
         base_url: String::new(),
         api_key: String::new(),
         context_window: 0,
-        thinking: false,
+        thinking: llm::ThinkingCapability::Disabled,
         vision: false,
         max_output: 0,
     }

@@ -57,13 +57,10 @@ pub fn to_dto(m: db_entities::sessions::Model) -> wire::dto::SessionDto {
 /// 经 `llm::ThinkingCapability` 三态判读（显式 false / 缺键 Unknown 保守皆不可
 /// 下发），目录 `Unsupported` 姿态亦不可下发。
 fn model_takes_effort_for_echo(model: &db_entities::llm_models::Model) -> bool {
-    let thinking = model
-        .capabilities
-        .as_ref()
-        .and_then(|caps| caps.get("thinking"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    llm::factory::model_takes_effort(&model.model_key, thinking)
+    llm::factory::model_takes_effort(
+        &model.model_key,
+        llm::ThinkingCapability::from_caps_json(model.capabilities.as_ref()),
+    )
 }
 
 /// DTO 投影（模型感知变体，item 110 低项 1——回显与实际下发同源）：会话显式非默认

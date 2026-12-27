@@ -459,7 +459,7 @@ impl llm::ModelSource for MockSource {
             base_url: "http://127.0.0.1:9".into(),
             api_key: String::new(),
             context_window: 100_000,
-            thinking: false,
+            thinking: llm::ThinkingCapability::Disabled,
             vision: false,
             max_output: 4096,
         })

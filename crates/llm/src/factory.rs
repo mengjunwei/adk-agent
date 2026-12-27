@@ -74,12 +74,17 @@ pub fn effort_posture(model_key: &str) -> EffortPosture {
     }
 }
 
-/// 该型号能否接收 effort/thinking 控制参数：
-/// - `capabilities.thinking == false`（非思考型号如 `gpt-4o`）→ false；
+/// 该型号能否接收 effort/thinking 控制参数（item 110 低项 2：thinking 能力三态化，
+/// 缺键 `Unknown` 保守不可下发——与显式 `Disabled` 行为一致但解析面显式记录）：
+/// - `capabilities.thinking == Disabled/Unknown`（显式非思考型号 / 建档缺键）→ false；
 /// - effort 姿态为 `Unsupported`（目录明确不支持）→ false；
-/// - 其余（`Adaptive`/`EffortOnly`/`Unknown`，含 glm-4.6 目录外 Unknown）→ true。
-pub fn model_takes_effort(model_key: &str, thinking_capability: bool) -> bool {
-    thinking_capability && effort_posture(model_key) != EffortPosture::Unsupported
+/// - 其余（`Enabled` × `Adaptive`/`EffortOnly`/`Unknown`，含 glm-4.6 目录外 Unknown）→ true。
+pub fn model_takes_effort(
+    model_key: &str,
+    thinking_capability: crate::source::ThinkingCapability,
+) -> bool {
+    thinking_capability.conservative_bool()
+        && effort_posture(model_key) != EffortPosture::Unsupported
 }
 
 /// 不支持 effort/thinking 的型号在最终序列化前剥除的 body 键（评审处方
@@ -107,10 +112,10 @@ impl ProviderFactory {
     }
 
     /// 带会话思考计划构造 provider（④ 接通 + 评审 ③b 返工面，语义见 [`crate::ThinkingPlan`]）：
-    /// - 型号不支持 effort/thinking（`capabilities.thinking == false` 或 effort 姿态
-    ///   `Unsupported`）时**计划整体降级为 `Default`**：不预置 client effort、不发
-    ///   thinking 控制参数，且 RequestAdapter 在最终序列化前剥除残余 effort 键
-    ///   （`Default` 档本就干净不带参，保持不变）。
+    /// - 型号不支持 effort/thinking（`capabilities.thinking` 显式 false 或缺键
+    ///   Unknown 保守，或 effort 姿态 `Unsupported`）时**计划整体降级为 `Default`**：不预置
+    ///   client effort、不发 thinking 控制参数，且 RequestAdapter 在最终序列化前剥除
+    ///   残余 effort 键（`Default` 档本就干净不带参，保持不变）。
     /// - OpenAICompatible：`Default` client 不带 effort；`Off` client 带
     ///   `OpenAIReasoningEffort::None`（请求级 effort 不写 → 落 body `reasoning_effort:"none"`）；
     ///   `Level(e)` client 带默认 effort 使 `request_reasoning_effort` 的 `configured.is_some()`
@@ -257,16 +262,69 @@ mod tests {
 
     #[test]
     fn model_takes_effort_gates_on_capability_and_posture() {
-        // 能力不支持（thinking:false）→ 不下发
-        assert!(!model_takes_effort("gpt-4o", false));
-        // 目录明确不支持（Unsupported）→ 不下发，即使 capabilities.thinking=true
-        assert!(!model_takes_effort("claude-sonnet-4-5-20250929", true));
-        assert!(!model_takes_effort("claude-3-5-sonnet-20241022", true));
-        // 支持面：Adaptive/EffortOnly/Unknown + thinking 能力 true
-        assert!(model_takes_effort("claude-sonnet-4-6", true));
-        assert!(model_takes_effort("claude-opus-4-5", true));
-        assert!(model_takes_effort("glm-4.6", true));
-        assert!(model_takes_effort("gpt-5-mock-qa234", true));
+        use crate::source::ThinkingCapability;
+        // 三态：缺键 Unknown 保守不可下发（与 Disabled 同判，解析面另有 warn 显式记录）
+        assert!(!model_takes_effort("glm-4.6", ThinkingCapability::Unknown));
+        // 显式 Disabled（非思考型号如 gpt-4o）→ 不下发
+        assert!(!model_takes_effort("gpt-4o", ThinkingCapability::Disabled));
+        // 显式 Enabled
+        // - 目录明确不支持（Unsupported）→ 不下发，即使 capabilities.thinking=true
+        assert!(!model_takes_effort(
+            "claude-sonnet-4-5-20250929",
+            ThinkingCapability::Enabled
+        ));
+        assert!(!model_takes_effort(
+            "claude-3-5-sonnet-20241022",
+            ThinkingCapability::Enabled
+        ));
+        // - 支持面：Adaptive/EffortOnly/Unknown + thinking 能力 Enabled
+        assert!(model_takes_effort(
+            "claude-sonnet-4-6",
+            ThinkingCapability::Enabled
+        ));
+        assert!(model_takes_effort(
+            "claude-opus-4-5",
+            ThinkingCapability::Enabled
+        ));
+        assert!(model_takes_effort("glm-4.6", ThinkingCapability::Enabled));
+        assert!(model_takes_effort(
+            "gpt-5-mock-qa234",
+            ThinkingCapability::Enabled
+        ));
+    }
+
+    #[test]
+    fn thinking_capability_three_states_from_caps_json() {
+        // item 110 低项 2 三态读源：显式 true/false 各归其位，缺键（含 caps 整体
+        // 缺失/JSON null/键值非布尔）一律 Unknown——不再静默折叠为 false
+        use crate::source::ThinkingCapability;
+        assert_eq!(
+            ThinkingCapability::from_caps_json(Some(&serde_json::json!({"thinking": true}))),
+            ThinkingCapability::Enabled
+        );
+        assert_eq!(
+            ThinkingCapability::from_caps_json(Some(&serde_json::json!({"thinking": false}))),
+            ThinkingCapability::Disabled
+        );
+        // 缺键面：无 capabilities 列 / 空对象 / thinking 键缺席 / 值非布尔
+        assert_eq!(
+            ThinkingCapability::from_caps_json(None),
+            ThinkingCapability::Unknown
+        );
+        assert_eq!(
+            ThinkingCapability::from_caps_json(Some(&serde_json::json!({}))),
+            ThinkingCapability::Unknown
+        );
+        assert_eq!(
+            ThinkingCapability::from_caps_json(Some(
+                &serde_json::json!({"context_window": 128_000})
+            )),
+            ThinkingCapability::Unknown
+        );
+        assert_eq!(
+            ThinkingCapability::from_caps_json(Some(&serde_json::json!({"thinking": "yes"}))),
+            ThinkingCapability::Unknown
+        );
     }
 
     #[test]

@@ -84,7 +84,7 @@ pub fn provider_config_digest(resolved: &llm::ResolvedModel) -> String {
     h.update(format!("{:?}", resolved.protocol).as_bytes());
     h.update(b"\0");
     h.update(resolved.context_window.to_le_bytes());
-    h.update([u8::from(resolved.thinking)]);
+    h.update([u8::from(resolved.thinking.conservative_bool())]);
     sha256_hex(&h.finalize())
 }
 

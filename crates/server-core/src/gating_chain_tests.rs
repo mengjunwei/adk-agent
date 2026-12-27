@@ -1104,7 +1104,7 @@ async fn b2_operator_reject_function_response_reason_and_no_retry_http_capture()
         base_url: format!("{}/v1", http.base_url),
         api_key: "test-only-key".into(),
         context_window: 128_000,
-        thinking: false,
+        thinking: llm::ThinkingCapability::Disabled,
         vision: false,
         max_output: 1024,
     })
