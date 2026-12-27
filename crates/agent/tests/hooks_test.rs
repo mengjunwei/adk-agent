@@ -14,12 +14,34 @@ use agent::PlatformHooks;
 #[derive(Debug)]
 struct FakeCtx {
     content: Content,
+    outcome: Option<adk_core::ToolOutcome>,
 }
 
 impl FakeCtx {
     fn new() -> Self {
         Self {
             content: Content::new("user"),
+            outcome: None,
+        }
+    }
+
+    fn with_tool_error(code: &'static str, message: &str) -> Self {
+        Self {
+            content: Content::new("user"),
+            outcome: Some(adk_core::ToolOutcome {
+                tool_name: "fake".into(),
+                tool_args: serde_json::json!({}),
+                success: false,
+                duration: std::time::Duration::from_millis(1),
+                error_message: Some(message.to_string()),
+                error: Some(std::sync::Arc::new(AdkError::new(
+                    ErrorComponent::Tool,
+                    ErrorCategory::Unavailable,
+                    code,
+                    message.to_string(),
+                ))),
+                attempt: 0,
+            }),
         }
     }
 }
@@ -52,6 +74,9 @@ impl ReadonlyContext for FakeCtx {
 impl CallbackContext for FakeCtx {
     fn artifacts(&self) -> Option<Arc<dyn Artifacts>> {
         None
+    }
+    fn tool_outcome(&self) -> Option<adk_core::ToolOutcome> {
+        self.outcome.clone()
     }
 }
 
@@ -121,19 +146,113 @@ async fn on_model_error_answers_turn_gracefully() {
     assert!(text.contains("重试"), "文案须给行动指引：{text}");
 }
 
+/// item 110 低项 3（major-1 收敛）：PlatformHooks 对工具错误一律让位
+/// （`Ok(None)`）——框架回调链（invocation hooks 先行、首个 Some 即 break）据此
+/// 落到 agent 级回调（4 个审批 deny code 回灌 reason+code）或框架默认脱敏回填
+/// （其余错误 message 不出）。原始错误 Display 不得经本钩子进模型上下文。
 #[tokio::test]
-async fn on_tool_error_backfills_error_payload() {
+async fn on_tool_error_yields_to_agent_callback_and_framework_sanitized_backfill() {
     let hooks = PlatformHooks::new();
-    let out = hooks
-        .on_tool_error(
-            Arc::new(FakeCtx::new()),
+    for error_text in [
+        "model.unavailable: 上游连接失败",
+        "tool.shell.denied: Shell command denied by operator: no",
+        "rejected by rule: mcp:echo:",
+    ] {
+        let out = hooks
+            .on_tool_error(
+                Arc::new(FakeCtx::new()),
+                Arc::new(FakeTool),
+                serde_json::json!({"cmd": "ls"}),
+                error_text.to_string(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("hook 本身不应失败: {e}"));
+        assert!(
+            out.is_none(),
+            "工具错误 {error_text} 必须让位（Ok(None)），不得回灌原文: {out:?}"
+        );
+    }
+}
+
+fn tool_outcome_ctx(code: &'static str, message: &str) -> FakeCtx {
+    FakeCtx::with_tool_error(code, message)
+}
+
+/// item 110 低项 3：4 个审批 deny code 是审批回调唯一的 `Some` 来源——
+/// operator 拒绝 reason 以 `{"error": message, "code": code}` 回灌模型。
+#[tokio::test]
+async fn approval_callback_backfills_reason_with_code_for_deny_codes() {
+    let cb = agent::hooks::approval_tool_error_callback();
+    for (code, message) in [
+        (
+            "tool.shell.denied",
+            "Shell command denied by operator: no secrets today",
+        ),
+        (
+            "tool.web_fetch.denied",
+            "URL denied by operator: internal host",
+        ),
+        (
+            "tool.browser_navigate.denied",
+            "URL denied by operator: keep out",
+        ),
+        (
+            "tool.browser_action.denied",
+            "browser_click denied by operator: not this page",
+        ),
+    ] {
+        let ctx = tool_outcome_ctx(code, message);
+        let out = cb(
+            Arc::new(ctx),
             Arc::new(FakeTool),
-            serde_json::json!({"cmd": "ls"}),
-            "命令超时".to_string(),
+            serde_json::json!({}),
+            message.to_string(),
         )
         .await
-        .unwrap_or_else(|e| panic!("hook 本身不应失败: {e}"));
-    let out =
-        out.unwrap_or_else(|| panic!("工具失败必须回填 error JSON 让模型自纠，而非上抛终止 run"));
-    assert_eq!(out["error"], "命令超时", "错误消息原样回填：{out}");
+        .unwrap_or_else(|e| panic!("回调本身不应失败: {e}"));
+        let out = out.unwrap_or_else(|| {
+            panic!("审批 deny code {code} 必须回灌 reason（Some），而非让位脱敏吞掉 reason")
+        });
+        assert_eq!(
+            out["code"], code,
+            "回灌必须带 code（机制锁，评审 O1）: {out}"
+        );
+        assert_eq!(out["error"], message, "operator reason 必须原样回灌: {out}");
+    }
+}
+
+/// item 110 低项 3：非 deny 错误（含三域门控拒绝码）不回灌原文——
+/// 门控码让位原生拒绝回执，其余让位框架默认脱敏回填。
+#[tokio::test]
+async fn approval_callback_yields_non_deny_and_gating_errors() {
+    let cb = agent::hooks::approval_tool_error_callback();
+    let cases = [
+        // 三域门控拒绝码：交框架原生拒绝回执（Forbidden 拒绝语义 + 状态标注）
+        (
+            "tool.mcp.denied",
+            "Tool 'mcp__srv__echo' rejected by rule: mcp:echo:",
+        ),
+        // 非 deny 普通工具错误：让位框架默认脱敏回填（message 不出）
+        (
+            "tool.upstream.unavailable",
+            "connect postgres://admin:secret@db.internal/prod failed",
+        ),
+        // 裸错误文本不含 deny code（outcome 缺失时按文案特征识别门控，均不命中）
+        ("model.unavailable", "上游连接失败"),
+    ];
+    for (code, message) in cases {
+        let ctx = tool_outcome_ctx(code, message);
+        let out = cb(
+            Arc::new(ctx),
+            Arc::new(FakeTool),
+            serde_json::json!({}),
+            format!("{code}: {message}"),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("回调本身不应失败: {e}"));
+        assert!(
+            out.is_none(),
+            "非 deny 错误 {code} 必须让位（Ok(None)），不得回灌原文: {out:?}"
+        );
+    }
 }
