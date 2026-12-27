@@ -11,7 +11,7 @@ workspace = true
 
 [dependencies]
 util.workspace = true
-builtin-tools.workspace = true     # ShellExecutor trait 定义方（接口反转实现侧，L3→L2）
+tools.workspace = true               # ShellExecutor trait 定义方（接口反转实现侧，L3→L2；builtin 模块）
 async-trait.workspace = true
 tokio.workspace = true
 # 执行层委托（P0 best-practices 附录 B 决议）：ProcessBackend（Unix sh -c + enforcer 包裹）

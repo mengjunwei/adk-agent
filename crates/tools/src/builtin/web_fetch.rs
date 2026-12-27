@@ -9,7 +9,7 @@ use adk_tool::FunctionTool;
 use serde_json::{Value, json};
 use util::AppResult;
 
-use tools::OutputGovernor;
+use crate::OutputGovernor;
 
 /// 重定向跳记录（手动重定向循环产出；cross-host 末跳不含在内）。
 #[derive(Debug, Clone)]
@@ -84,12 +84,12 @@ pub fn web_fetch_tool(
                         .unwrap_or_default();
                     // 空参提前拦（对齐 shell.rs 口径：tool.invalid_arguments，模型可自纠）
                     if url.trim().is_empty() {
-                        return Err(crate::err::input_err(
+                        return Err(crate::builtin::err::input_err(
                             "web_fetch url 为空（模型侧参数缺失）",
                         ));
                     }
                     if prompt.trim().is_empty() {
-                        return Err(crate::err::input_err(
+                        return Err(crate::builtin::err::input_err(
                             "web_fetch prompt 为空（模型侧参数缺失）",
                         ));
                     }

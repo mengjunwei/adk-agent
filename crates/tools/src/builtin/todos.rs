@@ -66,7 +66,7 @@ fn norm_status(s: Option<&str>) -> adk_core::Result<&'static str> {
         None | Some("") | Some("pending") => Ok("pending"),
         Some("in_progress") => Ok("in_progress"),
         Some("completed") => Ok("completed"),
-        Some(other) => Err(crate::err::input_err(format!(
+        Some(other) => Err(crate::builtin::err::input_err(format!(
             "status 仅支持 pending/in_progress/completed，收到：{other}"
         ))),
     }
@@ -113,9 +113,9 @@ pub fn write_todos_tool() -> Arc<dyn Tool> {
              user as your plan of attack.",
             move |_ctx: Arc<dyn ToolContext>, args: Value| async move {
                 let parsed: WriteTodosArgs = serde_json::from_value(args)
-                    .map_err(|e| crate::err::input_err(format!("参数不合法：{e}")))?;
+                    .map_err(|e| crate::builtin::err::input_err(format!("参数不合法：{e}")))?;
                 if parsed.items.is_empty() {
-                    return Err(crate::err::input_err(
+                    return Err(crate::builtin::err::input_err(
                         "items 不能为空（清空清单请留至少一项）",
                     ));
                 }
@@ -124,7 +124,7 @@ pub fn write_todos_tool() -> Arc<dyn Tool> {
                 for (i, it) in parsed.items.iter().enumerate() {
                     let content = it.content.trim();
                     if content.is_empty() {
-                        return Err(crate::err::input_err(format!(
+                        return Err(crate::builtin::err::input_err(format!(
                             "第 {} 项 content 为空",
                             i + 1
                         )));
@@ -137,7 +137,7 @@ pub fn write_todos_tool() -> Arc<dyn Tool> {
                         .map(str::to_string)
                         .unwrap_or_else(|| format!("t{}", i + 1));
                     if !seen.insert(id.clone()) {
-                        return Err(crate::err::input_err(format!("id 重复：{id}")));
+                        return Err(crate::builtin::err::input_err(format!("id 重复：{id}")));
                     }
                     let status = norm_status(it.status.as_deref())?;
                     let mut item = json!({ "id": id, "content": content, "status": status });
@@ -179,14 +179,14 @@ item in_progress when you start it and completed when it is done. Fails if the i
 in the current list (create the list first with write_todos).",
             move |_ctx: Arc<dyn ToolContext>, args: Value| async move {
                 let parsed: UpdateTodoArgs = serde_json::from_value(args)
-                    .map_err(|e| crate::err::input_err(format!("参数不合法：{e}")))?;
+                    .map_err(|e| crate::builtin::err::input_err(format!("参数不合法：{e}")))?;
                 let id = parsed.id.trim();
                 if id.is_empty() {
-                    return Err(crate::err::input_err("id 为空"));
+                    return Err(crate::builtin::err::input_err("id 为空"));
                 }
                 let (items, revision) = read_list(_ctx.state());
                 if items.is_empty() {
-                    return Err(crate::err::input_err("当前没有清单——先用 write_todos 创建"));
+                    return Err(crate::builtin::err::input_err("当前没有清单——先用 write_todos 创建"));
                 }
                 let mut items = items;
                 let mut found = false;
@@ -224,7 +224,7 @@ in the current list (create the list first with write_todos).",
                     }
                 }
                 if !found {
-                    return Err(crate::err::input_err(format!("未找到 id：{id}")));
+                    return Err(crate::builtin::err::input_err(format!("未找到 id：{id}")));
                 }
                 let revision = revision + 1;
                 write_list(&_ctx, &items, revision);

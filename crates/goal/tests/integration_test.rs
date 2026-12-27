@@ -36,7 +36,6 @@ use adk_core::{
 use adk_model::{ScriptedLlm, ScriptedResponse};
 use adk_runner::Runner;
 use adk_session::{SqliteRunStore, SqliteScheduleStore};
-use builtin_tools::ask_user_tool;
 use chrono::{DateTime, Utc};
 use config::GoalRunBudget;
 use goal::lifecycle::GoalLifecycle;
@@ -46,6 +45,7 @@ use scheduler::{SchedulerDriver, SchedulerDriverConfig};
 use sea_orm::ConnectionTrait as _;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
+use tools::builtin::ask_user_tool;
 // 窄 trait 匿名导入（与 adk_core::ApprovalStore 同名冲突——gate 的窄面方法
 // decide_by_call/list_pending 经它可用；宽面 decide/pending/has_decision 经上方
 // 具名 adk_core::ApprovalStore）

@@ -12,7 +12,7 @@
 use std::sync::{Arc, Mutex};
 
 use adk_core::{Content, EventActions, ToolContext};
-use builtin_tools::ask_user_tool;
+use tools::builtin::ask_user_tool;
 use tools::{ApprovalDecision, ApprovalRequest, ApprovalStore};
 use util::AppResult;
 use uuid::Uuid;

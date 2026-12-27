@@ -436,7 +436,6 @@ dependencies = [
  "attachments",
  "base64 0.22.1",
  "board",
- "builtin-tools",
  "bus",
  "chrono",
  "config",
@@ -1387,30 +1386,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bf88ba1141d185c399bee5288d850d63b8369520c1eafc32a0430b5b6c287bf4"
 dependencies = [
  "tinyvec",
-]
-
-[[package]]
-name = "builtin-tools"
-version = "0.1.0"
-dependencies = [
- "adk-core",
- "adk-tool",
- "async-trait",
- "base64 0.22.1",
- "chrono",
- "dashmap",
- "glob",
- "regex",
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "similar",
- "tempfile",
- "tokio",
- "tools",
- "tracing",
- "util",
- "uuid",
 ]
 
 [[package]]
@@ -3040,7 +3015,6 @@ dependencies = [
  "agent",
  "approval",
  "async-trait",
- "builtin-tools",
  "chrono",
  "config",
  "db-core",
@@ -3286,7 +3260,6 @@ dependencies = [
  "authz",
  "axum",
  "board",
- "builtin-tools",
  "bus",
  "chrono",
  "config",
@@ -5963,9 +5936,9 @@ version = "0.1.0"
 dependencies = [
  "adk-sandbox",
  "async-trait",
- "builtin-tools",
  "tempfile",
  "tokio",
+ "tools",
  "util",
 ]
 
@@ -6540,7 +6513,6 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "board",
- "builtin-tools",
  "bus",
  "chrono",
  "cluster",
@@ -7870,11 +7842,17 @@ name = "tools"
 version = "0.1.0"
 dependencies = [
  "adk-core",
+ "adk-tool",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
- "schemars 0.8.22",
+ "dashmap",
+ "glob",
+ "regex",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
+ "similar",
  "tempfile",
  "tokio",
  "tracing",

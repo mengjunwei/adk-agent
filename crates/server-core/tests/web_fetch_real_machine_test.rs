@@ -8,9 +8,9 @@
 //! 按全功能装配口径带 sandbox。
 use std::sync::Arc;
 
-use builtin_tools::WebFetcher;
 use sea_orm::ActiveModelTrait;
 use server_core::web_fetch::WebFetchBridge;
+use tools::builtin::WebFetcher;
 use util::{AppError, AppResult};
 
 /// 日志截断助手（tracing 结构化字段不吃超长正文）。

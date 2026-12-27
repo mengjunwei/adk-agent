@@ -61,7 +61,6 @@ authz.workspace = true
 session.workspace = true
 session-store.workspace = true      # 契约 G（DbSessionService——AgentDeps.sessions）
 tools.workspace = true              # ToolRegistry/OutputGovernor/ApprovalStore（契约 C/F）
-builtin-tools.workspace = true      # build_registry（内置工具装配，ledger ⑨）
 attachments.workspace = true        # AttachmentNormalizer（AgentDeps）
 mcp.workspace = true                # L2 mcp 装配（build_toolset/build_all，契约 F）
 adk-core.workspace = true           # Arc<dyn Toolset> 具名

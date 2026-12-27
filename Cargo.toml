@@ -29,7 +29,6 @@ wire = { path = "crates/wire" }
 llm = { path = "crates/llm" }
 session-store = { path = "crates/session-store" }
 tools = { path = "crates/tools" }
-builtin-tools = { path = "crates/builtin-tools" }
 mcp = { path = "crates/mcp" }
 attachments = { path = "crates/attachments" }
 agent = { path = "crates/agent" }

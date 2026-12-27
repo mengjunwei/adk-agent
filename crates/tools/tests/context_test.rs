@@ -152,7 +152,7 @@ fn fixed_window(tokens: u64) -> Arc<dyn Fn() -> Option<u64> + Send + Sync> {
 async fn measured_reads_seed_from_session_state() {
     // 种子在位 → measured 口径：used = 种子 total、window = 种子 window（与
     // SSE context_usage / 面板同源同值），不依赖会话历史估算。
-    let tool = builtin_tools::context_usage_tool(fixed_window(128_000), 3, SEED_KEY);
+    let tool = tools::builtin::context_usage_tool(fixed_window(128_000), 3, SEED_KEY);
     let ctx = Arc::new(ProbeCtx::with_seed(vec![], 42_620, 200_000));
     let out = tool
         .execute(ctx, serde_json::json!({}))
@@ -173,7 +173,7 @@ async fn measured_reads_seed_from_session_state() {
 #[tokio::test]
 async fn measured_flags_near_limit_at_ninety_percent() {
     // used ≥ 9/10 窗口 → near_limit=true + 收尾指引（与面板 used/window 同基准）。
-    let tool = builtin_tools::context_usage_tool(fixed_window(128_000), 3, SEED_KEY);
+    let tool = tools::builtin::context_usage_tool(fixed_window(128_000), 3, SEED_KEY);
     let ctx = Arc::new(ProbeCtx::with_seed(vec![], 190_000, 200_000));
     let out = tool
         .execute(ctx, serde_json::json!({}))
@@ -187,7 +187,7 @@ async fn measured_flags_near_limit_at_ninety_percent() {
 #[tokio::test]
 async fn measured_remaining_clamps_to_zero_when_over_window() {
     // 异常超窗（压缩后 provider 迟报等）→ remaining 不为负 + 近闸。
-    let tool = builtin_tools::context_usage_tool(fixed_window(128_000), 3, SEED_KEY);
+    let tool = tools::builtin::context_usage_tool(fixed_window(128_000), 3, SEED_KEY);
     let ctx = Arc::new(ProbeCtx::with_seed(vec![], 300_000, 200_000));
     let out = tool
         .execute(ctx, serde_json::json!({}))
@@ -200,7 +200,7 @@ async fn measured_remaining_clamps_to_zero_when_over_window() {
 #[tokio::test]
 async fn measured_rejects_non_positive_seed_total() {
     // total ≤ 0（异常种子）不进 measured——退 fallback 估算，防污染口径。
-    let tool = builtin_tools::context_usage_tool(fixed_window(128_000), 3, SEED_KEY);
+    let tool = tools::builtin::context_usage_tool(fixed_window(128_000), 3, SEED_KEY);
     let ctx = Arc::new(ProbeCtx::with_seed(
         vec![Content::new("model").with_text("a".repeat(300))],
         0,
@@ -217,7 +217,7 @@ async fn measured_rejects_non_positive_seed_total() {
 async fn fallback_estimates_when_seed_absent() {
     // 种子缺席（新会话首轮前）→ estimated：300 字符 / 3 = 100 tokens 估算，
     // 远低于治理线阈值；source=estimated 明示估算口径。
-    let tool = builtin_tools::context_usage_tool(fixed_window(128_000), 3, SEED_KEY);
+    let tool = tools::builtin::context_usage_tool(fixed_window(128_000), 3, SEED_KEY);
     let ctx = Arc::new(ProbeCtx::with_history(vec![
         Content::new("model").with_text("a".repeat(300)),
     ]));
@@ -243,7 +243,7 @@ async fn fallback_estimates_when_seed_absent() {
 #[tokio::test]
 async fn fallback_flags_near_limit_when_over_threshold() {
     // 900_000 字符 / 3 = 300_000 tokens ≥ 阈值 102_400 → 近闸 + 剩余归零。
-    let tool = builtin_tools::context_usage_tool(fixed_window(128_000), 3, SEED_KEY);
+    let tool = tools::builtin::context_usage_tool(fixed_window(128_000), 3, SEED_KEY);
     let ctx = Arc::new(ProbeCtx::with_history(vec![
         Content::new("model").with_text("a".repeat(900_000)),
     ]));
@@ -258,7 +258,7 @@ async fn fallback_flags_near_limit_when_over_threshold() {
 
 #[tokio::test]
 async fn reports_unavailable_without_window() {
-    let tool = builtin_tools::context_usage_tool(Arc::new(|| None), 3, SEED_KEY);
+    let tool = tools::builtin::context_usage_tool(Arc::new(|| None), 3, SEED_KEY);
     let ctx = Arc::new(ProbeCtx::with_history(vec![]));
     let out = tool
         .execute(ctx, serde_json::json!({}))

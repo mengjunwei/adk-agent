@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use adk_core::{EventActions, ToolContext};
-use builtin_tools::todos::{update_todo_tool, write_todos_tool};
 use serde_json::{Value, json};
+use tools::builtin::todos::{update_todo_tool, write_todos_tool};
 
 /// 内存 State 实现（update_todo 读清单用）。
 struct MemState {

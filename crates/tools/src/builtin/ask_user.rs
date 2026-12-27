@@ -1,12 +1,12 @@
 //! ask_user 工具：经 ToolContext::set_actions 挂 tool_confirmation，进入审批回路。
 //!
 //! C2 修复（挂起生命周期）：工具挂确认事件 actions 的同时**自行登记审批等待表**
-//! （注入窄接口 `tools::ApprovalStore`）——等待表条目是 REST approve/ask-answer
+//! （注入窄接口 `crate::ApprovalStore`）——等待表条目是 REST approve/ask-answer
 //! 回填的寻址事实源；此前条目只由 `AdkConfirmationBridge` 在 governed resume 被
 //! 询问时登记，而本项目确认策略恒 Never（builder.rs），桥从不被询问 → 等待表无
 //! 条目 → 前端回填落 4101。工具同时承担 resume 重入的决定消费：新一轮 run 的
 //! RESUME HELD CALLS 段重新 dispatch 本工具（框架镜像 llm_agent.rs:4154-4196），
-//! 经 `tools::hold_or_take_decision` 取走已回填决定。
+//! 经 `crate::hold_or_take_decision` 取走已回填决定。
 //!
 //! 文本通道全链图（goal P2 Task 3，ask 回填与生命周期/审批档交汇的最终形态）：
 //! REST approve note / ask-answer answer → 窄决定 `Approve { answer }` 写审批域
@@ -23,9 +23,9 @@
 //! FunctionTool 闭包拿不到自身 `ToolOrigin`，故以自定义 Tool 实现替代。
 use std::sync::Arc;
 
+use crate::{ApprovalRequest, ApprovalStore, confirmation_actions, hold_or_take_decision};
 use adk_core::{Tool, ToolConfirmationRequest, ToolContext, ToolOrigin};
 use serde_json::{Value, json};
-use tools::{ApprovalRequest, ApprovalStore, confirmation_actions, hold_or_take_decision};
 
 /// ask_user 工具：向用户提问并等待确认（触发审批回路）。
 pub struct AskUserTool {
@@ -103,7 +103,7 @@ string of {\"question\", \"header?\", \"options\": [{\"label\", \"description?\"
         match &self.approvals {
             Some(store) => {
                 // 挂起或消费决定（resume 重入）——统一走事件流挂起入口
-                let (tenant, owner, session) = tools::identity_from_ctx(ctx.as_ref())?;
+                let (tenant, owner, session) = crate::identity_from_ctx(ctx.as_ref())?;
                 let pending = ApprovalRequest {
                     request_id: uuid::Uuid::now_v7(),
                     tenant_id: tenant,
@@ -125,7 +125,7 @@ string of {\"question\", \"header?\", \"options\": [{\"label\", \"description?\"
                     // FunctionResponse（恢复轮模型从历史接续——无人值守 ask 回填的
                     // 落地形态）；None / 空白串 = 纯批准占位（空白串与 REST approve
                     // note 空白串→None 口径对齐——Task 2 审查带账的消费端统一）
-                    Some(tools::ApprovalDecision::Approve { answer }) => {
+                    Some(crate::ApprovalDecision::Approve { answer }) => {
                         let reply = match answer {
                             Some(text) if !text.trim().is_empty() => text,
                             _ => "The user has confirmed".to_string(),
@@ -136,7 +136,7 @@ string of {\"question\", \"header?\", \"options\": [{\"label\", \"description?\"
                             "question": question,
                         }))
                     }
-                    Some(tools::ApprovalDecision::Deny { reason }) => Err(adk_core::AdkError::new(
+                    Some(crate::ApprovalDecision::Deny { reason }) => Err(adk_core::AdkError::new(
                         adk_core::ErrorComponent::Tool,
                         adk_core::ErrorCategory::Unavailable,
                         "tool.ask_user.denied",

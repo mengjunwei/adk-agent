@@ -151,8 +151,9 @@ adk-agent/
 │  │  │                 后端为 transcript/session_events；MySQL 无内置后端属自研适配点）
 │  │  ├─ tools          工具装配薄适配：adk-core::Tool/Toolset 注册、并发策略、输出治理
 │  │  │                 三段管线（压缩→截断→脱敏）/ 审批回调桥（ApprovalStore 注入）
-│  │  ├─ builtin-tools  code 五件套（unified diff + 同文件写锁）/ shell / screenshot / ask_user
-│  │  │                 / env_probe——adk-core::Tool（FunctionTool）实现
+│  │  │                 + builtin 模块（原 builtin-tools crate，item 160 期 3 并入，与上游
+│  │  │                 adk-tool/src/builtin 同形）：code 五件套（unified diff + 同文件写锁）/
+│  │  │                 shell / screenshot（feature 门控）/ ask_user / env_probe——FunctionTool 实现
 │  │  ├─ mcp-client     （已删除自研）MCP 客户端能力 = adk-tool::mcp::McpToolset（rmcp：
 │  │  │                 stdio 子进程 + StreamableHTTP + OAuth2），L2 运行时挂载；
 │  │  │                 消费方为 tools 与二期 plugin/skill
@@ -215,7 +216,7 @@ adk-agent/
 
 | feature（bins/server 上） | 拉入的 crate | 关闭影响 |
 |---|---|---|
-| `agent`（不可关） | agent/llm/tools/builtin-tools/session-store/wire/session/transcript + adk-rust 框架依赖（adk-core/adk-model/adk-runner/adk-agent/adk-tool/adk-session，含 McpToolset 与压缩配置） | 对话核心（含会话服务与 MCP 客户端挂载），恒开 |
+| `agent`（不可关） | agent/llm/tools（含 builtin 模块）/session-store/wire/session/transcript + adk-rust 框架依赖（adk-core/adk-model/adk-runner/adk-agent/adk-tool/adk-session，含 McpToolset 与压缩配置） | 对话核心（含会话服务与 MCP 客户端挂载），恒开 |
 | `auth`（不可关） | authn/authz/db-* | 认证与租户隔离基座，恒开 |
 | `mcp` | mcp | 无 MCP 管理 API/探测；agent 的 MCP 工具挂载仍在（adk-tool McpToolset 随 `agent` 恒开）；skill 域（已落地）依赖此管理面为**运行时工具供给**（mcp 动态工具不进 allowed-tools 快照，Permissive 兜底）而非 crate feature——adk-skill/adk-plugin 3.0.0 均无 mcp feature（mcp 在 adk-tool），原"feature 图声明 `= ["mcp"]`"表述与锁定源码不符，2026-12-06 偏差留痕更正 |
 | `attachments` | attachments/artifact | 无图片/文档归一化与出站产物服务；>64KB 事件外置路径仍在（storage 属基座） |
@@ -708,7 +709,7 @@ telemetry：tracing + OTLP；bus 在 PubSub 载荷注入/提取 W3C trace contex
 |---|---|---|
 | SSE 流式对话 / 单活跃 run / steer | wire + agent（adk-runner） + http-api | ✅（13 种事件，落库映射见 §4.1） |
 | 上下文压缩 | adk IntraCompaction + runner CompactionConfig | ✅ |
-| code 五件套 / shell / 输出治理 | tools + builtin-tools | ✅ |
+| code 五件套 / shell / 输出治理 | tools（含 builtin 模块） | ✅ |
 | 三层命令安全 + 常驻审批 | approval + sandbox* | ✅ |
 | 多模型供应商（AES 密钥/探测） | llm 适配（adk-model OpenAI 兼容/Anthropic 等） | ✅ |
 | 认证 / 组织权限 / 多租户 | authn + authz | ✅ |

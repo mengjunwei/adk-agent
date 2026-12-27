@@ -424,7 +424,7 @@ pub(crate) async fn build_domain_services(
     // web_fetch 桥（联网抓取域，[web_fetch] enabled 开关）：服务端进程直抓公网
     // URL——rustls TLS 与沙箱受限令牌的 Schannel 缺陷无关；SSRF 三层门 + 审批
     // 包装（ApprovalWebFetchTool）在工具面，模型解析按调用惰性走租户默认
-    let web_fetch: Option<Arc<dyn builtin_tools::WebFetcher>> = if cfg.web_fetch.enabled {
+    let web_fetch: Option<Arc<dyn tools::builtin::WebFetcher>> = if cfg.web_fetch.enabled {
         Some(Arc::new(web_fetch::WebFetchBridge::new(resolver.clone())?))
     } else {
         None
@@ -2691,7 +2691,7 @@ fn build_builtin_toolset(
     storage: transcript::storage::ObjectStorage,
     gate: Arc<approval::ApprovalGateImpl>,
     window_slot: Option<agent::SharedWindowSlot>,
-    web_fetch: Option<Arc<dyn builtin_tools::WebFetcher>>,
+    web_fetch: Option<Arc<dyn tools::builtin::WebFetcher>>,
     tool_results: tools::ToolResultStore,
 ) -> tools::ToolRegistry {
     let governor = Arc::new(tools::OutputGovernor::new(
@@ -2713,13 +2713,13 @@ fn build_builtin_toolset(
     // directory 行数据源——canonicalize 绝对路径（相对路径会被模型按服务 cwd 二次
     // 解读）。OnceLock 幂等，两条装配路径（sandbox/not）各自调用安全
     agent::env_probe::set_workspace_root(workspace_root.display().to_string());
-    let registry = builtin_tools::build_registry(builtin_tools::BuiltinConfig {
+    let registry = tools::builtin::build_registry(tools::builtin::BuiltinConfig {
         root: workspace_root.clone(),
         governor,
         // 动态窗口接线（best-practices §3.6）：闭包读共享槽（assemble 每次解析刷新）
         context_window_of: window_slot.map(|slot| {
             Arc::new(move || agent::read_window_slot(&slot).map(|w| w.context_window))
-                as builtin_tools::WindowProvider
+                as tools::builtin::WindowProvider
         }),
         // usage 种子键（get_context_remaining measured 口径）——agent window.rs 单一事实源
         usage_seed_key: agent::USAGE_SEED_KEY,
@@ -2742,7 +2742,7 @@ fn build_builtin_toolset(
     storage: transcript::storage::ObjectStorage,
     gate: Arc<approval::ApprovalGateImpl>,
     window_slot: Option<agent::SharedWindowSlot>,
-    web_fetch: Option<Arc<dyn builtin_tools::WebFetcher>>,
+    web_fetch: Option<Arc<dyn tools::builtin::WebFetcher>>,
     _tool_results: tools::ToolResultStore,
 ) -> tools::ToolRegistry {
     let governor = Arc::new(tools::OutputGovernor::new(
@@ -2755,13 +2755,13 @@ fn build_builtin_toolset(
     if let Ok(abs) = std::fs::canonicalize(&ws) {
         agent::env_probe::set_workspace_root(abs.display().to_string());
     }
-    let registry = builtin_tools::build_registry(builtin_tools::BuiltinConfig {
+    let registry = tools::builtin::build_registry(tools::builtin::BuiltinConfig {
         root: ws,
         governor,
         // 动态窗口接线（best-practices §3.6）：闭包读共享槽（assemble 每次解析刷新）
         context_window_of: window_slot.map(|slot| {
             Arc::new(move || agent::read_window_slot(&slot).map(|w| w.context_window))
-                as builtin_tools::WindowProvider
+                as tools::builtin::WindowProvider
         }),
         // usage 种子键（get_context_remaining measured 口径）——agent window.rs 单一事实源
         usage_seed_key: agent::USAGE_SEED_KEY,
@@ -4535,14 +4535,14 @@ mod tests {
     async fn approval_wrappers_forward_full_declaration() {
         struct NoopFetcher;
         #[async_trait::async_trait]
-        impl builtin_tools::WebFetcher for NoopFetcher {
+        impl tools::builtin::WebFetcher for NoopFetcher {
             async fn fetch(
                 &self,
                 _tenant_id: &str,
                 _url: &str,
                 _prompt: &str,
-            ) -> util::AppResult<builtin_tools::WebFetchOutput> {
-                Ok(builtin_tools::WebFetchOutput {
+            ) -> util::AppResult<tools::builtin::WebFetchOutput> {
+                Ok(tools::builtin::WebFetchOutput {
                     url: String::new(),
                     final_url: String::new(),
                     status: 200,
@@ -4555,14 +4555,14 @@ mod tests {
         }
         struct NoopShell;
         #[async_trait::async_trait]
-        impl builtin_tools::ShellExecutor for NoopShell {
+        impl tools::builtin::ShellExecutor for NoopShell {
             async fn exec(
                 &self,
                 _command: &str,
                 _cwd: Option<&str>,
                 _t: std::time::Duration,
-            ) -> util::AppResult<builtin_tools::ShellOutput> {
-                Ok(builtin_tools::ShellOutput {
+            ) -> util::AppResult<tools::builtin::ShellOutput> {
+                Ok(tools::builtin::ShellOutput {
                     stdout: String::new(),
                     stderr: String::new(),
                     exit_code: 0,
@@ -4575,8 +4575,8 @@ mod tests {
             64 * 1024,
             util::redact::Redactor::new(),
         ));
-        let wf_inner = builtin_tools::web_fetch_tool(Arc::new(NoopFetcher), governor.clone());
-        let sh_inner = builtin_tools::shell_tool(Arc::new(NoopShell), governor);
+        let wf_inner = tools::builtin::web_fetch_tool(Arc::new(NoopFetcher), governor.clone());
+        let sh_inner = tools::builtin::shell_tool(Arc::new(NoopShell), governor);
         let wf = super::ApprovalUrlTool {
             inner: wf_inner.clone(),
             gate: gate.clone(),

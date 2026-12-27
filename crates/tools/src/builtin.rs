@@ -29,7 +29,7 @@ pub use screen::{CaptureOutput, ScreenCapturer, screenshot_tool};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tools::{ApprovalStore, OutputGovernor, ToolRegistry};
+use crate::{ApprovalStore, OutputGovernor, ToolRegistry};
 
 /// builtin-tools 的装配配置（L4 serve 注入实际执行器）。
 pub struct BuiltinConfig {
@@ -55,7 +55,7 @@ pub struct BuiltinConfig {
     /// 仅挂事件 actions 的形态）。
     pub approvals: Option<Arc<dyn ApprovalStore>>,
     /// 会话级大工具结果落盘 store（Some 时 shell 超阈值结果先落盘再截断回执）。
-    pub tool_results: Option<tools::ToolResultStore>,
+    pub tool_results: Option<crate::ToolResultStore>,
 }
 
 /// 一次装配全部内置工具。

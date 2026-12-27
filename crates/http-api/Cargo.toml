@@ -85,7 +85,6 @@ http-api = { path = ".", features = ["test-support", "skill"] }
 goal.workspace = true
 adk-session.workspace = true
 # 审批恢复链 e2e（approval resume）：ask_user 工具注入 mock agent（工具内挂起形态）
-builtin-tools.workspace = true
 # test_sqlite 夹具仅测试期编译（db-core/cluster 同款惯例）
 db-core = { workspace = true, features = ["test-support"] }
 # 测试内 uuid::Uuid::new_v4 需要 v4 feature（workspace 根声明仅含 v7）

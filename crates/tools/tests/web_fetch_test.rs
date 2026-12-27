@@ -3,8 +3,8 @@
 use std::sync::{Arc, Mutex};
 
 use adk_core::{EventActions, ToolContext};
-use builtin_tools::{WebFetchOutput, WebFetcher, web_fetch_tool};
 use tools::OutputGovernor;
+use tools::builtin::{WebFetchOutput, WebFetcher, web_fetch_tool};
 use util::redact::Redactor;
 
 /// 记录调用参数的假抓取器（url/prompt 透传断言）。
@@ -38,7 +38,7 @@ impl WebFetcher for RecordingFetcher {
             status: 200,
             result: "答案正文".to_string(),
             cache_hit: true,
-            redirects: vec![builtin_tools::RedirectHop {
+            redirects: vec![tools::builtin::RedirectHop {
                 url: "https://example.com/redirected".into(),
                 status: 301,
             }],

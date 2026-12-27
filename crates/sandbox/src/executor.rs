@@ -1,4 +1,4 @@
-//! ShellExecutor 执行桥（P0 best-practices 附录 B 决议）：[`builtin_tools::ShellExecutor`]
+//! ShellExecutor 执行桥（P0 best-practices 附录 B 决议）：[`tools::builtin::ShellExecutor`]
 //! 的执行层委托 adk-sandbox——Unix 经 [`adk_sandbox::ProcessBackend`]（`Language::Command`
 //! 与 `with_sandbox`，Seatbelt/bubblewrap 按 target 自动选型）；Windows 经
 //! [`adk_sandbox::sandbox::windows::WindowsEnforcer::spawn_contained`]（restricted-token
@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use builtin_tools::{ShellExecutor, ShellOutput};
+use tools::builtin::{ShellExecutor, ShellOutput};
 use util::{AppError, AppResult};
 
 /// 管道读侧上限（字节）：执行输出超限截断——内存放大面收口（工具层 governor 在此
@@ -357,7 +357,7 @@ mod windows_exec {
 
     use adk_sandbox::process_tree::JobObject;
     use adk_sandbox::sandbox::windows::WindowsEnforcer;
-    use builtin_tools::ShellOutput;
+    use tools::builtin::ShellOutput;
     use util::{AppError, AppResult};
 
     use super::{PIPE_READ_CAP, ResolvedRoots, build_fs_policy, minimal_env};
@@ -460,7 +460,7 @@ mod unix_exec {
 
     use adk_sandbox::{ExecRequest, Language, ProcessBackend, ProcessConfig};
     use adk_sandbox::{SandboxBackend, SandboxError};
-    use builtin_tools::ShellOutput;
+    use tools::builtin::ShellOutput;
     use util::{AppError, AppResult};
 
     use super::{ResolvedRoots, build_fs_policy, minimal_env};
@@ -551,9 +551,9 @@ impl ShellExecutor for SandboxShellExecutor {
 mod tests {
     use super::{PIPE_READ_CAP, SandboxShellExecutor, minimal_env, resolve_cwd};
     use adk_sandbox::sandbox::AccessMode;
-    use builtin_tools::ShellExecutor as _;
     use std::path::PathBuf;
     use std::time::Duration;
+    use tools::builtin::ShellExecutor as _;
     use util::AppError;
 
     fn temp_root(tag: &str) -> (tempfile::TempDir, PathBuf) {

@@ -2,8 +2,8 @@
 use std::sync::{Arc, Mutex};
 
 use adk_core::{EventActions, ToolContext};
-use builtin_tools::{ShellExecutor, ShellOutput, ask_user_tool, env_probe_tool, shell_tool};
 use tools::OutputGovernor;
+use tools::builtin::{ShellExecutor, ShellOutput, ask_user_tool, env_probe_tool, shell_tool};
 use util::redact::Redactor;
 
 struct FakeShell;
@@ -265,7 +265,7 @@ async fn shell_large_output_saved_whole_via_store_and_invalid_cwd_maps_invalid_i
         ws.path().to_path_buf(),
         Arc::new(OutputGovernor::new(64 * 1024, Redactor::new())),
     );
-    let tool = builtin_tools::shell_tool_with_results(
+    let tool = tools::builtin::shell_tool_with_results(
         Arc::new(BigShell),
         Arc::new(OutputGovernor::new(64 * 1024, Redactor::new())),
         Some(store),
@@ -296,7 +296,7 @@ async fn shell_large_output_saved_whole_via_store_and_invalid_cwd_maps_invalid_i
     assert_eq!(disk.len() as u64, out["saved_bytes"].as_u64().unwrap_or(0));
 
     // ① 执行器 AppError::Invalid（cwd 越界）映射为 tool.invalid_arguments（InvalidInput）
-    let bad = builtin_tools::shell_tool_with_results(
+    let bad = tools::builtin::shell_tool_with_results(
         Arc::new(InvalidCwdShell),
         Arc::new(OutputGovernor::new(64, Redactor::new())),
         None,

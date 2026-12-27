@@ -27,7 +27,6 @@ use adk_core::{
 use adk_model::{ScriptedLlm, ScriptedResponse};
 use adk_runner::Runner;
 use adk_session::SqliteRunStore;
-use builtin_tools::ask_user_tool;
 use config::GoalRunBudget;
 use goal::lifecycle::GoalLifecycle;
 use goal::store::{GoalEventSink, GoalStore};
@@ -36,6 +35,7 @@ use sea_orm::ConnectionTrait as _;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use tools::ApprovalStore as _;
+use tools::builtin::ask_user_tool;
 use uuid::Uuid;
 use wire::dto::GoalSnapshot;
 

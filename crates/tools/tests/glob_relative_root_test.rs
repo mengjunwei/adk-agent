@@ -26,9 +26,9 @@ async fn glob_and_grep_survive_relative_root() {
     std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("mkdir: {e}"));
     std::fs::write(root.join("hello.py"), "print(1)\n").unwrap_or_else(|e| panic!("write: {e}"));
 
-    let tools = builtin_tools::code_tools(
+    let tools = tools::builtin::code_tools(
         root.to_path_buf(),
-        Arc::new(builtin_tools::FileLocks::default()),
+        Arc::new(tools::builtin::FileLocks::default()),
         Arc::new(tools::OutputGovernor::new(
             64 * 1024,
             util::redact::Redactor::new(),

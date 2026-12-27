@@ -9,8 +9,8 @@ use adk_tool::FunctionTool;
 use serde_json::{Value, json};
 use similar::TextDiff;
 
-use crate::locks::FileLocks;
-use tools::OutputGovernor;
+use crate::OutputGovernor;
+use crate::builtin::locks::FileLocks;
 
 /// glob 模式分隔符归一化：Windows 路径的反斜杠在 glob 模式中是字面量，统一转 `/`。
 fn glob_pattern(root: &Path, sub: &str) -> String {
@@ -223,9 +223,9 @@ characters and then truncated — narrow the range instead of re-reading blindly
                             .get("path")
                             .and_then(|v| v.as_str())
                             .unwrap_or_default();
-                        let path = resolve(&root, rel).map_err(crate::err::input_err)?;
+                        let path = resolve(&root, rel).map_err(crate::builtin::err::input_err)?;
                         let text = std::fs::read_to_string(&path)
-                            .map_err(|e| crate::err::input_err(e.to_string()))?;
+                            .map_err(|e| crate::builtin::err::input_err(e.to_string()))?;
                         let start =
                             args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
                         let end = args
@@ -279,7 +279,7 @@ or full rewrites only when the request requires it.",
                         // resolve("") 会返回工作区根本身，fs::write(目录) 落系统级
                         // os error（Windows error 5）——与真机 tool.internal 现场同源
                         if rel.is_empty() {
-                            return Err(crate::err::input_err(
+                            return Err(crate::builtin::err::input_err(
                                 "'path' is required: supply a workspace-relative file path",
                             ));
                         }
@@ -287,20 +287,20 @@ or full rewrites only when the request requires it.",
                             .get("content")
                             .and_then(|v| v.as_str())
                             .unwrap_or_default();
-                        let path = resolve(&root, rel).map_err(crate::err::input_err)?;
+                        let path = resolve(&root, rel).map_err(crate::builtin::err::input_err)?;
                         let _guard = locks.lock(&path).await;
                         let before = std::fs::read_to_string(&path).unwrap_or_default();
                         if let Some(parent) = path.parent() {
                             std::fs::create_dir_all(parent).map_err(|e| {
                                 tracing::warn!(parent = %parent.display(), io = %e, "write_file mkdir 失败");
-                                crate::err::internal_err(e.to_string())
+                                crate::builtin::err::internal_err(e.to_string())
                             })?;
                         }
                         // 原子落盘（同目录唯一临时文件 + rename 原子替换）：写一半进程
                         // 崩溃/kill 不留下截断半写文件；全程持有同文件写锁 _guard
-                        tools::atomic_write(&path, content.as_bytes()).map_err(|e| {
+                        crate::atomic_write(&path, content.as_bytes()).map_err(|e| {
                             tracing::warn!(path = %path.display(), io = %e, "write_file 原子写入失败");
-                            crate::err::internal_err(e.to_string())
+                            crate::builtin::err::internal_err(e.to_string())
                         })?;
                         let diff = unified_diff(&before, content);
                         // path（后端联动批 4）：工作区相对路径随响应回显——产物桥
@@ -346,19 +346,19 @@ the file first to copy the exact text, indentation included.",
                             .unwrap_or_default();
                         let old = args.get("old").and_then(|v| v.as_str()).unwrap_or_default();
                         let new = args.get("new").and_then(|v| v.as_str()).unwrap_or_default();
-                        let path = resolve(&root, rel).map_err(crate::err::input_err)?;
+                        let path = resolve(&root, rel).map_err(crate::builtin::err::input_err)?;
                         let _guard = locks.lock(&path).await;
                         let before = std::fs::read_to_string(&path)
-                            .map_err(|e| crate::err::input_err(e.to_string()))?;
+                            .map_err(|e| crate::builtin::err::input_err(e.to_string()))?;
                         let hits = before.matches(old).count();
                         if hits != 1 {
-                            return Err(crate::err::input_err(format!(
+                            return Err(crate::builtin::err::input_err(format!(
                                 "Target string matched {hits} times; exactly 1 match is required"
                             )));
                         }
                         let after = before.replace(old, new);
-                        tools::atomic_write(&path, after.as_bytes())
-                            .map_err(|e| crate::err::internal_err(e.to_string()))?;
+                        crate::atomic_write(&path, after.as_bytes())
+                            .map_err(|e| crate::builtin::err::internal_err(e.to_string()))?;
                         let diff = unified_diff(&before, &after);
                         // path（后端联动批 4）：同 write_file——产物桥读文件锚
                         Ok(json!({
@@ -400,7 +400,7 @@ truncated result means you should narrow the pattern or raise the limit.",
                         let canon_root = root.canonicalize().ok();
                         let mut hits = Vec::new();
                         for entry in
-                            glob::glob(&full).map_err(|e| crate::err::input_err(e.to_string()))?
+                            glob::glob(&full).map_err(|e| crate::builtin::err::input_err(e.to_string()))?
                         {
                             let Ok(p) = entry else { continue };
                             if !within_root(&root, &p, canon_root.as_deref()) {
@@ -448,7 +448,7 @@ assuming these are all matches. Prefer this over running grep in the shell.",
                             .and_then(|v| v.as_str())
                             .unwrap_or_default();
                         let re = regex::Regex::new(pattern)
-                            .map_err(|e| crate::err::input_err(e.to_string()))?;
+                            .map_err(|e| crate::builtin::err::input_err(e.to_string()))?;
                         let sub = args.get("glob").and_then(|v| v.as_str()).unwrap_or("**/*");
                         let limit =
                             args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
@@ -456,7 +456,7 @@ assuming these are all matches. Prefer this over running grep in the shell.",
                         let full = glob_pattern(&root, sub);
                         let canon_root = root.canonicalize().ok();
                         for entry in
-                            glob::glob(&full).map_err(|e| crate::err::input_err(e.to_string()))?
+                            glob::glob(&full).map_err(|e| crate::builtin::err::input_err(e.to_string()))?
                         {
                             let Ok(p) = entry else { continue };
                             if !p.is_file() {
