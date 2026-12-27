@@ -20,12 +20,12 @@ fn db_err(e: sea_orm::DbErr) -> AppError {
 }
 
 pub struct ArtifactService {
-    storage: storage::ObjectStorage,
+    storage: transcript::storage::ObjectStorage,
     db: db_core::Database,
 }
 
 impl ArtifactService {
-    pub fn new(storage: storage::ObjectStorage, db: db_core::Database) -> Self {
+    pub fn new(storage: transcript::storage::ObjectStorage, db: db_core::Database) -> Self {
         Self { storage, db }
     }
 
@@ -49,7 +49,7 @@ impl ArtifactService {
     }
 
     /// 文件名安全化：路径分隔/控制字符/空白折叠为 '_'，保留中日韩 Unicode；空名给默认值。
-    /// （空白折叠是 key 卫生的硬约束——storage::normalize_key 只做小写化与穿越拦截，
+    /// （空白折叠是 key 卫生的硬约束——transcript::storage::normalize_key 只做小写化与穿越拦截，
     /// 不清洗空格；含空格 key 在 URL/代理链路上易碎，测试以"不含空白"锁此语义。）
     pub fn sanitize_filename(name: &str) -> String {
         let cleaned: String = name
@@ -124,9 +124,9 @@ impl ArtifactService {
         let key = Self::object_key(tenant_id, owner_user_id, id, filename);
         self.storage.put(&key, &data).await?;
         let digest: [u8; 32] = Sha256::digest(&data).into();
-        // 落库 key 与物理存储同形：storage::normalize_key 会小写化/清洗，
+        // 落库 key 与物理存储同形：transcript::storage::normalize_key 会小写化/清洗，
         // GC scan_orphans 按物理 key 对照本列过滤孤儿，形态不一致会误删有引用对象
-        let normalized_key = storage::normalize_key(&key)?;
+        let normalized_key = transcript::storage::normalize_key(&key)?;
         db_entities::attachments::ActiveModel {
             id: Set(id),
             tenant_id: Set(tenant_id),

@@ -17,13 +17,13 @@ util = { path = "crates/util" }
 config = { path = "crates/config" }
 telemetry = { path = "crates/telemetry" }
 # 内部 crate（L1，计划 2）
+# storage 已并入 transcript（storage 模块）、kv-memory 已并入 kv-core（memory 后端模块，
+# feature "memory" 默认开）——item 160 期 2
 db-core = { path = "crates/db-core" }
 db-entities = { path = "crates/db-entities" }
 db-migration = { path = "crates/db-migration" }
-storage = { path = "crates/storage" }
 transcript = { path = "crates/transcript" }
 kv-core = { path = "crates/kv-core" }
-kv-memory = { path = "crates/kv-memory" }
 # 内部 crate（L2 内核层，计划 3 —— D8 后形态）
 wire = { path = "crates/wire" }
 llm = { path = "crates/llm" }

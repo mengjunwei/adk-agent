@@ -1289,7 +1289,7 @@ async fn g3_file_write_three_tiers_namespace_and_fingerprint_isolation() {
 #[tokio::test]
 async fn g3_real_builtin_registry_wraps_write_and_edit_without_changing_constructor() {
     let env = new_env("ask_when_needed").await;
-    let storage = storage::ObjectStorage::new(&config::StorageSection::default())
+    let storage = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("ObjectStorage 失败: {e}"));
     // 直接调 server-core 生产 builtin 工具集构造器 → 包装前 write_file/edit_file 原样存在；
     // 包装后 ApprovalFilterToolset 把 write_file/edit_file 变受门控（原构造器未改）

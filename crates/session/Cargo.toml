@@ -33,5 +33,4 @@ tracing.workspace = true
 db-entities = { workspace = true, features = ["test-support"] } # 集成测试夹具（db_entities::fixtures）
 config.workspace = true
 db-migration.workspace = true
-storage.workspace = true
 tokio.workspace = true

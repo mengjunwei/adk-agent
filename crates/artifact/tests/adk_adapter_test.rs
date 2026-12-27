@@ -47,7 +47,7 @@ async fn setup() -> (
         owner,
         team,
     } = db_entities::fixtures::seed_org_new(db.conn(), false).await;
-    let storage = storage::ObjectStorage::new(&config::StorageSection::default())
+    let storage = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("存储初始化失败: {e}"));
     let inner = Arc::new(ArtifactService::new(storage, db.clone()));
     let adk: Arc<dyn AdkArtifacts> = Arc::new(AdkArtifactAdapter::new(inner.clone(), db.clone()));

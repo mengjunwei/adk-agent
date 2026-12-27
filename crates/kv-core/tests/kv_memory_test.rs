@@ -1,6 +1,6 @@
 //! kv-memory 后端行为测试（solo/测试后端；跨节点不可见是已知边界）。
+use kv_core::memory::{MemoryCache, MemoryPubSub, MemoryQueue};
 use kv_core::{Cache, PubSub, Queue};
-use kv_memory::{MemoryCache, MemoryPubSub, MemoryQueue};
 use std::time::Duration;
 
 #[tokio::test]

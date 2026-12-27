@@ -36,7 +36,7 @@ async fn setup_full() -> (ArtifactService, Uuid, Uuid, db_core::Database, Uuid) 
         team,
     } = db_entities::fixtures::seed_org_new(db.conn(), false).await;
     // solo 默认本地盘：endpoint 空 → 系统临时目录 adk-objects（key 含 UUID 不会互踩）
-    let storage = storage::ObjectStorage::new(&config::StorageSection::default())
+    let storage = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("存储初始化失败: {e}"));
     (
         ArtifactService::new(storage, db.clone()),

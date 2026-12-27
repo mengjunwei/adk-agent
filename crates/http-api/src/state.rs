@@ -49,7 +49,7 @@ pub struct Inner {
     /// 测试支撑夹具存储（Task 13 从 cfg 字段改恒有 Option：feature unification 下
     /// workspace --all-targets 会让 test-support 泄漏给所有 http-api 消费方——cfg
     /// 字段使 server-core 的 Inner 构造在无该 feature 时编译失败；生产装配恒 None）
-    pub test_storage: Option<storage::ObjectStorage>,
+    pub test_storage: Option<transcript::storage::ObjectStorage>,
     /// goal 无人值守运行时挂点（Task 9：server-core 装配直填；None = goal 未启用
     /// 或装配降级——端点走"未启用"兜底 404。enabled **且装配成功**才上报
     /// wire::CAPABILITY_GOAL 能力位（降级不上报——health 是能力探针，上报未装配

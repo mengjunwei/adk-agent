@@ -154,7 +154,7 @@ async fn runs_store() -> Arc<dyn DurableRunStore> {
 async fn sessions_of(db: &db_core::Database) -> Arc<session_store::DbSessionService> {
     let root = std::env::temp_dir().join(format!("sa-asm-obj-{}", Uuid::now_v7().simple()));
     std::fs::create_dir_all(&root).ok();
-    let objects = storage::ObjectStorage::new(&config::StorageSection {
+    let objects = transcript::storage::ObjectStorage::new(&config::StorageSection {
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),
@@ -188,7 +188,7 @@ async fn assembly_input<'a>(
     // 后端实例；装配测试不触发 fork 复制，blob root 隔离无影响）
     let root = std::env::temp_dir().join(format!("sa-asm-host-obj-{}", Uuid::now_v7().simple()));
     std::fs::create_dir_all(&root).ok();
-    let host_storage = storage::ObjectStorage::new(&config::StorageSection {
+    let host_storage = transcript::storage::ObjectStorage::new(&config::StorageSection {
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),
@@ -278,7 +278,7 @@ async fn http_get(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
 async fn disabled_section_zero_assembly() {
     let db = business_db().await;
     let runs = runs_store().await;
-    let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64)));
+    let bus = bus::EventBus::new(Arc::new(kv_core::memory::MemoryPubSub::new(64)));
     let sessions = sessions_of(&db).await;
     let mut section = subagent_section();
     section.enabled = false;
@@ -391,7 +391,7 @@ async fn enabled_section_wires_host_and_capabilities() {
     // 函数级：enabled → host 就绪（scope 空列表回读——五方法链路活着）
     let db = business_db().await;
     let runs = runs_store().await;
-    let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64)));
+    let bus = bus::EventBus::new(Arc::new(kv_core::memory::MemoryPubSub::new(64)));
     let sessions = sessions_of(&db).await;
     let section = subagent_section();
     let input = assembly_input(
@@ -497,7 +497,7 @@ fn scripted_provider(
 async fn outcome_sink_wrapped_notifies_parent_session() {
     let db = business_db().await;
     let runs = runs_store().await;
-    let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64)));
+    let bus = bus::EventBus::new(Arc::new(kv_core::memory::MemoryPubSub::new(64)));
     let sessions = sessions_of(&db).await;
     let tenant = Uuid::now_v7();
     let owner = Uuid::now_v7();
@@ -588,7 +588,7 @@ async fn outcome_sink_wrapped_notifies_parent_session() {
         ],
     ));
     let factory = scripted_provider(llm, runs.clone(), sessions.clone(), tenant.to_string());
-    let storage = storage::ObjectStorage::new(&config::StorageSection::default())
+    let storage = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("测试存储构造失败：{e}"));
     let goal_shutdown = CancellationToken::new();
     let goal_assembly = server_core::assemble_goal(
@@ -716,7 +716,7 @@ async fn outcome_sink_wrapped_notifies_parent_session() {
 async fn bus_sink_publishes_started_event() {
     let db = business_db().await;
     let runs = runs_store().await;
-    let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64)));
+    let bus = bus::EventBus::new(Arc::new(kv_core::memory::MemoryPubSub::new(64)));
     let sessions = sessions_of(&db).await;
     let tenant = Uuid::now_v7();
     let owner = Uuid::now_v7();

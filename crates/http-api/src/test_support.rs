@@ -82,18 +82,18 @@ fn clone_inner_for_node(
 /// 返回 `(node_a, node_b, tenant, team, tester_user_id)`。
 pub async fn minimal_pair_on_shared_bus() -> (AppState, AppState, Uuid, Uuid, Uuid) {
     let (inner_a, tenant, team, tester) = minimal_inner().await;
-    let broker = Arc::new(kv_memory::MemoryPubSub::new(4096)) as Arc<dyn kv_core::PubSub>;
+    let broker = Arc::new(kv_core::memory::MemoryPubSub::new(4096)) as Arc<dyn kv_core::PubSub>;
     let bus_a = bus::EventBus::new(broker.clone());
     let bus_b = bus::EventBus::new(broker);
     let inner_a2 = clone_inner_for_node(
         &inner_a,
         bus_a,
-        Arc::new(kv_memory::MemoryCache::<String, String>::new(1024)),
+        Arc::new(kv_core::memory::MemoryCache::<String, String>::new(1024)),
     );
     let inner_b2 = clone_inner_for_node(
         &inner_a,
         bus_b,
-        Arc::new(kv_memory::MemoryCache::<String, String>::new(1024)),
+        Arc::new(kv_core::memory::MemoryCache::<String, String>::new(1024)),
     );
     (
         AppState::from_inner(inner_a2),
@@ -178,16 +178,16 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
     .await
     .unwrap_or_else(|e| panic!("插入默认团队失败: {e}"));
 
-    // ObjectStorage/TranscriptStore 不可 Clone 的旧结论已失效（storage::ObjectStorage
+    // ObjectStorage/TranscriptStore 不可 Clone 的旧结论已失效（transcript::storage::ObjectStorage
     // derive(Clone)）：各消费方独立装配保留（local 后端同根目录，语义等价）
-    let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64)));
+    let bus = bus::EventBus::new(Arc::new(kv_core::memory::MemoryPubSub::new(64)));
     let auth = Arc::new(authn::AuthService::new(
         db.clone(),
         util::crypto::jwt::JwtIssuer::new(&[3u8; 32]),
     ));
     let authz = Arc::new(authz::GrantsBook::new(
         db.clone(),
-        Arc::new(kv_memory::MemoryCache::<String, String>::new(1024)),
+        Arc::new(kv_core::memory::MemoryCache::<String, String>::new(1024)),
     ));
     // 组织管理服务（过渡期路由解析默认团队、管理面写入经此）——夹具期即用。
     let tenant_team = Arc::new(::authz::TenantTeamService::new(db.clone(), authz.clone()));
@@ -285,7 +285,7 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
     let mut inner = Inner {
         cfg,
         db,
-        cache: Arc::new(kv_memory::MemoryCache::<String, String>::new(1024)),
+        cache: Arc::new(kv_core::memory::MemoryCache::<String, String>::new(1024)),
         bus,
         plugin: Some(plugin_svc),
         auth,
@@ -352,8 +352,8 @@ impl util::crypto::KeyProvider for FixedKey {
     }
 }
 
-fn mk_storage() -> storage::ObjectStorage {
-    storage::ObjectStorage::new(&config::StorageSection::default())
+fn mk_storage() -> transcript::storage::ObjectStorage {
+    transcript::storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("测试存储装配失败: {e}"))
 }
 

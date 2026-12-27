@@ -258,7 +258,7 @@ mod fallback_pubsub_tests {
     use super::*;
     use futures::StreamExt;
     use kv_core::PubSub as _;
-    use kv_memory::MemoryPubSub;
+    use kv_core::memory::MemoryPubSub;
     use std::sync::Mutex;
     use util::AppError;
 

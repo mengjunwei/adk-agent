@@ -33,7 +33,7 @@ pub struct BootstrapReport {
 
 /// 组织管理服务（CLI 现场构造：判定缓存进程内即弃——CLI 无在线判定）。
 pub fn org_service(db: &db_core::Database) -> authz::TenantTeamService {
-    let cache = std::sync::Arc::new(kv_memory::MemoryCache::<String, String>::new(1024));
+    let cache = std::sync::Arc::new(kv_core::memory::MemoryCache::<String, String>::new(1024));
     authz::TenantTeamService::new(
         db.clone(),
         std::sync::Arc::new(authz::GrantsBook::new(db.clone(), cache)),
@@ -281,7 +281,7 @@ pub async fn mcp_import(db: &db_core::Database, team_id: Uuid, path: &str) -> Ap
     }
     let key: std::sync::Arc<dyn util::crypto::KeyProvider> =
         std::sync::Arc::new(util::crypto::EnvKeyProvider);
-    let bus = bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64))); // CLI 场景广播无订阅者，仅满足构造
+    let bus = bus::EventBus::new(std::sync::Arc::new(kv_core::memory::MemoryPubSub::new(64))); // CLI 场景广播无订阅者，仅满足构造
     let svc = mcp_admin::McpAdminService::new(db.clone(), None, bus, key);
     // 归属租户的默认团队，属主取团队创建人（CLI 无操作人上下文；`--team` 随
     // 团队参数上线后由调用方指定）

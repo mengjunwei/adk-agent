@@ -130,7 +130,7 @@ async fn fixture() -> Fixture {
         bucket: String::new(),
         ..Default::default()
     };
-    let objects = match storage::ObjectStorage::new(&storage_cfg) {
+    let objects = match transcript::storage::ObjectStorage::new(&storage_cfg) {
         Ok(s) => s,
         Err(e) => panic!("对象存储构造失败：{e}"),
     };
@@ -157,7 +157,8 @@ async fn fixture() -> Fixture {
     let launches = Arc::new(LaunchStore::new(db.clone()));
     let transcript = Arc::new(transcript::TranscriptStore::new(
         db.clone(),
-        storage::ObjectStorage::new(&storage_cfg).unwrap_or_else(|e| panic!("对象存储失败：{e}")),
+        transcript::storage::ObjectStorage::new(&storage_cfg)
+            .unwrap_or_else(|e| panic!("对象存储失败：{e}")),
     ));
     let host = PlatformSubagentHost::new(
         runs.clone() as Arc<dyn DurableRunStore>,

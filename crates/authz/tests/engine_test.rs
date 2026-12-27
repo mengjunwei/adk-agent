@@ -4,7 +4,7 @@
 //! 夹具用最小 SQL 直插成员/角色行（不经 TenantTeamService）。测试体内不用 unwrap()/expect()。
 use authz::perms::{self, PermScope, RoleScope};
 use authz::{GrantsBook, Scope};
-use kv_memory::MemoryCache;
+use kv_core::memory::MemoryCache;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
 use std::collections::HashSet;
 use std::sync::Arc;

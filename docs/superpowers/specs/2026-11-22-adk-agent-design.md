@@ -124,13 +124,15 @@ adk-agent/
 │  │  │                 写入路径：大块先落 blob → 再提交 DB 事务（崩溃一致性见 §3.4）
 │  │  │                 消费者：agent（运行时事件写入）与 session（回放/级联删除）
 │  │  │                 fork 语义归 session，transcript 只提供前缀寻址原语
-│  │  └─ storage        object_store 封装：local / s3 按 feature 装配、key 规范、代理读、GC
+│  │  │                 + storage 模块（原 storage crate，item 160 期 2 并入）：object_store
+│  │  │                 封装：local / s3 按 feature 装配（local 默认开）、key 规范、代理读、GC
 │  ├─ 缓存/集群协调层（可插拔）
 │  │  ├─ kv-core        Cache / PubSub / Queue 三个 trait + BackendCapability 能力探测
 │  │  │                 （互斥不在此层——一律走 lease，消除双轨；
 │  │  │                  Queue 为二期 scheduler 域预留，V1 无消费者）
+│  │  │                 + memory 后端模块（原 kv-memory crate，item 160 期 2 并入）：
+│  │  │                 moka 内存后端（solo / 测试），feature "memory" 默认开
 │  │  ├─ kv-redis       RESP 家族（Redis/Valkey/Dragonfly 共用 redis-rs）
-│  │  ├─ kv-memory      moka 内存后端（solo / 测试）
 │  │  ├─ lease          通用分布式租约：DB CAS + 单调 generation（fencing token）+ 心跳回收
 │  │  │                 （solo 下落 SQLite 同样成立；全系统互斥的唯一出口）
 │  │  ├─ cluster        节点自注册心跳（P5：共享 DB nodes 表 upsert + 失联清理；
@@ -193,7 +195,7 @@ adk-agent/
 | crate 树分组 | 架构层 | 层内规则 |
 |---|---|---|
 | 基础设施 | L0 | 不依赖任何上层；层内允许 util←config/telemetry 等单向细依赖 |
-| 数据与持久化、缓存/集群协调 | L1（基础设施上层） | transcript→storage、transcript→lease 允许（同层内单向）；不依赖内核/域 |
+| 数据与持久化、缓存/集群协调 | L1（基础设施上层） | transcript→storage（item 160 期 2 起为内含模块）、transcript→lease 允许（同层内单向）；不依赖内核/域 |
 | Agent 内核 | L2 | 依赖 L0/L1；内核 crate 间单向（agent→tools/llm；session-store→transcript） |
 | 业务域 | L3 | 依赖 L0-L2；**域间禁止横向依赖**（共享抽内核或基础设施） |
 | 装配 | L4 | 只被 bins/apps 依赖；依赖全部下层 |
@@ -206,7 +208,7 @@ adk-agent/
 
 | profile | 数据库 | 对象存储 | 缓存/PubSub | 集群 |
 |---|---|---|---|---|
-| **solo**（默认） | SQLite（WAL、写池=1、busy_timeout、读写分离） | LocalFileSystem（`with_fsync(true)`，见 §3.4） | kv-memory | 无（cluster/consensus 不编译） |
+| **solo**（默认） | SQLite（WAL、写池=1、busy_timeout、读写分离） | LocalFileSystem（`with_fsync(true)`，见 §3.4） | kv-core（memory 后端） | 无（cluster/consensus 不编译） |
 | **cluster** | MySQL 8+ / PG 14+（读写分离可选） | S3 后端（RustFS/MinIO/AWS） | kv-redis | chitchat + consensus |
 
 **（二）能力域 feature 组装**（参照 adk-rust 框架的 feature 组织方式）：`bins/server`、`apps/desktop` 与 `server-core` 暴露**每个能力域一个同名 feature**，default = V1 全量；关一个域 = 少编译一组 crate（依赖按 feature 声明，不进依赖图）。域服务经 trait 扩展点注册（inventory 链接期收集，zed 模式），feature 关闭时注册代码不参与编译，主装配零 `cfg` 散布：
@@ -222,7 +224,7 @@ adk-agent/
 | `oidc` | authn 的 SSO 模块 | 仅本地账号登录 |
 | 二期域（`scheduler`/`skill`/`plugin`/`board`/…） | 各自 crate | 落地时按同模式追加 feature |
 
-**恒开基座**（不参与能力域裁剪，随 profile 编译）：server-core/http-api/bus/lease/kv-core/telemetry/config/util-*/storage——transcript 大块写入与 lease 租约互斥是 `agent` 恒开链的传递依赖，storage 因此恒开（其 local/s3 后端选择由 profile 决定，与能力域正交）。`bins/admin-cli` 不参与能力域 feature（CLI 按全量编译）：其域相关子命令在目标服务端未编译对应域时给出明确错误指引。
+**恒开基座**（不参与能力域裁剪，随 profile 编译）：server-core/http-api/bus/lease/kv-core（含 memory 后端）/telemetry/config/util-*/transcript（含 storage 模块）——transcript 大块写入与 lease 租约互斥是 `agent` 恒开链的传递依赖，transcript 恒开故 storage 模块随之恒开（其 local/s3 后端选择由 profile 决定，与能力域正交）。`bins/admin-cli` 不参与能力域 feature（CLI 按全量编译）：其域相关子命令在目标服务端未编译对应域时给出明确错误指引。
 
 裁剪示例：`cargo build -p server --no-default-features --features agent,auth,sandbox-linux` → 最小对话内核（CI feature 组合测试用同一组合）；`cargo build -p server` → default 全量；`cargo build -p server --features cluster` → 全量集群节点。**apps/desktop 发布产物 = default 全量**（sandbox-* 按 target 自动三选一；桌面为成品 App，不提供编译期裁剪）。前端 SPA 不做编译期裁剪（同一 dist 全功能，入口显隐判定顺序：能力清单为主 → API 404 兜底 → 权限码管可见性，见 §4.1）。
 
@@ -480,7 +482,7 @@ openraft 的 RaftStorage 无官方 SQLite 参考实现，**为自研组件**：�
 | Redis 7.x / Valkey | ✅ | ✅ | ✅（STREAMS） | 能力基线 |
 | Dragonfly | ✅ | ✅ | ✅（STREAMS，版本验证） | BSL 许可注意商用审查 |
 | Garnet | ✅ | ✅ | ❌（无 STREAMS） | 仅缓存角色；探测到即禁用队列依赖路径 |
-| kv-memory（moka） | ✅ | ✅（进程内） | ✅（进程内） | solo/测试；跨节点不可见 |
+| memory 后端（moka，kv-core 内含） | ✅ | ✅（进程内） | ✅（进程内） | solo/测试；跨节点不可见 |
 | kv-disk（redb，二期） | ✅ | ❌ | ❌ | 单机离线持久，明确不做共享 |
 
 trait 只允许使用 RESP 家族共同能力子集；启动时探测后端能力并写入节点 capabilities。**bus 只依赖 PubSub**（Garnet 的 PubSub 受支持，bus 不受其影响）；Queue 相关路径（二期 scheduler）在 Garnet 部署下探测到无 STREAMS 即禁用。
@@ -595,7 +597,7 @@ admin-cli 提供 `backup`（触发/编排）与 `restore-verify`（恢复演练�
 
 **二分原则：部署拓扑与凭证进文件，租户业务配置进 DB**（llm_providers/mcp_servers/shell_rules 等表即第二层配置）。
 
-**profile × 配置段交叉校验**：config crate 在加载后校验——profile 不匹配的段（如 solo 下出现 `[cluster]` 或 `database.backend=mysql`）**启动报错**而非静默忽略（防配置漂移）；solo 下 `[database]/[storage]/[kv]` 全部省略时取默认值（SQLite 本地文件 / LocalFileSystem / kv-memory），即零配置启动。**profile × 编译期 feature 校验**：配置为 cluster 但二进制未编译 `cluster` feature 时，config 于加载期报错（能力未编译入本二进制）。
+**profile × 配置段交叉校验**：config crate 在加载后校验——profile 不匹配的段（如 solo 下出现 `[cluster]` 或 `database.backend=mysql`）**启动报错**而非静默忽略（防配置漂移）；solo 下 `[database]/[storage]/[kv]` 全部省略时取默认值（SQLite 本地文件 / LocalFileSystem / kv-core memory 后端），即零配置启动。**profile × 编译期 feature 校验**：配置为 cluster 但二进制未编译 `cluster` feature 时，config 于加载期报错（能力未编译入本二进制）。
 
 cluster 最小配置示例（合法 TOML，JSON Schema 导出供编辑器校验）：
 

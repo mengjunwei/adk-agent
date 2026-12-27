@@ -334,7 +334,7 @@ async fn goal_unattended_run_does_not_acquire_session_lease() {
     // budget_limited 停链，goal_assembly_test 用例 3 同款节奏）
     let root = std::env::temp_dir().join(format!("goal-d9-obj-{}", Uuid::now_v7().simple()));
     std::fs::create_dir_all(&root).ok();
-    let objects = storage::ObjectStorage::new(&config::StorageSection {
+    let objects = transcript::storage::ObjectStorage::new(&config::StorageSection {
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),
@@ -417,11 +417,11 @@ async fn goal_unattended_run_does_not_acquire_session_lease() {
         goal: Some(section),
         ..config::AppConfig::default()
     };
-    let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64)));
+    let bus = bus::EventBus::new(Arc::new(kv_core::memory::MemoryPubSub::new(64)));
     let input = server_core::GoalAssemblyInput {
         cfg: &cfg,
         db: Arc::new(db.clone()),
-        storage: storage::ObjectStorage::new(&config::StorageSection::default())
+        storage: transcript::storage::ObjectStorage::new(&config::StorageSection::default())
             .unwrap_or_else(|e| panic!("测试存储构造失败：{e}")),
         bus,
         runs: runs.clone(),

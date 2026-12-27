@@ -90,8 +90,10 @@ fn deps_for(
         bucket: String::new(),
         ..Default::default()
     };
-    let s1 = storage::ObjectStorage::new(&storage_cfg).unwrap_or_else(|e| panic!("s1: {e}"));
-    let s2 = storage::ObjectStorage::new(&storage_cfg).unwrap_or_else(|e| panic!("s2: {e}"));
+    let s1 =
+        transcript::storage::ObjectStorage::new(&storage_cfg).unwrap_or_else(|e| panic!("s1: {e}"));
+    let s2 =
+        transcript::storage::ObjectStorage::new(&storage_cfg).unwrap_or_else(|e| panic!("s2: {e}"));
     let source = llm::DbModelSource::new(db.clone(), Arc::new(KProvider));
     Arc::new(AgentDeps {
         transcript: Arc::new(transcript::TranscriptStore::new(db.clone(), s1)),

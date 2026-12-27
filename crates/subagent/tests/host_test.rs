@@ -261,7 +261,7 @@ async fn fixture_with(cfg: SubagentSection) -> Fixture {
         bucket: String::new(),
         ..Default::default()
     };
-    let objects = match storage::ObjectStorage::new(&storage_cfg) {
+    let objects = match transcript::storage::ObjectStorage::new(&storage_cfg) {
         Ok(s) => s,
         Err(e) => panic!("对象存储构造失败：{e:?}"),
     };
@@ -1130,7 +1130,7 @@ async fn steer_registry_register_and_steer_roundtrip() {
         bucket: String::new(),
         ..Default::default()
     };
-    let objects = match storage::ObjectStorage::new(&storage_cfg) {
+    let objects = match transcript::storage::ObjectStorage::new(&storage_cfg) {
         Ok(s) => s,
         Err(e) => panic!("对象存储构造失败：{e:?}"),
     };

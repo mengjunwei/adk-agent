@@ -10,6 +10,11 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use util::AppResult;
 
+/// memory 后端模块（原 kv-memory；item 160 期 2 并入——moka 内存后端，
+/// solo/测试形态，跨节点不可见；feature "memory" 默认开）。
+#[cfg(feature = "memory")]
+pub mod memory;
+
 /// 后端能力枚举（设计 §3.3 矩阵列）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Capability {

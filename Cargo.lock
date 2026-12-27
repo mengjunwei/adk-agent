@@ -371,7 +371,7 @@ dependencies = [
  "db-entities",
  "db-migration",
  "hex",
- "kv-memory",
+ "kv-core",
  "mcp-admin",
  "reqwest 0.12.28",
  "sea-orm",
@@ -446,7 +446,6 @@ dependencies = [
  "db-migration",
  "futures",
  "kv-core",
- "kv-memory",
  "llm",
  "sea-orm",
  "serde",
@@ -455,7 +454,6 @@ dependencies = [
  "session-store",
  "sha2 0.10.9",
  "sqlx",
- "storage",
  "tokio",
  "tokio-util",
  "tools",
@@ -858,7 +856,6 @@ dependencies = [
  "sea-orm",
  "serde_json",
  "sha2 0.10.9",
- "storage",
  "tokio",
  "tracing",
  "transcript",
@@ -1049,7 +1046,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "storage",
  "tokio",
  "tracing",
  "transcript",
@@ -1089,7 +1085,6 @@ dependencies = [
  "db-entities",
  "db-migration",
  "kv-core",
- "kv-memory",
  "sea-orm",
  "tokio",
  "tracing",
@@ -1432,7 +1427,6 @@ dependencies = [
  "bytes",
  "futures",
  "kv-core",
- "kv-memory",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3056,7 +3050,6 @@ dependencies = [
  "sea-orm",
  "serde_json",
  "session-store",
- "storage",
  "tokio",
  "tokio-util",
  "tools",
@@ -3305,7 +3298,6 @@ dependencies = [
  "goal",
  "http-api",
  "kv-core",
- "kv-memory",
  "llm",
  "mcp-admin",
  "plugin",
@@ -3317,7 +3309,6 @@ dependencies = [
  "session-store",
  "sha2 0.10.9",
  "skill",
- "storage",
  "subagent",
  "tar",
  "tokio",
@@ -4029,18 +4020,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
- "tokio",
- "tokio-stream",
- "util",
-]
-
-[[package]]
-name = "kv-memory"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "kv-core",
  "moka",
  "tokio",
  "tokio-stream",
@@ -4055,7 +4034,6 @@ dependencies = [
  "bytes",
  "futures",
  "kv-core",
- "kv-memory",
  "redis",
  "serde",
  "tokio",
@@ -4324,7 +4302,7 @@ dependencies = [
  "db-core",
  "db-entities",
  "db-migration",
- "kv-memory",
+ "kv-core",
  "mcp",
  "sea-orm",
  "serde",
@@ -5244,7 +5222,7 @@ dependencies = [
  "db-entities",
  "db-migration",
  "flate2",
- "kv-memory",
+ "kv-core",
  "mcp-admin",
  "sea-orm",
  "serde",
@@ -6574,7 +6552,6 @@ dependencies = [
  "goal",
  "http-api",
  "kv-core",
- "kv-memory",
  "kv-redis",
  "llm",
  "mcp",
@@ -6592,7 +6569,6 @@ dependencies = [
  "session-store",
  "sha2 0.10.9",
  "skill",
- "storage",
  "subagent",
  "telemetry",
  "tempfile",
@@ -6628,7 +6604,6 @@ dependencies = [
  "llm",
  "sea-orm",
  "serde_json",
- "storage",
  "tokio",
  "tracing",
  "transcript",
@@ -6652,7 +6627,6 @@ dependencies = [
  "sea-orm",
  "serde",
  "serde_json",
- "storage",
  "tokio",
  "tracing",
  "transcript",
@@ -7099,21 +7073,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ff7589a1859b09232522bb9edf076ca7fcf14ded96685d3fa629db73023ffbb7"
 
 [[package]]
-name = "storage"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "chrono",
- "config",
- "object_store",
- "tokio",
- "tokio-stream",
- "tracing",
- "util",
- "uuid",
-]
-
-[[package]]
 name = "string_cache"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7189,7 +7148,6 @@ dependencies = [
  "sea-orm",
  "serde_json",
  "session-store",
- "storage",
  "tokio",
  "tokio-util",
  "tracing",
@@ -8061,17 +8019,19 @@ dependencies = [
 name = "transcript"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "chrono",
  "config",
  "db-core",
  "db-entities",
  "db-migration",
  "hex",
+ "object_store",
  "sea-orm",
  "serde_json",
  "sha2 0.10.9",
- "storage",
  "tokio",
+ "tokio-stream",
  "tracing",
  "util",
  "uuid",

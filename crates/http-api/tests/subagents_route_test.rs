@@ -166,7 +166,7 @@ async fn state_with_subagents() -> (
         .flatten()
         .unwrap_or_else(|| panic!("夹具用户 tester 应存在"));
     let owner = tester.id;
-    let storage = storage::ObjectStorage::new(&config::StorageSection::default())
+    let storage = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("测试存储构造失败: {e}"));
     // TranscriptStore 不可 Clone——sessions 内部实例与 host fork 复制实例独立构造
     let sessions = Arc::new(session_store::DbSessionService::new(
@@ -490,7 +490,7 @@ async fn subagent_tool_stats_covers_events_beyond_first_window() {
         .ok()
         .flatten()
         .unwrap_or_else(|| panic!("夹具用户 tester 应存在"));
-    let storage = storage::ObjectStorage::new(&config::StorageSection::default())
+    let storage = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("测试存储构造失败: {e}"));
     let transcript = transcript::TranscriptStore::new(state.db.clone(), storage);
     // 子会话行 = launch id 同一 UUID（生产 host get-or-create 同键——stats 剥

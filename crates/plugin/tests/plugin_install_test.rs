@@ -93,7 +93,7 @@ async fn setup() -> Env {
         mat_root.clone(),
         None,
     ));
-    let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64)));
+    let bus = bus::EventBus::new(Arc::new(kv_core::memory::MemoryPubSub::new(64)));
     let key: Arc<dyn util::crypto::KeyProvider> = Arc::new(FixedKey);
     let mcp_admin = Arc::new(mcp_admin::McpAdminService::new(
         db.clone(),

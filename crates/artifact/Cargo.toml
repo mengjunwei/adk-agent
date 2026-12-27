@@ -20,7 +20,6 @@ postgres = ["db-core/postgres", "db-entities/postgres"]
 util.workspace = true
 db-core.workspace = true
 db-entities.workspace = true
-storage.workspace = true
 wire.workspace = true
 uuid.workspace = true
 sea-orm.workspace = true

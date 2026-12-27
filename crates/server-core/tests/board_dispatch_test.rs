@@ -51,7 +51,7 @@ impl ParkedRunWaker for FakeWaker {
 /// 分派器夹具（与订阅方共享同一内存 pubsub——bus 通知可达性断言前提）。
 fn dispatcher(
     runs: Arc<SqliteRunStore>,
-    mem: Arc<kv_memory::MemoryPubSub>,
+    mem: Arc<kv_core::memory::MemoryPubSub>,
     waker: Arc<FakeWaker>,
     auto: AutoConsumeMode,
 ) -> BoardDispatcher {
@@ -95,7 +95,7 @@ async fn enqueue_run(runs: &SqliteRunStore, session: Uuid, text: &str) -> String
 async fn parked_run_dispatch_wakes_via_waker() {
     let runs = sqlite_runs().await;
     let waker = Arc::new(FakeWaker::default());
-    let mem = Arc::new(kv_memory::MemoryPubSub::new(256));
+    let mem = Arc::new(kv_core::memory::MemoryPubSub::new(256));
     let dsp = dispatcher(
         runs.clone(),
         mem,
@@ -134,7 +134,7 @@ async fn parked_run_dispatch_wakes_via_waker() {
 async fn running_run_publishes_notice_without_wake() {
     let runs = sqlite_runs().await;
     let waker = Arc::new(FakeWaker::default());
-    let mem = Arc::new(kv_memory::MemoryPubSub::new(256));
+    let mem = Arc::new(kv_core::memory::MemoryPubSub::new(256));
     let dsp = dispatcher(
         runs.clone(),
         mem.clone(),
@@ -196,7 +196,7 @@ async fn running_run_publishes_notice_without_wake() {
 async fn idle_notify_only_publishes_without_consume() {
     let runs = sqlite_runs().await;
     let waker = Arc::new(FakeWaker::default());
-    let mem = Arc::new(kv_memory::MemoryPubSub::new(256));
+    let mem = Arc::new(kv_core::memory::MemoryPubSub::new(256));
     let dsp = dispatcher(
         runs.clone(),
         mem.clone(),
@@ -238,7 +238,7 @@ async fn idle_notify_only_publishes_without_consume() {
 async fn idle_auto_downgrades_to_notify_only() {
     let runs = sqlite_runs().await;
     let waker = Arc::new(FakeWaker::default());
-    let mem = Arc::new(kv_memory::MemoryPubSub::new(256));
+    let mem = Arc::new(kv_core::memory::MemoryPubSub::new(256));
     let dsp = dispatcher(runs.clone(), mem, waker.clone(), AutoConsumeMode::Auto);
     let session = Uuid::now_v7();
 
@@ -270,7 +270,7 @@ async fn idle_auto_downgrades_to_notify_only() {
 async fn dispatcher_hook_routes_after_post_to_dispatch() {
     let runs = sqlite_runs().await;
     let waker = Arc::new(FakeWaker::default());
-    let mem = Arc::new(kv_memory::MemoryPubSub::new(256));
+    let mem = Arc::new(kv_core::memory::MemoryPubSub::new(256));
     let dispatcher = Arc::new(server_core::board_dispatch::BoardDispatcher::new(
         runs.clone(),
         EventBus::new(mem.clone()),
@@ -431,7 +431,7 @@ async fn business_db_with_session() -> (db_core::Database, Uuid) {
 /// Auto 档分派器夹具（带业务库身份解析源 + 共享 tasks 队列）。
 fn auto_dispatcher(
     runs: Arc<SqliteRunStore>,
-    mem: Arc<kv_memory::MemoryPubSub>,
+    mem: Arc<kv_core::memory::MemoryPubSub>,
     waker: Arc<FakeWaker>,
     db: db_core::Database,
 ) -> BoardDispatcher {
@@ -453,7 +453,7 @@ async fn idle_auto_enqueues_consume_run_with_identity_and_depth() {
     let (db, session) = business_db_with_session().await;
     let runs = sqlite_runs().await;
     let waker = Arc::new(FakeWaker::default());
-    let mem = Arc::new(kv_memory::MemoryPubSub::new(256));
+    let mem = Arc::new(kv_core::memory::MemoryPubSub::new(256));
     let dsp = auto_dispatcher(runs.clone(), mem, waker.clone(), db);
     let depth: u8 = 3;
 
@@ -513,7 +513,7 @@ async fn chain_depth_cap_blocks_auto_consume() {
     let (db, session) = business_db_with_session().await;
     let runs = sqlite_runs().await;
     let waker = Arc::new(FakeWaker::default());
-    let mem = Arc::new(kv_memory::MemoryPubSub::new(256));
+    let mem = Arc::new(kv_core::memory::MemoryPubSub::new(256));
     let dsp = auto_dispatcher(runs.clone(), mem, waker.clone(), db);
 
     // 边界内：depth=7 正常 AutoConsumed

@@ -114,7 +114,7 @@ async fn run_semantics(db: db_core::Database) -> AppResult<()> {
     db_migration::migrate(&db).await?;
     let root = std::env::temp_dir().join(format!("adk-3db-{}", uuid::Uuid::now_v7().simple()));
     std::fs::create_dir_all(&root).ok();
-    let store = storage::ObjectStorage::new(&config::StorageSection {
+    let store = transcript::storage::ObjectStorage::new(&config::StorageSection {
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),

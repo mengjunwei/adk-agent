@@ -4,7 +4,7 @@
 //! 全程离线（内存 SQLite + 进程内 MemoryCache）。测试体内不用 unwrap()/expect()。
 use authz::perms::{self, RoleScope};
 use authz::{GrantsBook, Scope, TenantTeamService};
-use kv_memory::MemoryCache;
+use kv_core::memory::MemoryCache;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use std::sync::Arc;
 use util::ErrorCode;

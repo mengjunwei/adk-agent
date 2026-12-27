@@ -32,5 +32,4 @@ db-entities = { workspace = true, features = ["test-support"] }
 async-trait.workspace = true
 config.workspace = true
 db-migration.workspace = true
-kv-memory.workspace = true
 tokio.workspace = true

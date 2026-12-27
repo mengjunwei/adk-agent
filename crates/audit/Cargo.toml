@@ -22,7 +22,6 @@ http-api.workspace = true         # 设计钦定分层例外（trait 定义在 h
 db-core.workspace = true
 db-entities.workspace = true
 transcript.workspace = true
-storage.workspace = true
 chrono.workspace = true           # AuditEntry.timestamp 采集打点 / TTL cutoff 计算
 uuid.workspace = true
 sea-orm.workspace = true

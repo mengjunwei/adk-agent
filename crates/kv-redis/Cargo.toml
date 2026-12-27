@@ -27,4 +27,3 @@ serde.workspace = true
 
 [dev-dependencies]
 # PubSubWithFallback 降级行为测试（本地兜底枢纽 = MemoryPubSub）
-kv-memory.workspace = true

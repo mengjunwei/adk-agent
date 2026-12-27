@@ -10,7 +10,7 @@ use tokio::sync::{Mutex, RwLock, broadcast};
 use tokio_stream::StreamExt as _;
 use util::AppResult;
 
-use kv_core::{Cache, Message, PubSub, Queue, Subscription};
+use crate::{Cache, Message, PubSub, Queue, Subscription};
 
 /// 携带逐条 TTL 的值包装：per-entry 过期信息随值入缓存，Expiry 回调据此判定。
 #[derive(Debug, Clone)]

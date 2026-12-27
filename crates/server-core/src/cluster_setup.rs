@@ -112,7 +112,7 @@ pub async fn serve_cluster(
         .storage
         .clone()
         .ok_or_else(|| AppError::Invalid("cluster 必须配置 [storage]".into()))?;
-    let storage = storage::ObjectStorage::new(&storage_cfg)?;
+    let storage = transcript::storage::ObjectStorage::new(&storage_cfg)?;
     let lease_store = build_lease_store(&db_cfg.dsn).await?;
     // P4：写短锁底层 store 直取（owner 域装饰器 NodeScopedSessionLease 与 sticky
     // 路由面已随 legacy 执行面/SessionRouter 退役——集群租约行上不再有任何
@@ -159,7 +159,7 @@ pub async fn serve_cluster(
         // Cache 面 fail-open（CacheWithFallback）的 PubSub 同族语义。
         Arc::new(kv_redis::PubSubWithFallback::new(
             Arc::new(kv.pubsub()),
-            Arc::new(kv_memory::MemoryPubSub::new(256)),
+            Arc::new(kv_core::memory::MemoryPubSub::new(256)),
         )),
         storage.clone(),
         lease_store_for_write_lock,

@@ -172,7 +172,7 @@ async fn sqlite_runs() -> std::sync::Arc<dyn adk_core::DurableRunStore> {
 async fn goal_runtime(
     db: db_core::Database,
 ) -> (GoalRuntime, std::sync::Arc<dyn adk_core::DurableRunStore>) {
-    let storage = storage::ObjectStorage::new(&config::StorageSection::default())
+    let storage = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("测试存储装配失败: {e}"));
     let sessions = std::sync::Arc::new(session_store::DbSessionService::new(
         db.clone(),

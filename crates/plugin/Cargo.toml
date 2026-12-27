@@ -33,9 +33,9 @@ config.workspace = true
 zip.workspace = true
 async-trait.workspace = true
 util = { workspace = true, features = ["crypto"] }
+kv-core.workspace = true              # 测试总线（原 kv-memory dev-dep，期 2 并入 kv-core/memory）
 db-migration.workspace = true
 adk-core.workspace = true
-kv-memory.workspace = true
 db-entities = { workspace = true, features = ["test-support"] }
 
 [lints]

@@ -74,7 +74,7 @@ fn make_service(db: db_core::Database, key: Arc<dyn util::crypto::KeyProvider>) 
     McpAdminService::new(
         db,
         None,
-        bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64))),
+        bus::EventBus::new(Arc::new(kv_core::memory::MemoryPubSub::new(64))),
         key,
     )
 }

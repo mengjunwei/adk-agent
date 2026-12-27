@@ -57,8 +57,10 @@ fn deps_with_board(
         bucket: String::new(),
         ..Default::default()
     };
-    let s1 = storage::ObjectStorage::new(&storage_cfg).unwrap_or_else(|e| panic!("s1: {e}"));
-    let s2 = storage::ObjectStorage::new(&storage_cfg).unwrap_or_else(|e| panic!("s2: {e}"));
+    let s1 =
+        transcript::storage::ObjectStorage::new(&storage_cfg).unwrap_or_else(|e| panic!("s1: {e}"));
+    let s2 =
+        transcript::storage::ObjectStorage::new(&storage_cfg).unwrap_or_else(|e| panic!("s2: {e}"));
     Arc::new(agent::AgentDeps {
         db: fx.db.clone(),
         transcript: Arc::new(transcript::TranscriptStore::new(fx.db.clone(), s1)),

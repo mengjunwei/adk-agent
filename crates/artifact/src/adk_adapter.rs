@@ -10,7 +10,7 @@
 //! - `file_name` → 框架名校验（空/路径分隔/`..` 拒绝；`user:` 判定在完整名上做，
 //!   与 `InMemoryArtifactService` 同序）→ 取 `user:` 后裸名 →
 //!   [`crate::ArtifactService::sanitize_filename`] → ASCII 小写（与
-//!   `storage::normalize_key` 同形）→ 对象 key
+//!   `transcript::storage::normalize_key` 同形）→ 对象 key
 //!   `uploads/{tenant}/{user}/{attachmentId}/{名}` 末段即逻辑名身份。因此
 //!   `Report.TXT` 与 `report.txt` 在适配层是同一产物的两个版本（我方身份口径与
 //!   物理 key 同形；框架按原名分身，此为已知映射收敛）。
@@ -170,7 +170,7 @@ struct Address {
     user_scope: bool,
     /// 存储裸名（sanitize 输入——对象 key 末段由此生成）。
     bare_name: String,
-    /// 逻辑名身份：sanitize + ASCII 小写（与 storage::normalize_key 同形）。
+    /// 逻辑名身份：sanitize + ASCII 小写（与 transcript::storage::normalize_key 同形）。
     name_key: String,
 }
 

@@ -58,7 +58,7 @@ async fn setup() -> (
     .await
     .unwrap_or_else(|e| panic!("插供应商失败: {e}"));
     let objects = || {
-        storage::ObjectStorage::new(&config::StorageSection::default())
+        transcript::storage::ObjectStorage::new(&config::StorageSection::default())
             .unwrap_or_else(|e| panic!("存储初始化失败: {e}"))
     };
     let svc = SessionService::new(

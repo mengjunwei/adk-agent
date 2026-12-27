@@ -102,7 +102,8 @@ async fn serve_solo(
         (cache, pubsub)
     };
     // ⑤ storage（solo=LocalFileSystem fsync=true；cluster=S3）
-    let storage = storage::ObjectStorage::new(&cfg.storage.clone().unwrap_or_default())?;
+    let storage =
+        transcript::storage::ObjectStorage::new(&cfg.storage.clone().unwrap_or_default())?;
     // ⑥ lease（全系统互斥唯一出口；框架 SqliteLeaseStore 直替——主库同文件独立
     //    sqlx 池双池并发（sea_orm 主池 + sqlx lease 池），SQLite 单写者串行化互斥；
     //    adk_leases 表由 store.migrate() 自建，瞬态数据无存量迁移诉求）
@@ -279,7 +280,7 @@ pub(crate) struct DomainServices {
     /// adk-runs.db——与 runs 表同库，migrate 表名空间独立）
     pub schedules: Option<Arc<dyn adk_core::ScheduleStore>>,
     pub key: Arc<dyn util::crypto::KeyProvider>,
-    pub storage: storage::ObjectStorage,
+    pub storage: transcript::storage::ObjectStorage,
     pub capabilities: Vec<String>,
     pub static_dir: Option<std::path::PathBuf>,
     // —— goal 无人值守装配消费面（Task 9；goal.enabled 时经 assemble_goal 取用）——
@@ -338,7 +339,7 @@ pub(crate) async fn build_domain_services(
     db: Arc<db_core::Database>,
     cache: Arc<dyn kv_core::Cache<String, String>>,
     pubsub: Arc<dyn kv_core::PubSub>,
-    storage: storage::ObjectStorage,
+    storage: transcript::storage::ObjectStorage,
     lease_store_for_write_lock: Option<Arc<dyn adk_core::LeaseStore>>,
     shutdown: CancellationToken,
 ) -> AppResult<DomainServices> {
@@ -1479,7 +1480,7 @@ pub struct SubagentAssemblyInput<'a> {
     pub sessions: Arc<session_store::DbSessionService>,
     /// 对象存储（fork 复制臂 transcript 构造源——TranscriptStore 不可 Clone，
     /// host 持独立实例，与 sessions 内部实例分离）。
-    pub storage: storage::ObjectStorage,
+    pub storage: transcript::storage::ObjectStorage,
     /// goal worker 活跃注册桥（CompositeActivityHook 写、CompositeSteerer 读）。
     pub registry: Arc<subagent::SteerRegistry>,
     /// steering 聚合实现（生产 = CompositeSteerer(registry, agent)；测试可注假件）。
@@ -1658,7 +1659,7 @@ pub struct GoalAssembly {
 pub struct GoalAssemblyInput<'a> {
     pub cfg: &'a config::AppConfig,
     pub db: Arc<db_core::Database>,
-    pub storage: storage::ObjectStorage,
+    pub storage: transcript::storage::ObjectStorage,
     pub bus: bus::EventBus,
     /// DurableRunStore（solo 独立文件 / cluster 共享库——调用方经
     /// [`connect_run_store_for_profile`] 或测试自备构造）
@@ -2687,7 +2688,7 @@ fn tool_workspace_root() -> std::path::PathBuf {
 /// 修复——工具自行登记 + resume 消费决定）。
 #[cfg(feature = "sandbox")]
 fn build_builtin_toolset(
-    storage: storage::ObjectStorage,
+    storage: transcript::storage::ObjectStorage,
     gate: Arc<approval::ApprovalGateImpl>,
     window_slot: Option<agent::SharedWindowSlot>,
     web_fetch: Option<Arc<dyn builtin_tools::WebFetcher>>,
@@ -2738,7 +2739,7 @@ fn build_builtin_toolset(
 /// 无沙箱 feature：shell 工具缺席（无执行层即不暴露裸命令工具），其余内置工具照常。
 #[cfg(not(feature = "sandbox"))]
 fn build_builtin_toolset(
-    storage: storage::ObjectStorage,
+    storage: transcript::storage::ObjectStorage,
     gate: Arc<approval::ApprovalGateImpl>,
     window_slot: Option<agent::SharedWindowSlot>,
     web_fetch: Option<Arc<dyn builtin_tools::WebFetcher>>,
@@ -4127,15 +4128,15 @@ impl approval::SandboxGate for SandboxGateBridge {
 mod kv_memory_shim {
     /// Cache<String,String> + PubSub 双 trait 聚合（分体成员各自实现，转发语义）。
     pub struct MemoryKv {
-        cache: kv_memory::MemoryCache<String, String>,
-        pubsub: kv_memory::MemoryPubSub,
+        cache: kv_core::memory::MemoryCache<String, String>,
+        pubsub: kv_core::memory::MemoryPubSub,
     }
 
     impl MemoryKv {
         pub fn new() -> Self {
             Self {
-                cache: kv_memory::MemoryCache::new(1024),
-                pubsub: kv_memory::MemoryPubSub::new(64),
+                cache: kv_core::memory::MemoryCache::new(1024),
+                pubsub: kv_core::memory::MemoryPubSub::new(64),
             }
         }
     }
@@ -4207,9 +4208,9 @@ mod tests {
             .unwrap_or_else(|e| panic!("迁移失败：{e}"));
         let cfg = config::AppConfig::default();
         let cache: Arc<dyn kv_core::Cache<String, String>> =
-            Arc::new(kv_memory::MemoryCache::<String, String>::new(1024));
-        let pubsub: Arc<dyn kv_core::PubSub> = Arc::new(kv_memory::MemoryPubSub::new(64));
-        let storage = storage::ObjectStorage::new(&config::StorageSection::default())
+            Arc::new(kv_core::memory::MemoryCache::<String, String>::new(1024));
+        let pubsub: Arc<dyn kv_core::PubSub> = Arc::new(kv_core::memory::MemoryPubSub::new(64));
+        let storage = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
             .unwrap_or_else(|e| panic!("存储构造失败：{e}"));
         let shutdown = tokio_util::sync::CancellationToken::new();
         let ds = crate::build_domain_services(
@@ -4265,9 +4266,9 @@ mod tests {
             .unwrap_or_else(|e| panic!("迁移失败：{e}"));
         let cfg = config::AppConfig::default();
         let cache: Arc<dyn kv_core::Cache<String, String>> =
-            Arc::new(kv_memory::MemoryCache::<String, String>::new(1024));
-        let pubsub: Arc<dyn kv_core::PubSub> = Arc::new(kv_memory::MemoryPubSub::new(64));
-        let storage = storage::ObjectStorage::new(&config::StorageSection::default())
+            Arc::new(kv_core::memory::MemoryCache::<String, String>::new(1024));
+        let pubsub: Arc<dyn kv_core::PubSub> = Arc::new(kv_core::memory::MemoryPubSub::new(64));
+        let storage = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
             .unwrap_or_else(|e| panic!("存储构造失败：{e}"));
         let shutdown = tokio_util::sync::CancellationToken::new();
         let ds = crate::build_domain_services(
@@ -5694,7 +5695,7 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("租户/属主父行造数失败：{e}"));
         }
-        let storage = storage::ObjectStorage::new(&config::StorageSection::default())
+        let storage = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
             .unwrap_or_else(|e| panic!("测试存储构造失败：{e}"));
         let transcript = transcript::TranscriptStore::new(db.clone(), storage);
         let launches = std::sync::Arc::new(subagent::LaunchStore::new(db.clone()));
@@ -5714,7 +5715,7 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("adk_runs 迁移失败：{} {}", e.code, e.message));
         let runs: std::sync::Arc<dyn adk_core::DurableRunStore> = std::sync::Arc::new(runs);
-        let bus = bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64)));
+        let bus = bus::EventBus::new(std::sync::Arc::new(kv_core::memory::MemoryPubSub::new(64)));
         let sink: std::sync::Arc<dyn subagent::SubagentEventSink> =
             std::sync::Arc::new(BusSubagentSink {
                 bus: bus.clone(),
@@ -6135,7 +6136,7 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("父行造数失败：{e}"));
         }
-        let storage = storage::ObjectStorage::new(&config::StorageSection::default())
+        let storage = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
             .unwrap_or_else(|e| panic!("测试存储构造失败：{e}"));
         let artifacts =
             std::sync::Arc::new(artifact::ArtifactService::new(storage.clone(), db.clone()));
@@ -6146,7 +6147,7 @@ mod tests {
         std::fs::create_dir_all(&workspace).unwrap_or_else(|e| panic!("工作区创建失败：{e}"));
         std::fs::write(workspace.join("out.txt"), "goal worker 写文件产物")
             .unwrap_or_else(|e| panic!("产物文件预置失败：{e}"));
-        let bus = bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64)));
+        let bus = bus::EventBus::new(std::sync::Arc::new(kv_core::memory::MemoryPubSub::new(64)));
         let forwarder = BusRunEventForwarder {
             bus: bus.clone(),
             progress: None,
@@ -6299,7 +6300,7 @@ mod tests {
 
     #[tokio::test]
     async fn forwarder_publishes_child_tools_to_child_channel() {
-        let bus = bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64)));
+        let bus = bus::EventBus::new(std::sync::Arc::new(kv_core::memory::MemoryPubSub::new(64)));
         let child = uuid::Uuid::now_v7();
         let forwarder = BusRunEventForwarder {
             bus: bus.clone(),
@@ -6309,7 +6310,7 @@ mod tests {
                 db_core::Database::test_sqlite()
                     .await
                     .unwrap_or_else(|e| panic!("夹具失败：{e:?}")),
-                storage::ObjectStorage::new(&config::StorageSection::default())
+                transcript::storage::ObjectStorage::new(&config::StorageSection::default())
                     .unwrap_or_else(|e| panic!("存储构造失败：{e}")),
             ),
             workspace_root: std::env::temp_dir(),

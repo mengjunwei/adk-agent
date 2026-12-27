@@ -245,8 +245,9 @@ async fn run_direct(cli: Cli) -> AppResult<()> {
                 } => {
                     let tenant = first_tenant(&db).await?;
                     let key = std::sync::Arc::new(util::crypto::EnvKeyProvider);
-                    let bus =
-                        bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64)));
+                    let bus = bus::EventBus::new(std::sync::Arc::new(
+                        kv_core::memory::MemoryPubSub::new(64),
+                    ));
                     let svc = mcp_admin::McpAdminService::new(db.clone(), None, bus, key);
                     // 归属租户的默认团队，属主取团队创建人（mcp import 同口径）
                     let org = admin_cli::org_service(&db);
@@ -273,8 +274,9 @@ async fn run_direct(cli: Cli) -> AppResult<()> {
                 McpAction::List => {
                     let tenant = first_tenant(&db).await?;
                     let key = std::sync::Arc::new(util::crypto::EnvKeyProvider);
-                    let bus =
-                        bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64)));
+                    let bus = bus::EventBus::new(std::sync::Arc::new(
+                        kv_core::memory::MemoryPubSub::new(64),
+                    ));
                     let svc = mcp_admin::McpAdminService::new(db.clone(), None, bus, key);
                     for s in svc.list(tenant).await? {
                         println!(
@@ -292,8 +294,9 @@ async fn run_direct(cli: Cli) -> AppResult<()> {
                     let tenant = first_tenant(&db).await?;
                     let id = mcp_id_by_slug(&db, tenant, &slug).await?;
                     let key = std::sync::Arc::new(util::crypto::EnvKeyProvider);
-                    let bus =
-                        bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64)));
+                    let bus = bus::EventBus::new(std::sync::Arc::new(
+                        kv_core::memory::MemoryPubSub::new(64),
+                    ));
                     let svc = mcp_admin::McpAdminService::new(db.clone(), None, bus, key); // 直写模式不做运行时探测
                     svc.patch(
                         tenant,
@@ -316,8 +319,9 @@ async fn run_direct(cli: Cli) -> AppResult<()> {
                     let tenant = first_tenant(&db).await?;
                     let id = mcp_id_by_slug(&db, tenant, &slug).await?;
                     let key = std::sync::Arc::new(util::crypto::EnvKeyProvider);
-                    let bus =
-                        bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64)));
+                    let bus = bus::EventBus::new(std::sync::Arc::new(
+                        kv_core::memory::MemoryPubSub::new(64),
+                    ));
                     let svc = mcp_admin::McpAdminService::new(db.clone(), None, bus, key);
                     svc.set_enabled(tenant, id, on).await?;
                     println!("enabled={on}");
@@ -327,8 +331,9 @@ async fn run_direct(cli: Cli) -> AppResult<()> {
                     let id = mcp_id_by_slug(&db, tenant, &slug).await?;
                     let runtime = std::sync::Arc::new(mcp_admin::KernelMcpRuntime); // probe 经内核 build_toolset + probe
                     let key = std::sync::Arc::new(util::crypto::EnvKeyProvider);
-                    let bus =
-                        bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64)));
+                    let bus = bus::EventBus::new(std::sync::Arc::new(
+                        kv_core::memory::MemoryPubSub::new(64),
+                    ));
                     let svc = mcp_admin::McpAdminService::new(db.clone(), Some(runtime), bus, key);
                     let report = svc.probe(tenant, id).await?;
                     println!(

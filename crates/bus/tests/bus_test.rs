@@ -1,6 +1,6 @@
 //! bus 集成测试：会话事件路由、失效广播、traceparent 注入/提取、断线重订阅（H1-a）。
 use bus::EventBus;
-use kv_memory::MemoryPubSub;
+use kv_core::memory::MemoryPubSub;
 use std::sync::Arc;
 use wire::SseEvent;
 

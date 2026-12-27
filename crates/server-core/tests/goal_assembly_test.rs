@@ -404,7 +404,7 @@ async fn goal_enabled_worker_drains_enqueued_run() {
     // 对象存储（local 临时目录）+ 真实持久会话路径
     let root = std::env::temp_dir().join(format!("goal-asm-obj-{}", Uuid::now_v7().simple()));
     std::fs::create_dir_all(&root).ok();
-    let objects = storage::ObjectStorage::new(&config::StorageSection {
+    let objects = transcript::storage::ObjectStorage::new(&config::StorageSection {
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),
@@ -452,7 +452,7 @@ async fn goal_enabled_worker_drains_enqueued_run() {
         goal: Some(goal_enabled_section()),
         ..config::AppConfig::default()
     };
-    let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64)));
+    let bus = bus::EventBus::new(Arc::new(kv_core::memory::MemoryPubSub::new(64)));
 
     // 订阅先于 start_goal（等价路径：断言收到 goal_updated 事件）
     let session = Uuid::now_v7();
@@ -464,7 +464,7 @@ async fn goal_enabled_worker_drains_enqueued_run() {
     let input = server_core::GoalAssemblyInput {
         cfg: &cfg,
         db: Arc::new(db.clone()),
-        storage: storage::ObjectStorage::new(&config::StorageSection::default())
+        storage: transcript::storage::ObjectStorage::new(&config::StorageSection::default())
             .unwrap_or_else(|e| panic!("测试存储构造失败：{e}")),
         bus: bus.clone(),
         runs: runs.clone(),
@@ -708,7 +708,7 @@ async fn two_workers_claim_concurrently_single_winner() {
     // 对象存储（local 临时目录）+ 真实持久会话路径
     let root = std::env::temp_dir().join(format!("goal-asm-multi-obj-{}", Uuid::now_v7().simple()));
     std::fs::create_dir_all(&root).ok();
-    let objects = storage::ObjectStorage::new(&config::StorageSection {
+    let objects = transcript::storage::ObjectStorage::new(&config::StorageSection {
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),
@@ -780,11 +780,11 @@ async fn two_workers_claim_concurrently_single_winner() {
         goal: Some(section),
         ..config::AppConfig::default()
     };
-    let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64)));
+    let bus = bus::EventBus::new(Arc::new(kv_core::memory::MemoryPubSub::new(64)));
     let input = server_core::GoalAssemblyInput {
         cfg: &cfg,
         db: Arc::new(db.clone()),
-        storage: storage::ObjectStorage::new(&config::StorageSection::default())
+        storage: transcript::storage::ObjectStorage::new(&config::StorageSection::default())
             .unwrap_or_else(|e| panic!("测试存储构造失败：{e}")),
         bus,
         runs: runs.clone(),
@@ -1032,7 +1032,7 @@ async fn goal_unattended_run_forwards_tool_events_to_bus() {
     // 对象存储（local 临时目录）+ 真实持久会话路径
     let root = std::env::temp_dir().join(format!("goal-asm-fwd-obj-{}", Uuid::now_v7().simple()));
     std::fs::create_dir_all(&root).ok();
-    let objects = storage::ObjectStorage::new(&config::StorageSection {
+    let objects = transcript::storage::ObjectStorage::new(&config::StorageSection {
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),
@@ -1106,7 +1106,7 @@ async fn goal_unattended_run_forwards_tool_events_to_bus() {
         goal: Some(goal_enabled_section()),
         ..config::AppConfig::default()
     };
-    let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64)));
+    let bus = bus::EventBus::new(Arc::new(kv_core::memory::MemoryPubSub::new(64)));
     // 订阅先于装配（等价路径：断言无人值守轮的工具过程帧经 bus 可达）
     let session = Uuid::now_v7();
     let mut events = bus
@@ -1117,7 +1117,7 @@ async fn goal_unattended_run_forwards_tool_events_to_bus() {
     let input = server_core::GoalAssemblyInput {
         cfg: &cfg,
         db: Arc::new(db.clone()),
-        storage: storage::ObjectStorage::new(&config::StorageSection::default())
+        storage: transcript::storage::ObjectStorage::new(&config::StorageSection::default())
             .unwrap_or_else(|e| panic!("测试存储构造失败：{e}")),
         bus: bus.clone(),
         runs: runs.clone(),

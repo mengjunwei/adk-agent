@@ -63,8 +63,9 @@ jobs:
       - run: cargo test -p http-api --features cluster
       - run: cargo test -p server-core --features cluster
       # item 156：s3 凭据/region 透传的防回归锚（s3_builder_tests）默认集不跑，
-      # 随 cluster 组合在此固化（--features cluster 拉起 storage/s3 但不跑其单测）
-      - run: cargo test -p storage --features s3
+      # 随 cluster 组合在此固化（--features cluster 拉起 transcript/s3 但不跑其单测；
+      # storage crate 已并入 transcript 的 storage 模块——item 160 期 2）
+      - run: cargo test -p transcript --features s3
       - run: cargo test -p cluster -p kv-redis
   db-matrix:
     name: 迁移三库矩阵（mysql/postgres 容器）

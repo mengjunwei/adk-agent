@@ -8,7 +8,7 @@
 //!
 //! 断言形态纪律：禁 unwrap()/expect()——错误一律 panic! 透出防假红/假绿。
 use authz::{GrantsBook, TenantTeamService};
-use kv_memory::MemoryCache;
+use kv_core::memory::MemoryCache;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, NotSet, QueryFilter, Set,
 };

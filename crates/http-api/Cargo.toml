@@ -24,8 +24,8 @@ skill = ["dep:skill"]
 # Inner.audit/audit_query（Task 13 ledger ⑤：inventory 注册链为死路，已移除）
 # OIDC 接口预留：联动 authn/oidc（OidcProvider trait 所在模块本身被门控）
 oidc = ["authn/oidc"]
-# 测试支撑（minimal_state 夹具）；db-migration/kv-memory 仅夹具需要，optional 挂载
-test-support = ["dep:db-migration", "dep:kv-memory"]
+# 测试支撑（minimal_state 夹具）；db-migration 仅夹具需要，optional 挂载（kv 后端随 kv-core memory 默认面）
+test-support = ["dep:db-migration"]
 # 集群执行面会话门（routing.rs）编译门控；P5 起零外部依赖（cluster/consensus crate
 # 均已退役）——由 server-core 的同名 feature 透传开启
 cluster = []
@@ -37,9 +37,7 @@ db-core.workspace = true
 db-entities.workspace = true
 db-migration = { workspace = true, optional = true }
 transcript.workspace = true
-storage.workspace = true
 kv-core.workspace = true
-kv-memory = { workspace = true, optional = true }
 bus.workspace = true
 wire.workspace = true
 plugin.workspace = true

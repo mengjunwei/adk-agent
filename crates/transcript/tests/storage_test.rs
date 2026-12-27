@@ -1,7 +1,7 @@
 //! ObjectStorage 行为测试（local 后端 + 临时根目录；s3 后端在三库矩阵 CI 之外由
 //! 第 5 份装配计划的 RustFS 集成测试覆盖）。
 use std::time::Duration;
-use storage::ObjectStorage;
+use transcript::storage::ObjectStorage;
 
 fn local_cfg(root: &std::path::Path) -> config::StorageSection {
     config::StorageSection {
@@ -23,24 +23,33 @@ fn temp_root(tag: &str) -> std::path::PathBuf {
 
 #[test]
 fn normalize_key_rejects_traversal_and_absolute() {
-    assert!(storage::normalize_key("events/abc/def.bin").is_ok());
+    assert!(transcript::storage::normalize_key("events/abc/def.bin").is_ok());
     assert!(
-        storage::normalize_key("../etc/passwd").is_err(),
+        transcript::storage::normalize_key("../etc/passwd").is_err(),
         "禁路径穿越"
     );
-    assert!(storage::normalize_key("/abs/path").is_err(), "禁绝对路径");
-    assert!(storage::normalize_key("a\\b").is_err(), "禁反斜杠");
-    assert!(storage::normalize_key("").is_err(), "禁空 key");
+    assert!(
+        transcript::storage::normalize_key("/abs/path").is_err(),
+        "禁绝对路径"
+    );
+    assert!(
+        transcript::storage::normalize_key("a\\b").is_err(),
+        "禁反斜杠"
+    );
+    assert!(transcript::storage::normalize_key("").is_err(), "禁空 key");
     let long = "x".repeat(513);
-    assert!(storage::normalize_key(&long).is_err(), "禁超长 key");
+    assert!(
+        transcript::storage::normalize_key(&long).is_err(),
+        "禁超长 key"
+    );
 }
 
 #[test]
 fn event_key_is_content_addressed() {
     let sid = uuid::Uuid::now_v7();
-    let k = storage::event_key(sid, "deadbeef");
+    let k = transcript::storage::event_key(sid, "deadbeef");
     assert_eq!(k, format!("events/{sid}/deadbeef.bin"));
-    assert!(storage::normalize_key(&k).is_ok());
+    assert!(transcript::storage::normalize_key(&k).is_ok());
 }
 
 #[tokio::test]

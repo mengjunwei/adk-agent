@@ -4,12 +4,12 @@ use db_entities::{session_events, sessions};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter};
 use transcript::{EventKind, EventRole, NewSessionEvent, TranscriptStore};
 
-async fn setup() -> util::AppResult<(db_core::Database, storage::ObjectStorage)> {
+async fn setup() -> util::AppResult<(db_core::Database, transcript::storage::ObjectStorage)> {
     let db = db_core::Database::test_sqlite().await?;
     db_migration::migrate(&db).await?;
     let root = std::env::temp_dir().join(format!("adk-tr-{}", uuid::Uuid::now_v7().simple()));
     std::fs::create_dir_all(&root).ok();
-    let store = storage::ObjectStorage::new(&config::StorageSection {
+    let store = transcript::storage::ObjectStorage::new(&config::StorageSection {
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use authz::{GrantsBook, TenantTeamService};
 use db_core::SessionBatchPurgeListener;
-use kv_memory::MemoryCache;
+use kv_core::memory::MemoryCache;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
 use util::AppError;
 use uuid::Uuid;
