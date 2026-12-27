@@ -196,6 +196,7 @@ impl ClusterFixture {
             backend: "local".into(),
             endpoint: dir.join("obj").display().to_string(),
             bucket: String::new(),
+            ..Default::default()
         };
         let storage = storage::ObjectStorage::new(&storage_cfg)
             .unwrap_or_else(|e| panic!("对象存储失败：{e}"));
@@ -271,6 +272,7 @@ impl ClusterFixture {
             backend: "local".into(),
             endpoint: self.dir.join("obj").display().to_string(),
             bucket: String::new(),
+            ..Default::default()
         };
         let st1 = storage::ObjectStorage::new(&storage_cfg)
             .unwrap_or_else(|e| panic!("对象存储失败：{e}"));
@@ -311,6 +313,7 @@ impl ClusterFixture {
             backend: "local".into(),
             endpoint: self.dir.join("obj").display().to_string(),
             bucket: String::new(),
+            ..Default::default()
         };
         let st =
             storage::ObjectStorage::new(&storage_cfg).unwrap_or_else(|e| panic!("storage: {e}"));

@@ -42,10 +42,7 @@ impl ObjectStorage {
             }
             #[cfg(feature = "s3")]
             "s3" => {
-                let store = object_store::aws::AmazonS3Builder::new()
-                    .with_endpoint(&cfg.endpoint)
-                    .with_bucket_name(&cfg.bucket)
-                    .with_allow_http(true) // RustFS/MinIO 内网 POC 常见 http；生产走 https
+                let store = s3_builder(cfg)
                     .build()
                     .map_err(|e| AppError::ObjectStore(format!("S3 后端构造失败：{e}")))?;
                 Arc::new(store)
@@ -144,6 +141,32 @@ impl ObjectStorage {
     }
 }
 
+/// S3 builder 装配（cfg→builder 全量透传；s3 feature 门控，返回未 build 的
+/// builder 供单测离线断言 get_config_value）。item 156 根因修复：此前只透传
+/// endpoint/bucket/allow_http，object_store 0.14 无凭据时走
+/// InstanceCredentialProvider——逐请求 IMDS 探测（PUT http://169.254.169.254/
+/// latest/api/token），无该路由的环境（如 WSL 测试网）每请求先 10 连超时
+/// （12–15s）后整体失败：uploads 500(9102)、transcript content_ref 外置自
+/// P1 部署起从未成功的根因。现显式透传静态凭据（ak/sk 齐备走
+/// StaticCredentialProvider，零 IMDS 依赖）；region 缺省 us-east-1（MinIO/
+/// RustFS 自建端点签名的兼容安全默认）；凭据留空保留 IMDS/环境凭据语义
+/// （真 AWS IAM 部署不受影响）。
+#[cfg(feature = "s3")]
+fn s3_builder(cfg: &config::StorageSection) -> object_store::aws::AmazonS3Builder {
+    let mut builder = object_store::aws::AmazonS3Builder::new()
+        .with_endpoint(&cfg.endpoint)
+        .with_bucket_name(&cfg.bucket)
+        .with_allow_http(true) // RustFS/MinIO 内网 POC 常见 http；生产走 https
+        .with_region(cfg.region.clone().unwrap_or_else(|| "us-east-1".into()));
+    if let Some(ak) = &cfg.access_key_id {
+        builder = builder.with_access_key_id(ak);
+    }
+    if let Some(sk) = &cfg.secret_access_key {
+        builder = builder.with_secret_access_key(sk);
+    }
+    builder
+}
+
 /// key 规范（设计 §1.2 "key 规范"条目）：非空、≤512 字节、小写、正斜杠分层、
 /// 禁路径穿越（..）、禁反斜杠与绝对路径。返回归一化 key。
 pub fn normalize_key(key: &str) -> AppResult<String> {
@@ -165,4 +188,95 @@ pub fn event_key(session_id: uuid::Uuid, digest_hex: &str) -> String {
 /// 入站附件 key。
 pub fn attachment_key(tenant_id: uuid::Uuid, attachment_id: uuid::Uuid, ext: &str) -> String {
     format!("attachments/{tenant_id}/{attachment_id}.{ext}")
+}
+
+#[cfg(all(test, feature = "s3"))]
+mod s3_builder_tests {
+    use super::{ObjectStorage, s3_builder};
+    use object_store::aws::AmazonS3ConfigKey;
+
+    /// 夹具：s3 配置（凭据/region 可选——None 即存量无新键形态）。
+    fn s3_cfg(creds: Option<(&str, &str)>, region: Option<&str>) -> config::StorageSection {
+        let (ak, sk) = creds.map_or((None, None), |(a, s)| (Some(a.into()), Some(s.into())));
+        config::StorageSection {
+            backend: "s3".into(),
+            endpoint: "http://10.0.0.9:9000".into(),
+            bucket: "artifacts".into(),
+            access_key_id: ak,
+            secret_access_key: sk,
+            region: region.map(Into::into),
+        }
+    }
+
+    /// 防回归锚（item 156）：配置→builder 参数全量透传（离线断言
+    /// get_config_value，build 前可观测）。
+    #[test]
+    fn config_credentials_and_region_pass_through_to_builder() {
+        let b = s3_builder(&s3_cfg(Some(("ak-test", "sk-test")), Some("ap-east-1")));
+        assert_eq!(
+            b.get_config_value(&AmazonS3ConfigKey::AccessKeyId)
+                .as_deref(),
+            Some("ak-test"),
+            "access_key_id 必须透传（缺失即 IMDS 探测超时根因）"
+        );
+        assert_eq!(
+            b.get_config_value(&AmazonS3ConfigKey::SecretAccessKey)
+                .as_deref(),
+            Some("sk-test"),
+            "secret_access_key 必须透传"
+        );
+        assert_eq!(
+            b.get_config_value(&AmazonS3ConfigKey::Region).as_deref(),
+            Some("ap-east-1"),
+            "region 必须透传"
+        );
+    }
+
+    /// 向后兼容红线（存量无新键配置）：凭据缺省 None（保留 IMDS/环境凭据
+    /// 语义，真 AWS IAM 部署不受影响）、region 落 us-east-1 安全默认；
+    /// 构造成功（构造不触网，凭据分支选择惰性到请求期）。
+    #[test]
+    fn legacy_config_defaults_region_and_keeps_imds_semantics() {
+        let b = s3_builder(&s3_cfg(None, None));
+        assert_eq!(
+            b.get_config_value(&AmazonS3ConfigKey::AccessKeyId),
+            None,
+            "无凭据配置不得凭空造凭据"
+        );
+        assert_eq!(
+            b.get_config_value(&AmazonS3ConfigKey::Region).as_deref(),
+            Some("us-east-1"),
+            "region 缺省必须落 us-east-1"
+        );
+        assert!(
+            ObjectStorage::new(&s3_cfg(None, None)).is_ok(),
+            "存量无新键配置必须照常构造"
+        );
+    }
+
+    /// 全凭据配置：构造成功（StaticCredentialProvider，请求期零 IMDS 依赖）。
+    #[test]
+    fn full_credentials_construct_offline() {
+        assert!(
+            ObjectStorage::new(&s3_cfg(Some(("ak", "sk")), None)).is_ok(),
+            "全凭据 s3 配置必须离线构造成功"
+        );
+    }
+
+    /// 半凭据配置（只配 ak）：build 期显式失败（object_store
+    /// MissingSecretAccessKey）——启动即暴露，不留到首请求才报。
+    #[test]
+    fn partial_credentials_fail_fast_at_build() {
+        let mut cfg = s3_cfg(None, None);
+        cfg.access_key_id = Some("ak-only".into());
+        match ObjectStorage::new(&cfg) {
+            Err(util::AppError::ObjectStore(msg)) => {
+                assert!(
+                    msg.contains("S3 后端构造失败"),
+                    "半凭据必须构造期报错：{msg}"
+                );
+            }
+            other => panic!("半凭据配置必须构造失败，实际 {:?}", other.is_ok()),
+        }
+    }
 }

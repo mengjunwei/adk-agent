@@ -55,6 +55,7 @@ fn deps_with_board(
         backend: "local".into(),
         endpoint: fx.dir.join("obj").display().to_string(),
         bucket: String::new(),
+        ..Default::default()
     };
     let s1 = storage::ObjectStorage::new(&storage_cfg).unwrap_or_else(|e| panic!("s1: {e}"));
     let s2 = storage::ObjectStorage::new(&storage_cfg).unwrap_or_else(|e| panic!("s2: {e}"));

@@ -104,6 +104,7 @@ async fn sessions_fixture() -> Arc<session_store::DbSessionService> {
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),
+        ..Default::default()
     })
     .unwrap_or_else(|e| panic!("对象存储构造失败：{e}"));
     let transcript = transcript::TranscriptStore::new(db.clone(), store);

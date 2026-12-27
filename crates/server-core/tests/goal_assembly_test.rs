@@ -408,6 +408,7 @@ async fn goal_enabled_worker_drains_enqueued_run() {
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),
+        ..Default::default()
     })
     .unwrap_or_else(|e| panic!("对象存储构造失败：{e}"));
     let sessions = Arc::new(session_store::DbSessionService::new(
@@ -711,6 +712,7 @@ async fn two_workers_claim_concurrently_single_winner() {
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),
+        ..Default::default()
     })
     .unwrap_or_else(|e| panic!("对象存储构造失败：{e}"));
     let sessions = Arc::new(session_store::DbSessionService::new(
@@ -1034,6 +1036,7 @@ async fn goal_unattended_run_forwards_tool_events_to_bus() {
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),
+        ..Default::default()
     })
     .unwrap_or_else(|e| panic!("对象存储构造失败：{e}"));
     let sessions = Arc::new(session_store::DbSessionService::new(

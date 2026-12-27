@@ -21,6 +21,7 @@ async fn test_deps(db: db_core::Database, dir: &std::path::Path) -> Arc<AgentDep
         backend: "local".into(),
         endpoint: dir.join("obj").display().to_string(),
         bucket: String::new(),
+        ..Default::default()
     };
     let s1 = storage::ObjectStorage::new(&scfg).unwrap_or_else(|e| panic!("s1: {e}"));
     let s2 = storage::ObjectStorage::new(&scfg).unwrap_or_else(|e| panic!("s2: {e}"));
@@ -150,6 +151,7 @@ async fn native_kernel_assembly_runs_worker_and_stops_on_shutdown_token() {
                     backend: "local".into(),
                     endpoint: dir.join("obj").display().to_string(),
                     bucket: String::new(),
+                    ..Default::default()
                 })
                 .unwrap_or_else(|e| panic!("os: {e}")),
             ),

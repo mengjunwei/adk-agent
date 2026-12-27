@@ -116,3 +116,52 @@ fn cluster_scheduler_with_postgres_database_validates() {
         cfg.validate().err()
     );
 }
+
+/// 向后兼容红线（item 156）：存量 [storage] 无凭据/region 新键必须照常装载，
+/// 新字段落 None（不凭空造凭据、不改 IMDS/环境凭据语义）。
+#[test]
+fn storage_legacy_shape_without_new_keys_loads() {
+    let legacy = "profile = \"cluster\"\n\
+                  [database]\nbackend = \"postgres\"\ndsn = \"postgres://u:p@h/db\"\n\
+                  [storage]\nbackend = \"s3\"\nendpoint = \"http://s:9000\"\nbucket = \"b\"\n\
+                  [kv]\nbackend = \"redis\"\naddrs = [\"r:1\"]\n\
+                  [cluster]\nseeds = [\"x:1\"]\n";
+    let dir = std::env::temp_dir().join("cfg-test-storage-legacy.toml");
+    std::fs::write(&dir, legacy).ok();
+    let cfg = load(Some(dir.to_str().unwrap_or_default())).unwrap_or_default();
+    assert!(
+        cfg.validate().is_ok(),
+        "存量无新键 [storage] 必须装载并过校验"
+    );
+    let s = cfg
+        .storage
+        .as_ref()
+        .unwrap_or_else(|| panic!("storage 段缺失"));
+    assert!(
+        s.access_key_id.is_none() && s.secret_access_key.is_none() && s.region.is_none(),
+        "无新键配置的凭据/region 必须为 None：{s:?}"
+    );
+}
+
+/// 新键（access_key_id/secret_access_key/region）解析进 StorageSection
+/// （serde camel 命名关闭——[storage] 段键为 snake_case 原名）。
+#[test]
+fn storage_s3_credential_and_region_keys_parse() {
+    let full = "profile = \"cluster\"\n\
+                [database]\nbackend = \"postgres\"\ndsn = \"postgres://u:p@h/db\"\n\
+                [storage]\nbackend = \"s3\"\nendpoint = \"http://s:9000\"\nbucket = \"b\"\n\
+                access_key_id = \"ak\"\nsecret_access_key = \"sk\"\nregion = \"ap-east-1\"\n\
+                [kv]\nbackend = \"redis\"\naddrs = [\"r:1\"]\n\
+                [cluster]\nseeds = [\"x:1\"]\n";
+    let dir = std::env::temp_dir().join("cfg-test-storage-creds.toml");
+    std::fs::write(&dir, full).ok();
+    let cfg = load(Some(dir.to_str().unwrap_or_default())).unwrap_or_default();
+    assert!(cfg.validate().is_ok());
+    let s = cfg
+        .storage
+        .as_ref()
+        .unwrap_or_else(|| panic!("storage 段缺失"));
+    assert_eq!(s.access_key_id.as_deref(), Some("ak"));
+    assert_eq!(s.secret_access_key.as_deref(), Some("sk"));
+    assert_eq!(s.region.as_deref(), Some("ap-east-1"));
+}

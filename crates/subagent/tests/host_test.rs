@@ -259,6 +259,7 @@ async fn fixture_with(cfg: SubagentSection) -> Fixture {
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),
+        ..Default::default()
     };
     let objects = match storage::ObjectStorage::new(&storage_cfg) {
         Ok(s) => s,
@@ -1127,6 +1128,7 @@ async fn steer_registry_register_and_steer_roundtrip() {
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),
+        ..Default::default()
     };
     let objects = match storage::ObjectStorage::new(&storage_cfg) {
         Ok(s) => s,
