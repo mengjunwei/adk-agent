@@ -87,7 +87,7 @@ pub fn auth_error_response(err: AppError) -> Response {
 }
 
 /// 上传端点包装：超限统一 4501 ARTIFACT_TOO_LARGE + HTTP 413（Task 6 约定的落点）。
-/// artifact::store 以 `ObjectStore`（9102）承载超限语义，其消息固定前缀
+/// attachments::artifact::store 以 `ObjectStore`（9102）承载超限语义，其消息固定前缀
 /// "上传超过 20MB 上限"（域 crate 注释钦定）。
 /// 审查 C-1：前缀匹配必须在 From 转换**之前**按 err 原文进行——From 会把
 /// ObjectStore 的 message 抹成"对象存储故障"，转换后再判断恒不命中（413/4501 死代码）。

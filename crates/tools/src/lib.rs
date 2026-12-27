@@ -5,6 +5,9 @@
 pub mod approval;
 pub mod ask_user;
 pub mod atomic_write;
+/// builtin 模块（原 builtin-tools crate，item 160 期 3 并入——与上游
+/// adk-tool/src/builtin 同形）：code 五件套/shell/screenshot/ask_user/env_probe。
+pub mod builtin;
 pub mod gating;
 pub mod govern;
 pub mod registry;

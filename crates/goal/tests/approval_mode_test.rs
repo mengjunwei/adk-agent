@@ -189,7 +189,7 @@ impl Rig {
             bucket: String::new(),
             ..Default::default()
         };
-        let objects = match storage::ObjectStorage::new(&storage_cfg) {
+        let objects = match transcript::storage::ObjectStorage::new(&storage_cfg) {
             Ok(s) => s,
             Err(e) => panic!("对象存储构造失败：{e}"),
         };

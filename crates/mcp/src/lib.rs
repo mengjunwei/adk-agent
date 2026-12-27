@@ -1,5 +1,9 @@
 //! MCP 装配薄适配（设计 §1.2 内核层 mcp）：不自研客户端，直接装配
 //! `adk_tool::mcp::McpToolset`，只做配置映射、命名空间 `mcp__{slug}__{tool}` 与探活。
+/// admin 模块（原 mcp-admin crate，item 160 期 4 并入）：MCP 管理面——
+/// mcp_servers 配置 CRUD/加密/失效广播 + KernelMcpRuntime；feature "admin" 门控。
+#[cfg(feature = "admin")]
+pub mod admin;
 pub mod build;
 pub mod config;
 pub mod naming;

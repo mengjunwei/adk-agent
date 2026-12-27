@@ -15,7 +15,7 @@ use crate::context::TeamCtx;
 use crate::envelope::ok_json;
 use crate::error_map::{error_response, new_trace_id};
 use crate::state::{AppState, Auth};
-use authz::perms;
+use auth::authz::perms;
 
 fn svc(state: &AppState) -> Option<std::sync::Arc<plugin::PluginService>> {
     state.plugin.clone()

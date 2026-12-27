@@ -397,7 +397,7 @@ async fn set_enabled_toggles_materialized_file() {
 async fn builtin_protected_from_delete_and_disable() {
     let (svc, db, root, tenant, team, owner) = setup().await;
     // create 面不暴露 builtin 字段（V1 无内置数据）——直插 builtin 行验证保护语义
-    let id = util_id::new_id();
+    let id = util::id::new_id();
     let row = db_entities::skills::ActiveModel {
         id: sea_orm::Set(id),
         tenant_id: sea_orm::Set(tenant),

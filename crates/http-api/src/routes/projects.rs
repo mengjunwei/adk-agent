@@ -76,7 +76,7 @@ async fn find_team_project(
 /// 兜底选项——删除/改名都会掏空选择器或断开迁移回填锚，一律拒绝（1001 参数段，
 /// 与「名称已存在」同段；对齐默认团队的 bootstrap 幂等保护先例）。
 fn guard_default_project(name: &str, action: &str) -> Result<(), Response> {
-    if name == authz::tenant_team::DEFAULT_PROJECT_NAME {
+    if name == auth::authz::tenant_team::DEFAULT_PROJECT_NAME {
         return Err(error_response(
             util::AppError::Invalid(format!("默认项目不可{action}")),
             &new_trace_id(),
@@ -112,7 +112,7 @@ async fn assert_project_name_free(
 
 /// 列表（`project:read`；纯成员语义——TeamCtx 即准入，非成员 404 防探测）。
 pub async fn list(State(state): State<AppState>, ctx: TeamCtx) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::PROJECT_READ) {
+    if let Err(resp) = ctx.require(auth::authz::perms::PROJECT_READ) {
         return resp;
     }
     let query = db_entities::projects::Entity::find()
@@ -134,7 +134,7 @@ pub async fn create(
     ctx: TeamCtx,
     axum::Json(body): axum::Json<ProjectCreateBody>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::PROJECT_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::PROJECT_MANAGE) {
         return resp;
     }
     let name = body.name.trim();
@@ -170,7 +170,7 @@ pub async fn get_one(
     ctx: TeamCtx,
     Path((_team_id, id)): Path<(Uuid, Uuid)>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::PROJECT_READ) {
+    if let Err(resp) = ctx.require(auth::authz::perms::PROJECT_READ) {
         return resp;
     }
     match find_team_project(&state, &ctx, id).await {
@@ -186,7 +186,7 @@ pub async fn patch(
     Path((_team_id, id)): Path<(Uuid, Uuid)>,
     axum::Json(body): axum::Json<ProjectPatchBody>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::PROJECT_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::PROJECT_MANAGE) {
         return resp;
     }
     let m = match find_team_project(&state, &ctx, id).await {
@@ -274,7 +274,7 @@ pub async fn delete(
     ctx: TeamCtx,
     Path((_team_id, id)): Path<(Uuid, Uuid)>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::PROJECT_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::PROJECT_MANAGE) {
         return resp;
     }
     let m = match find_team_project(&state, &ctx, id).await {
@@ -337,7 +337,9 @@ async fn ensure_default_project<C: sea_orm::ConnectionTrait>(
 ) -> Result<db_entities::projects::Model, util::AppError> {
     if let Some(p) = db_entities::projects::Entity::find()
         .filter(db_entities::projects::Column::TeamId.eq(team_id))
-        .filter(db_entities::projects::Column::Name.eq(authz::tenant_team::DEFAULT_PROJECT_NAME))
+        .filter(
+            db_entities::projects::Column::Name.eq(auth::authz::tenant_team::DEFAULT_PROJECT_NAME),
+        )
         .one(conn)
         .await
         .map_err(db_err)?
@@ -349,7 +351,7 @@ async fn ensure_default_project<C: sea_orm::ConnectionTrait>(
         id: Set(Uuid::now_v7()),
         tenant_id: Set(tenant_id),
         team_id: Set(team_id),
-        name: Set(authz::tenant_team::DEFAULT_PROJECT_NAME.into()),
+        name: Set(auth::authz::tenant_team::DEFAULT_PROJECT_NAME.into()),
         description: Set(None),
         created_by: Set(actor),
         created_at: Set(now),
@@ -365,7 +367,7 @@ async fn ensure_default_project<C: sea_orm::ConnectionTrait>(
                 .filter(db_entities::projects::Column::TeamId.eq(team_id))
                 .filter(
                     db_entities::projects::Column::Name
-                        .eq(authz::tenant_team::DEFAULT_PROJECT_NAME),
+                        .eq(auth::authz::tenant_team::DEFAULT_PROJECT_NAME),
                 )
                 .one(conn)
                 .await
@@ -383,14 +385,14 @@ pub async fn list_project_bound_sessions(
     ctx: TeamCtx,
     Path((_team_id, id)): Path<(Uuid, Uuid)>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::PROJECT_READ) {
+    if let Err(resp) = ctx.require(auth::authz::perms::PROJECT_READ) {
         return resp;
     }
     let m = match find_team_project(&state, &ctx, id).await {
         Ok(m) => m,
         Err(resp) => return resp,
     };
-    let manage_any = ctx.perms.contains(authz::perms::SESSION_MANAGE_ANY);
+    let manage_any = ctx.perms.contains(auth::authz::perms::SESSION_MANAGE_ANY);
     let (owner, grant_ids) = if manage_any {
         (None, Vec::new())
     } else {

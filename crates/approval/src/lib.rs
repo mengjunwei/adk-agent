@@ -31,6 +31,12 @@
 //! 写 decisions）+ 原生收件箱 open 请求 withdraw 关单（不写 store 不唤醒，避免第
 //! 二决定面）。决定传递主路径：恢复轮重派 → 工具重入窄消费（deny 结果随工具
 //! 错误到达模型，锚形态 tool_call_finished(isError:true)）。
+/// sandbox 模块（原 sandbox crate，item 160 期 4 并入）：沙箱策略接口 + adk-sandbox
+/// 执行层委托（准入判定/探测/执行器）；feature "sandbox" 门控（server-core 同名
+/// feature 透传——平台后端由 cfg(target_os) 薄路由选择）。
+#[cfg(feature = "sandbox")]
+pub mod sandbox;
+
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};

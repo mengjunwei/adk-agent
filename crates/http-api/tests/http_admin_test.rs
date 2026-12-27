@@ -624,7 +624,11 @@ async fn perm_tree_readonly_no_post_route() {
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_json(resp, 1024 * 1024).await;
     let items = json["data"].as_array().cloned().unwrap_or_default();
-    assert_eq!(items.len(), authz::perms::CATALOG.len(), "种子即全部权限码");
+    assert_eq!(
+        items.len(),
+        auth::authz::perms::CATALOG.len(),
+        "种子即全部权限码"
+    );
     let post = send(&app, empty_req(Method::POST, "/api/perm-tree", Some(&t))).await;
     assert_eq!(
         post.status(),

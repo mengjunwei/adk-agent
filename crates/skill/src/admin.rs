@@ -348,7 +348,7 @@ impl SkillAdminService {
                 input.slug
             )));
         }
-        let id = util_id::new_id();
+        let id = util::id::new_id();
         if input.enabled {
             self.write_file(team_id, id, &input.content).await?;
         }
@@ -663,7 +663,7 @@ impl SkillAdminService {
         let id = existing
             .as_ref()
             .map(|m| m.id)
-            .unwrap_or_else(util_id::new_id);
+            .unwrap_or_else(util::id::new_id);
         let now = chrono::Utc::now();
         let (owner_user_id, visibility, created_at) = match &existing {
             Some(m) => (m.owner_user_id, m.visibility, m.created_at),

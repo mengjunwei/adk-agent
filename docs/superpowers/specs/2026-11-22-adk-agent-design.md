@@ -105,10 +105,12 @@ adk-agent/
 ├─ crates/
 │  ├─ 基础设施层（零业务语义，不依赖任何业务 crate）
 │  │  ├─ util           错误码分段信封 + AppResult + 通用工具（全项目唯一错误出口，见 §2.5）
-│  │  ├─ util-id        IdGenerator trait + UUIDv7 默认实现
-│  │  ├─ util-crypto    AES-256-GCM 信封加密 / JWT 签发校验 / argon2id facade
-│  │  │                 KeyProvider trait（env / KMS / Vault 适配，支持轮换）
-│  │  ├─ util-redact    脱敏与日志掩码（工具输出治理第三段复用）
+│  │  │                 + id：IdGenerator trait + UUIDv7 默认实现（原 util-id）
+│  │  │                 + redact：脱敏与日志掩码，工具输出治理第三段复用（原 util-redact）
+│  │  │                 + crypto：AES-256-GCM 信封加密 / JWT 签发校验 / argon2id facade
+│  │  │                 + KeyProvider trait（env / KMS / Vault 适配，支持轮换）
+│  │  │                 （原 util-crypto；feature "crypto" 门控默认关，加密依赖不进
+│  │  │                 util 默认编译面——item 160 期 1 微件归并）
 │  │  ├─ config         分层配置（默认值+profile+env 覆盖链）+ JSON Schema 导出（见 §5.5）
 │  │  └─ telemetry      tracing/OTLP + trace context 编解码（W3C；跨节点传播由 bus 执行）
 │  ├─ 数据与持久化层（统一 ORM）
@@ -122,18 +124,22 @@ adk-agent/
 │  │  │                 写入路径：大块先落 blob → 再提交 DB 事务（崩溃一致性见 §3.4）
 │  │  │                 消费者：agent（运行时事件写入）与 session（回放/级联删除）
 │  │  │                 fork 语义归 session，transcript 只提供前缀寻址原语
-│  │  └─ storage        object_store 封装：local / s3 按 feature 装配、key 规范、代理读、GC
+│  │  │                 + storage 模块（原 storage crate，item 160 期 2 并入）：object_store
+│  │  │                 封装：local / s3 按 feature 装配（local 默认开）、key 规范、代理读、GC
 │  ├─ 缓存/集群协调层（可插拔）
 │  │  ├─ kv-core        Cache / PubSub / Queue 三个 trait + BackendCapability 能力探测
 │  │  │                 （互斥不在此层——一律走 lease，消除双轨；
 │  │  │                  Queue 为二期 scheduler 域预留，V1 无消费者）
-│  │  ├─ kv-redis       RESP 家族（Redis/Valkey/Dragonfly 共用 redis-rs）
-│  │  ├─ kv-memory      moka 内存后端（solo / 测试）
+│  │  │                 + memory 后端模块（原 kv-memory crate，item 160 期 2 并入）：
+│  │  │                 moka 内存后端（solo / 测试），feature "memory" 默认开
+│  │  │                 + redis 后端模块（原 kv-redis crate，item 160 期 5 并入）：
+│  │  │                 RESP 家族（Redis/Valkey/Dragonfly 共用 redis-rs）+ 降级回退，
+│  │  │                 feature "redis" 不进 default（cluster 装配链开启，solo 面零变化）
 │  │  ├─ lease          通用分布式租约：DB CAS + 单调 generation（fencing token）+ 心跳回收
 │  │  │                 （solo 下落 SQLite 同样成立；全系统互斥的唯一出口）
-│  │  ├─ cluster        节点自注册心跳（P5：共享 DB nodes 表 upsert + 失联清理；
-│  │  │                 chitchat 发现/openraft consensus 已随 P5 整体退役——成员/活性
-│  │  │                 事实源收敛到共享 DB，无 leader 概念，见蓝图 §5 P5 落地记录）
+│  │  └─ （cluster 已于 item 160 期 8 并入 server-core 的 cluster feature 模块——
+│  │     节点自注册心跳 NodeSync：共享 DB nodes 表 upsert + 失联清理；chitchat/
+│  │     openraft 已随 P5 退役，单消费方收拢进装配层）
 │  ├─ Agent 内核层（平台无关；D8——框架采用 adk-rust 3.0.0，本层自研仅薄适配）
 │  │  ├─ wire           对外协议：REST DTO + SSE 事件枚举 + PROTOCOL_VERSION + serde alias
 │  │  │                 ts-rs + schemars 导出 TS / JSON Schema（前后端唯一类型源，自研）
@@ -147,8 +153,9 @@ adk-agent/
 │  │  │                 后端为 transcript/session_events；MySQL 无内置后端属自研适配点）
 │  │  ├─ tools          工具装配薄适配：adk-core::Tool/Toolset 注册、并发策略、输出治理
 │  │  │                 三段管线（压缩→截断→脱敏）/ 审批回调桥（ApprovalStore 注入）
-│  │  ├─ builtin-tools  code 五件套（unified diff + 同文件写锁）/ shell / screenshot / ask_user
-│  │  │                 / env_probe——adk-core::Tool（FunctionTool）实现
+│  │  │                 + builtin 模块（原 builtin-tools crate，item 160 期 3 并入，与上游
+│  │  │                 adk-tool/src/builtin 同形）：code 五件套（unified diff + 同文件写锁）/
+│  │  │                 shell / screenshot（feature 门控）/ ask_user / env_probe——FunctionTool 实现
 │  │  ├─ mcp-client     （已删除自研）MCP 客户端能力 = adk-tool::mcp::McpToolset（rmcp：
 │  │  │                 stdio 子进程 + StreamableHTTP + OAuth2），L2 运行时挂载；
 │  │  │                 消费方为 tools 与二期 plugin/skill
@@ -156,21 +163,28 @@ adk-agent/
 │  │  │                 CompactionConfig 装配（server-core 注入，含 token 高水位策略）
 │  │  └─ attachments    入站多模态归一化：图片长边降采样、文档抽取转 Markdown，
 │  │                    输出映射到 adk-core Part 变体（后端 feature 门控）
+│  │                    + artifact 模块（原 artifact crate，item 160 期 6 并入，
+│  │                    feature "artifact" 门控）：出站产物上传/归属校验代理读/
+│  │                    生命周期回收 + adk-artifact 框架适配桥——附件域入站+出站完整形态
 │  ├─ 安全域（平台 crate 按 target 裁剪）
 │  │  ├─ approval       三层管线：ShellRule 匹配 → 会话审批策略 → 沙箱调度
 │  │  │                 常驻审批规则（工具声明指纹失效、offered-only 复核）
-│  │  ├─ sandbox        策略接口 + cfg(target_os) 薄路由（业务代码零平台分支）
+│  │  ├─ approval 内 sandbox 模块（原 sandbox crate，item 160 期 4 并入，feature 门控）：
+│  │  │                 策略接口 + cfg(target_os) 薄路由（业务代码零平台分支）
 │  │  └─ sandbox-linux / sandbox-windows / sandbox-macos
 │  │     （bwrap/landlock+seccomp、凭证 mask、.git 保护 ｜ 受限令牌+per-root ACE+DACL ｜ seatbelt）
 │  ├─ 业务域层（经扩展点自注册，零中心清单）
-│  │  ├─ authn          argon2id + OIDC(feature) + API Token
-│  │  │                 JWT 短时效 access + refresh 轮换（无黑名单，消除 fail-closed）
-│  │  ├─ authz          组织树 / 角色 / 授权簿 grants / 祖孙闭包继承 / 六步判定 + 短 TTL 缓存
+│  │  ├─ auth           认证 + 组织权限并列合并（原 authn/authz 双 crate，item 160 期 7
+│  │  │                 并入——对标上游 adk-auth 单 crate；authn/authz 双模块无相互依赖）：
+│  │  │                 authn——argon2id + OIDC(feature) + API Token + JWT 短时效 access
+│  │  │                 + refresh 轮换（无黑名单，消除 fail-closed）
+│  │  │                 authz——组织树 / 角色 / 授权簿 grants / 祖孙闭包继承 / 六步判定
+│  │  │                 + 短 TTL 缓存（kv-core 随并入带入）
 │  │  ├─ session        会话服务：配置合并 / 历史回放 / fork 语义 / 级联删除（FK 化）
-│  │  ├─ mcp            MCP 域服务（L3，仅管理面）：mcp_servers 配置 CRUD 服务与 REST、
-│  │  │                 probe 连通性探测、bus 变更失效广播；配置消费走 adk-tool McpToolset
-│  │  │                 （初始配置经 admin-cli 导入；前端管理页二期，范围见 D6）
-│  │  ├─ artifact       出站产物：截图 / 生成文件归属校验、代理读、生命周期回收
+│  │  ├─ mcp            MCP 域服务：L2 装配薄适配（配置映射/命名空间/探活）+ admin 模块
+│  │  │                 管理面（原 mcp-admin crate，item 160 期 4 并入，feature "admin"
+│  │  │                 门控）：mcp_servers 配置 CRUD/加密/失效广播；配置消费走
+│  │  │                 adk-tool McpToolset（初始配置经 admin-cli 导入；前端管理页二期）
 │  │  └─ audit          审计记录服务 + 分区归档（实现 AuditRecorder 接口——接口定义在
 │  │                    http-api 并经 inventory 注册挂载 tower layer；audit 自身不含
 │  │                    axum 代码；feature 关闭时 layer 无注册者自动 no-op）
@@ -181,7 +195,7 @@ adk-agent/
 │     └─ bus            kv PubSub 封装：跨节点 SSE 事件转发（sticky 路由）+ 缓存失效广播
 │                       + trace context 注入/提取（bus 依赖 telemetry，W3C 编解码由其提供）
 └─ 二期扩展域（trait 扩展点已预留，按域成 crate 插入）：
-   multi-agent（子代理树，agent_path 列已预留）· board · goal · scheduler · plugin ·
+   multi-agent（子代理树，agent_path 列已预留）· board · goal（含 scheduler 模块，item 160 期 4 并入）· plugin ·
    memory · skill · project（共享工作区）· worktree · a2a · acp ·
    channel-core / channel-weixin · kb + vector-core / vector-qdrant / vector-pgvector
 ```
@@ -191,7 +205,7 @@ adk-agent/
 | crate 树分组 | 架构层 | 层内规则 |
 |---|---|---|
 | 基础设施 | L0 | 不依赖任何上层；层内允许 util←config/telemetry 等单向细依赖 |
-| 数据与持久化、缓存/集群协调 | L1（基础设施上层） | transcript→storage、transcript→lease 允许（同层内单向）；不依赖内核/域 |
+| 数据与持久化、缓存/集群协调 | L1（基础设施上层） | transcript→storage（item 160 期 2 起为内含模块）、transcript→lease 允许（同层内单向）；不依赖内核/域 |
 | Agent 内核 | L2 | 依赖 L0/L1；内核 crate 间单向（agent→tools/llm；session-store→transcript） |
 | 业务域 | L3 | 依赖 L0-L2；**域间禁止横向依赖**（共享抽内核或基础设施） |
 | 装配 | L4 | 只被 bins/apps 依赖；依赖全部下层 |
@@ -204,23 +218,23 @@ adk-agent/
 
 | profile | 数据库 | 对象存储 | 缓存/PubSub | 集群 |
 |---|---|---|---|---|
-| **solo**（默认） | SQLite（WAL、写池=1、busy_timeout、读写分离） | LocalFileSystem（`with_fsync(true)`，见 §3.4） | kv-memory | 无（cluster/consensus 不编译） |
-| **cluster** | MySQL 8+ / PG 14+（读写分离可选） | S3 后端（RustFS/MinIO/AWS） | kv-redis | chitchat + consensus |
+| **solo**（默认） | SQLite（WAL、写池=1、busy_timeout、读写分离） | LocalFileSystem（`with_fsync(true)`，见 §3.4） | kv-core（memory 后端） | 无（cluster/consensus 不编译） |
+| **cluster** | MySQL 8+ / PG 14+（读写分离可选） | S3 后端（RustFS/MinIO/AWS） | kv-core（redis 后端） | chitchat + consensus |
 
 **（二）能力域 feature 组装**（参照 adk-rust 框架的 feature 组织方式）：`bins/server`、`apps/desktop` 与 `server-core` 暴露**每个能力域一个同名 feature**，default = V1 全量；关一个域 = 少编译一组 crate（依赖按 feature 声明，不进依赖图）。域服务经 trait 扩展点注册（inventory 链接期收集，zed 模式），feature 关闭时注册代码不参与编译，主装配零 `cfg` 散布：
 
 | feature（bins/server 上） | 拉入的 crate | 关闭影响 |
 |---|---|---|
-| `agent`（不可关） | agent/llm/tools/builtin-tools/session-store/wire/session/transcript + adk-rust 框架依赖（adk-core/adk-model/adk-runner/adk-agent/adk-tool/adk-session，含 McpToolset 与压缩配置） | 对话核心（含会话服务与 MCP 客户端挂载），恒开 |
-| `auth`（不可关） | authn/authz/db-* | 认证与租户隔离基座，恒开 |
-| `mcp` | mcp | 无 MCP 管理 API/探测；agent 的 MCP 工具挂载仍在（adk-tool McpToolset 随 `agent` 恒开）；skill 域（已落地）依赖此管理面为**运行时工具供给**（mcp 动态工具不进 allowed-tools 快照，Permissive 兜底）而非 crate feature——adk-skill/adk-plugin 3.0.0 均无 mcp feature（mcp 在 adk-tool），原"feature 图声明 `= ["mcp"]`"表述与锁定源码不符，2026-12-06 偏差留痕更正 |
-| `attachments` | attachments/artifact | 无图片/文档归一化与出站产物服务；>64KB 事件外置路径仍在（storage 属基座） |
+| `agent`（不可关） | agent/llm/tools（含 builtin 模块）/session-store/wire/session/transcript + adk-rust 框架依赖（adk-core/adk-model/adk-runner/adk-agent/adk-tool/adk-session，含 McpToolset 与压缩配置） | 对话核心（含会话服务与 MCP 客户端挂载），恒开 |
+| `auth`（不可关） | auth（authn/authz 模块）/db-* | 认证与租户隔离基座，恒开 |
+| `mcp` | mcp（含 admin 管理面模块） | 无 MCP 管理 API/探测；agent 的 MCP 工具挂载仍在（adk-tool McpToolset 随 `agent` 恒开）；skill 域（已落地）依赖此管理面为**运行时工具供给**（mcp 动态工具不进 allowed-tools 快照，Permissive 兜底）而非 crate feature——adk-skill/adk-plugin 3.0.0 均无 mcp feature（mcp 在 adk-tool），原"feature 图声明 `= ["mcp"]`"表述与锁定源码不符，2026-12-06 偏差留痕更正 |
+| `attachments` | attachments（含 artifact 模块） | 无图片/文档归一化与出站产物服务；>64KB 事件外置路径仍在（storage 属基座） |
 | `audit` | audit | 审计 tower layer 无注册者，自动 no-op |
-| `sandbox-*` | approval/sandbox-{linux,windows,macos} | 无沙箱时 shell 执行默认拒绝（Deny-all），需显式审批策略开启 |
-| `oidc` | authn 的 SSO 模块 | 仅本地账号登录 |
+| `sandbox-*` | approval（含 sandbox 模块） | 无沙箱时 shell 执行默认拒绝（Deny-all），需显式审批策略开启 |
+| `oidc` | auth/authn 的 SSO 模块 | 仅本地账号登录 |
 | 二期域（`scheduler`/`skill`/`plugin`/`board`/…） | 各自 crate | 落地时按同模式追加 feature |
 
-**恒开基座**（不参与能力域裁剪，随 profile 编译）：server-core/http-api/bus/lease/kv-core/telemetry/config/util-*/storage——transcript 大块写入与 lease 租约互斥是 `agent` 恒开链的传递依赖，storage 因此恒开（其 local/s3 后端选择由 profile 决定，与能力域正交）。`bins/admin-cli` 不参与能力域 feature（CLI 按全量编译）：其域相关子命令在目标服务端未编译对应域时给出明确错误指引。
+**恒开基座**（不参与能力域裁剪，随 profile 编译）：server-core/http-api/bus/lease/kv-core（含 memory 后端）/telemetry/config/util-*/transcript（含 storage 模块）——transcript 大块写入与 lease 租约互斥是 `agent` 恒开链的传递依赖，transcript 恒开故 storage 模块随之恒开（其 local/s3 后端选择由 profile 决定，与能力域正交）。`bins/admin-cli` 不参与能力域 feature（CLI 按全量编译）：其域相关子命令在目标服务端未编译对应域时给出明确错误指引。
 
 裁剪示例：`cargo build -p server --no-default-features --features agent,auth,sandbox-linux` → 最小对话内核（CI feature 组合测试用同一组合）；`cargo build -p server` → default 全量；`cargo build -p server --features cluster` → 全量集群节点。**apps/desktop 发布产物 = default 全量**（sandbox-* 按 target 自动三选一；桌面为成品 App，不提供编译期裁剪）。前端 SPA 不做编译期裁剪（同一 dist 全功能，入口显隐判定顺序：能力清单为主 → API 404 兜底 → 权限码管可见性，见 §4.1）。
 
@@ -478,7 +492,7 @@ openraft 的 RaftStorage 无官方 SQLite 参考实现，**为自研组件**：�
 | Redis 7.x / Valkey | ✅ | ✅ | ✅（STREAMS） | 能力基线 |
 | Dragonfly | ✅ | ✅ | ✅（STREAMS，版本验证） | BSL 许可注意商用审查 |
 | Garnet | ✅ | ✅ | ❌（无 STREAMS） | 仅缓存角色；探测到即禁用队列依赖路径 |
-| kv-memory（moka） | ✅ | ✅（进程内） | ✅（进程内） | solo/测试；跨节点不可见 |
+| memory 后端（moka，kv-core 内含） | ✅ | ✅（进程内） | ✅（进程内） | solo/测试；跨节点不可见 |
 | kv-disk（redb，二期） | ✅ | ❌ | ❌ | 单机离线持久，明确不做共享 |
 
 trait 只允许使用 RESP 家族共同能力子集；启动时探测后端能力并写入节点 capabilities。**bus 只依赖 PubSub**（Garnet 的 PubSub 受支持，bus 不受其影响）；Queue 相关路径（二期 scheduler）在 Garnet 部署下探测到无 STREAMS 即禁用。
@@ -593,7 +607,7 @@ admin-cli 提供 `backup`（触发/编排）与 `restore-verify`（恢复演练�
 
 **二分原则：部署拓扑与凭证进文件，租户业务配置进 DB**（llm_providers/mcp_servers/shell_rules 等表即第二层配置）。
 
-**profile × 配置段交叉校验**：config crate 在加载后校验——profile 不匹配的段（如 solo 下出现 `[cluster]` 或 `database.backend=mysql`）**启动报错**而非静默忽略（防配置漂移）；solo 下 `[database]/[storage]/[kv]` 全部省略时取默认值（SQLite 本地文件 / LocalFileSystem / kv-memory），即零配置启动。**profile × 编译期 feature 校验**：配置为 cluster 但二进制未编译 `cluster` feature 时，config 于加载期报错（能力未编译入本二进制）。
+**profile × 配置段交叉校验**：config crate 在加载后校验——profile 不匹配的段（如 solo 下出现 `[cluster]` 或 `database.backend=mysql`）**启动报错**而非静默忽略（防配置漂移）；solo 下 `[database]/[storage]/[kv]` 全部省略时取默认值（SQLite 本地文件 / LocalFileSystem / kv-core memory 后端），即零配置启动。**profile × 编译期 feature 校验**：配置为 cluster 但二进制未编译 `cluster` feature 时，config 于加载期报错（能力未编译入本二进制）。
 
 cluster 最小配置示例（合法 TOML，JSON Schema 导出供编辑器校验）：
 
@@ -669,7 +683,7 @@ DB 内配置读取路径：启动加载 + 变更后经 bus 失效广播热生效
 
 ### 6.3 可观测性
 
-telemetry：tracing + OTLP；bus 在 PubSub 载荷注入/提取 W3C trace context（跨节点 SSE 转发不断链，编解码由 telemetry 提供）；RED 指标 + token 用量/成本聚合（usage 事件 → 聚合表。**边界**：聚合仅供租户内用量观测的 RED 口径，非平台级计费口径——计费面板见 §0 显式非目标）；日志采样与 util-redact 联动。
+telemetry：tracing + OTLP；bus 在 PubSub 载荷注入/提取 W3C trace context（跨节点 SSE 转发不断链，编解码由 telemetry 提供）；RED 指标 + token 用量/成本聚合（usage 事件 → 聚合表。**边界**：聚合仅供租户内用量观测的 RED 口径，非平台级计费口径——计费面板见 §0 显式非目标）；日志采样与 util::redact 联动。
 
 ### 6.4 CI/CD 与分发
 
@@ -704,12 +718,12 @@ telemetry：tracing + OTLP；bus 在 PubSub 载荷注入/提取 W3C trace contex
 |---|---|---|
 | SSE 流式对话 / 单活跃 run / steer | wire + agent（adk-runner） + http-api | ✅（13 种事件，落库映射见 §4.1） |
 | 上下文压缩 | adk IntraCompaction + runner CompactionConfig | ✅ |
-| code 五件套 / shell / 输出治理 | tools + builtin-tools | ✅ |
+| code 五件套 / shell / 输出治理 | tools（含 builtin 模块） | ✅ |
 | 三层命令安全 + 常驻审批 | approval + sandbox* | ✅ |
 | 多模型供应商（AES 密钥/探测） | llm 适配（adk-model OpenAI 兼容/Anthropic 等） | ✅ |
-| 认证 / 组织权限 / 多租户 | authn + authz | ✅ |
+| 认证 / 组织权限 / 多租户 | auth（authn/authz 模块） | ✅ |
 | MCP 客户端集成 | mcp | ✅（核心集成+管理 API；前端管理页二期） |
-| 截图/上传/产物 | artifact + attachments + storage | ✅ |
+| 截图/上传/产物 | attachments（含 artifact 模块）+ transcript/storage | ✅ |
 | 审计 | audit + http-api 拦截 layer | ✅（面板二期） |
 | 任务编排四域：goal 无人值守（P1）/ scheduler 定时（P2）/ 多智能体树（P3）/ board（P4）——use_adk/self_build 边界见 §7 与 best-practices §12 | 二期 crate | 🔒 |
 | A2A / ACP / IM 通道 / 插件包 / KB / project+worktree / kv-disk / L4 分析卸载 / 管理面前端页 | 二期 crate（扩展点预留） | 🔒 |

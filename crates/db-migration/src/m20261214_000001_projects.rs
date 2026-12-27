@@ -7,7 +7,7 @@
 //!   的默认项目（TC-MIG-03 模式——迁移前造数 → 迁移 → 断言行数不变 + 挂点全指默认项目）；
 //!   goals 不加列，项目归属经 session join 派生（单一事实源）；
 //! - 权限目录追加 3 码（30→33：`project:read` / `project:manage` / `menu:projects`，全部
-//!   团队作用域——项目无 use 语义，码面与 kind 由 `authz::perms::CATALOG` 侧测试比对锁定）；
+//!   团队作用域——项目无 use 语义，码面与 kind 由 `auth::authz::perms::CATALOG` 侧测试比对锁定）；
 //!   规范口径「版本升级追加、不修改既有行」，`NOT EXISTS` 守卫幂等；
 //! - **内置三角色存量补码**（关键——`seed_builtin_roles` 对已存在角色幂等跳过，存量租户的
 //!   内置角色行不会经运行时播种获得新码）：tenant_admin / team_admin 补全 3 码，team_member

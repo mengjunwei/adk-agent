@@ -29,9 +29,9 @@ async fn body_json(resp: axum::response::Response) -> serde_json::Value {
 
 /// 以夹具同 secret（minimal_state 用 [3u8; 32]）签 access token。
 fn signed_access_token(user_id: Uuid) -> String {
-    let issuer = util_crypto::jwt::JwtIssuer::new(&[3u8; 32]);
+    let issuer = util::crypto::jwt::JwtIssuer::new(&[3u8; 32]);
     let now = chrono::Utc::now().timestamp();
-    let claims = util_crypto::jwt::Claims {
+    let claims = util::crypto::jwt::Claims {
         sub: user_id.to_string(),
         exp: now + 600,
         iat: now - 60,
@@ -122,7 +122,7 @@ async fn insert_foreign_tenant_user(conn: &DatabaseConnection) -> Uuid {
     let u = db_entities::users::ActiveModel {
         id: Set(user),
         username: Set(Some("foreign-user".into())),
-        password_hash: Set(util_crypto::password::hash_password("pw123456").unwrap_or_default()),
+        password_hash: Set(util::crypto::password::hash_password("pw123456").unwrap_or_default()),
         display_name: Set("外租户用户".into()),
         is_platform_admin: Set(false),
         created_at: Set(now),
@@ -168,7 +168,7 @@ async fn goal_runtime(
     std::sync::Arc<dyn adk_core::DurableRunStore>,
     GoalRuntime,
 ) {
-    let storage = storage::ObjectStorage::new(&config::StorageSection::default())
+    let storage = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("测试存储装配失败: {e}"));
     let sessions = std::sync::Arc::new(session_store::DbSessionService::new(
         db.clone(),

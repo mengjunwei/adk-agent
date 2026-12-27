@@ -59,7 +59,7 @@ fn auth_parts(header: Option<String>) -> axum::http::request::Parts {
 async fn auth_check(
     st: &http_api::state::AppState,
     header: Option<String>,
-) -> Result<authn::AuthPrincipal, (StatusCode, serde_json::Value)> {
+) -> Result<auth::authn::AuthPrincipal, (StatusCode, serde_json::Value)> {
     let mut parts = auth_parts(header);
     match http_api::state::Auth::from_request_parts(&mut parts, st).await {
         Ok(http_api::state::Auth(p)) => Ok(p),
@@ -69,9 +69,9 @@ async fn auth_check(
 
 /// 以夹具同 secret（minimal_state 用 [3u8; 32]）签 access token；exp 相对 now 偏移秒。
 fn signed_access_token(user_id: uuid::Uuid, exp_offset_secs: i64) -> String {
-    let issuer = util_crypto::jwt::JwtIssuer::new(&[3u8; 32]);
+    let issuer = util::crypto::jwt::JwtIssuer::new(&[3u8; 32]);
     let now = chrono::Utc::now().timestamp();
-    let claims = util_crypto::jwt::Claims {
+    let claims = util::crypto::jwt::Claims {
         sub: user_id.to_string(),
         exp: now + exp_offset_secs,
         iat: now - 60,

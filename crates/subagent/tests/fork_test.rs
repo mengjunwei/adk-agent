@@ -21,12 +21,12 @@ use uuid::Uuid;
 /// 默认上限面（与 config SubagentSection fork 两字段默认值同口径）。
 const FULL_LIMITS: (usize, usize) = (2000, 4_194_304);
 
-async fn setup() -> AppResult<(db_core::Database, storage::ObjectStorage)> {
+async fn setup() -> AppResult<(db_core::Database, transcript::storage::ObjectStorage)> {
     let db = db_core::Database::test_sqlite().await?;
     db_migration::migrate(&db).await?;
     let root = std::env::temp_dir().join(format!("adk-fork-{}", uuid::Uuid::now_v7().simple()));
     std::fs::create_dir_all(&root).ok();
-    let store = storage::ObjectStorage::new(&StorageSection {
+    let store = transcript::storage::ObjectStorage::new(&StorageSection {
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),

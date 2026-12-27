@@ -3,7 +3,7 @@
 //! NodeSync 自注册心跳循环 → http 监听(执行面会话门中间件) → ready。
 //! **P5 起 openraft consensus 与 chitchat Discovery 整体退役**（蓝图 §5 P5）：
 //! - 成员/活性事实源 = 共享 DB `nodes` 表——节点启动即自注册心跳
-//!   （cluster::NodeSync 周期 upsert 本节点行 + 失联行置 gone），无 raft、无本地
+//!   （crate::cluster::NodeSync 周期 upsert 本节点行 + 失联行置 gone），无 raft、无本地
 //!   raft.db、无 gossip 端口（7946 不再监听）、无 leader 概念；
 //! - 集群组建 = 各节点以共享 DB 配置启动（自注册即成员），成员预登记/增减经
 //!   admin-cli `cluster join/leave` 直写注册面（M1 已迁移）；存量部署的旧 raft.db
@@ -97,7 +97,7 @@ pub async fn serve_cluster(
         .kv
         .clone()
         .ok_or_else(|| AppError::Invalid("cluster 必须配置 [kv]".into()))?;
-    let kv = Arc::new(kv_redis::KvRedis::connect(&kv_cfg.addrs).await?);
+    let kv = Arc::new(kv_core::redis::KvRedis::connect(&kv_cfg.addrs).await?);
     tracing::info!(descriptor = ?kv.descriptor(), "kv 后端能力探测完成");
 
     // 3) 成员注册（P5）：节点自注册心跳（共享 DB nodes 表）取代 gossip 发现与
@@ -112,7 +112,7 @@ pub async fn serve_cluster(
         .storage
         .clone()
         .ok_or_else(|| AppError::Invalid("cluster 必须配置 [storage]".into()))?;
-    let storage = storage::ObjectStorage::new(&storage_cfg)?;
+    let storage = transcript::storage::ObjectStorage::new(&storage_cfg)?;
     let lease_store = build_lease_store(&db_cfg.dsn).await?;
     // P4：写短锁底层 store 直取（owner 域装饰器 NodeScopedSessionLease 与 sticky
     // 路由面已随 legacy 执行面/SessionRouter 退役——集群租约行上不再有任何
@@ -133,7 +133,7 @@ pub async fn serve_cluster(
     let stop_nodesync = shutdown_rx.clone();
     tokio::spawn(
         // 自注册心跳间隔（HA H1-b）：[ha].node_sync_interval_secs 注入（缺省 5s）
-        cluster::NodeSync::new(Arc::clone(&db), self_node_uuid, self_addr.clone())
+        crate::cluster::NodeSync::new(Arc::clone(&db), self_node_uuid, self_addr.clone())
             .with_interval(Duration::from_secs(cfg.ha.node_sync_interval_secs))
             .spawn_loop(stop_nodesync),
     );
@@ -157,9 +157,9 @@ pub async fn serve_cluster(
         // subscribe_session 不再被 Redis 抖动打死成 6001），发布远端优先、失败
         // 降级进程内枢纽（跨节点直播降级 transcript 回放兜底，恢复自动回归）。
         // Cache 面 fail-open（CacheWithFallback）的 PubSub 同族语义。
-        Arc::new(kv_redis::PubSubWithFallback::new(
+        Arc::new(kv_core::redis::PubSubWithFallback::new(
             Arc::new(kv.pubsub()),
-            Arc::new(kv_memory::MemoryPubSub::new(256)),
+            Arc::new(kv_core::memory::MemoryPubSub::new(256)),
         )),
         storage.clone(),
         lease_store_for_write_lock,
@@ -403,7 +403,7 @@ fn node_id_or_zero() -> u64 {
 /// 值域 Cache<String, String> 的装配层适配 shim（契约差异登记：brief 假设 KvRedis
 /// 派生 cache 可直接填 Inner.cache——实际两处值域泛型不同，此处薄转发对齐）。
 struct RedisCacheStringAdapter {
-    inner: kv_redis::RedisCache,
+    inner: kv_core::redis::RedisCache,
 }
 
 #[async_trait::async_trait]

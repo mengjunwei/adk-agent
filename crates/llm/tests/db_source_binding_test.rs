@@ -11,7 +11,7 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use uuid::Uuid;
 
 use llm::{DbModelSource, ModelSource};
-use util_crypto::KeyProvider;
+use util::crypto::KeyProvider;
 
 struct FixedKey;
 

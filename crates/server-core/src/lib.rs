@@ -2,6 +2,12 @@
 //! 能力域 feature 在此汇聚（agent/auth 恒开；mcp/attachments/audit/approval/sandbox/
 //! skill 可关、oidc/cluster 可选），域服务经 http-api 的 AppState 注入——主装配零 cfg 散布
 //! （§1.3）。
+/// cluster 模块（原 cluster crate，item 160 期 8 并入）：节点自注册心跳 NodeSync
+/// （共享 DB nodes 表，P5 形态——无 raft/gossip）；feature "cluster" 门控，单消费方
+/// （cluster_setup 装配链）收拢进装配层。
+#[cfg(feature = "cluster")]
+pub mod cluster;
+
 use sea_orm::EntityTrait;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -102,7 +108,8 @@ async fn serve_solo(
         (cache, pubsub)
     };
     // ⑤ storage（solo=LocalFileSystem fsync=true；cluster=S3）
-    let storage = storage::ObjectStorage::new(&cfg.storage.clone().unwrap_or_default())?;
+    let storage =
+        transcript::storage::ObjectStorage::new(&cfg.storage.clone().unwrap_or_default())?;
     // ⑥ lease（全系统互斥唯一出口；框架 SqliteLeaseStore 直替——主库同文件独立
     //    sqlx 池双池并发（sea_orm 主池 + sqlx lease 池），SQLite 单写者串行化互斥；
     //    adk_leases 表由 store.migrate() 自建，瞬态数据无存量迁移诉求）
@@ -266,10 +273,10 @@ async fn serve_solo(
 /// capabilities/static_dir（⑧ 段前半）。暴露面只含 cluster 分支复用所需最小集。
 pub(crate) struct DomainServices {
     pub bus: bus::EventBus,
-    pub auth: Arc<authn::AuthService>,
-    pub authz: Arc<authz::GrantsBook>,
+    pub auth: Arc<auth::authn::AuthService>,
+    pub authz: Arc<auth::authz::GrantsBook>,
     /// 组织管理服务（租户 / 团队 / 成员 / 角色）：http-api 解析归属团队、管理面写入经此。
-    pub tenant_team: Arc<authz::TenantTeamService>,
+    pub tenant_team: Arc<auth::authz::TenantTeamService>,
     pub sessions: Arc<session::SessionService>,
     /// 依赖注入面（P4 起 `AgentService` 已随 legacy 执行面退役——board 装配等
     /// 消费方经此取 AgentDeps 字段）。
@@ -278,8 +285,8 @@ pub(crate) struct DomainServices {
     /// scheduler 触发层（二期 P2）：cfg.scheduler.enabled 时装配（独立文件
     /// adk-runs.db——与 runs 表同库，migrate 表名空间独立）
     pub schedules: Option<Arc<dyn adk_core::ScheduleStore>>,
-    pub key: Arc<dyn util_crypto::KeyProvider>,
-    pub storage: storage::ObjectStorage,
+    pub key: Arc<dyn util::crypto::KeyProvider>,
+    pub storage: transcript::storage::ObjectStorage,
     pub capabilities: Vec<String>,
     pub static_dir: Option<std::path::PathBuf>,
     // —— goal 无人值守装配消费面（Task 9；goal.enabled 时经 assemble_goal 取用）——
@@ -307,12 +314,12 @@ pub(crate) struct DomainServices {
     #[cfg(feature = "audit")]
     pub audit_trail: adk_core::audit_log::AuditTrail,
     #[cfg(feature = "mcp")]
-    pub mcp_svc: Option<Arc<mcp_admin::McpAdminService>>,
+    pub mcp_svc: Option<Arc<mcp::admin::McpAdminService>>,
     #[cfg(feature = "attachments")]
-    pub artifacts: Option<Arc<artifact::ArtifactService>>,
+    pub artifacts: Option<Arc<attachments::artifact::ArtifactService>>,
     /// 框架标准件出口（item 150）：`adk_artifact::ArtifactService` 适配桥——委托
     /// 同一 [`DomainServices::artifacts`] 实例（同库同存储，键/版本/权限映射见
-    /// artifact::adk_adapter 模块文档与蓝图 §10）。纯库层注入点，无路由暴露，
+    /// attachments::artifact::adk_adapter 模块文档与蓝图 §10）。纯库层注入点，无路由暴露，
     /// 既有消费路径零改动；None = attachments 未装配。本批无生产消费方
     /// （消费面=框架侧调用与测试），dead_code 显式豁免。
     #[cfg(feature = "attachments")]
@@ -338,18 +345,21 @@ pub(crate) async fn build_domain_services(
     db: Arc<db_core::Database>,
     cache: Arc<dyn kv_core::Cache<String, String>>,
     pubsub: Arc<dyn kv_core::PubSub>,
-    storage: storage::ObjectStorage,
+    storage: transcript::storage::ObjectStorage,
     lease_store_for_write_lock: Option<Arc<dyn adk_core::LeaseStore>>,
     shutdown: CancellationToken,
 ) -> AppResult<DomainServices> {
-    let key: Arc<dyn util_crypto::KeyProvider> = Arc::new(util_crypto::EnvKeyProvider);
+    let key: Arc<dyn util::crypto::KeyProvider> = Arc::new(util::crypto::EnvKeyProvider);
     let bus = bus::EventBus::new(pubsub);
-    let auth = Arc::new(authn::AuthService::new(
+    let auth = Arc::new(auth::authn::AuthService::new(
         db.as_ref().clone(),
-        util_crypto::jwt::JwtIssuer::new(&key.master_key()?),
+        util::crypto::jwt::JwtIssuer::new(&key.master_key()?),
     ));
-    let authz = Arc::new(authz::GrantsBook::new(db.as_ref().clone(), cache.clone()));
-    let tenant_team = Arc::new(authz::TenantTeamService::new(
+    let authz = Arc::new(auth::authz::GrantsBook::new(
+        db.as_ref().clone(),
+        cache.clone(),
+    ));
+    let tenant_team = Arc::new(auth::authz::TenantTeamService::new(
         db.as_ref().clone(),
         authz.clone(),
     ));
@@ -393,7 +403,7 @@ pub(crate) async fn build_domain_services(
         let ws = std::fs::canonicalize(&ws0).unwrap_or(ws0);
         let gov = Arc::new(tools::OutputGovernor::new(
             64 * 1024,
-            util_redact::Redactor::new(),
+            util::redact::Redactor::new(),
         ));
         tools::ToolResultStore::new(ws, gov)
     };
@@ -423,7 +433,7 @@ pub(crate) async fn build_domain_services(
     // web_fetch 桥（联网抓取域，[web_fetch] enabled 开关）：服务端进程直抓公网
     // URL——rustls TLS 与沙箱受限令牌的 Schannel 缺陷无关；SSRF 三层门 + 审批
     // 包装（ApprovalWebFetchTool）在工具面，模型解析按调用惰性走租户默认
-    let web_fetch: Option<Arc<dyn builtin_tools::WebFetcher>> = if cfg.web_fetch.enabled {
+    let web_fetch: Option<Arc<dyn tools::builtin::WebFetcher>> = if cfg.web_fetch.enabled {
         Some(Arc::new(web_fetch::WebFetchBridge::new(resolver.clone())?))
     } else {
         None
@@ -478,7 +488,7 @@ pub(crate) async fn build_domain_services(
             workspace_root: tool_workspace_root(),
             governor: Arc::new(tools::OutputGovernor::new(
                 64 * 1024,
-                util_redact::Redactor::new(),
+                util::redact::Redactor::new(),
             )),
         });
         members.push(Arc::new(ApprovalFilterToolset {
@@ -497,9 +507,9 @@ pub(crate) async fn build_domain_services(
     // 清缓存重装，见下方 team_toolsets 段）。
     #[cfg(feature = "mcp")]
     let mcp_svc = {
-        let svc = Arc::new(mcp_admin::McpAdminService::new(
+        let svc = Arc::new(mcp::admin::McpAdminService::new(
             db.as_ref().clone(),
-            Some(Arc::new(mcp_admin::KernelMcpRuntime)),
+            Some(Arc::new(mcp::admin::KernelMcpRuntime)),
             bus.clone(),
             key.clone(),
         ));
@@ -547,9 +557,9 @@ pub(crate) async fn build_domain_services(
     // (team_id, tenant_id) 解析）；bus 失效订阅（mcp_servers/skills 变更面）随
     // serve shutdown 取消、总线关闭即止。
     #[cfg(feature = "mcp")]
-    let team_mcp: Option<Arc<mcp_admin::McpAdminService>> = mcp_svc.clone();
+    let team_mcp: Option<Arc<mcp::admin::McpAdminService>> = mcp_svc.clone();
     #[cfg(not(feature = "mcp"))]
-    let team_mcp: Option<Arc<mcp_admin::McpAdminService>> = None;
+    let team_mcp: Option<Arc<mcp::admin::McpAdminService>> = None;
     #[cfg(feature = "skill")]
     let team_skill: Option<SkillTeamAssembly> = skill_assembly.map(|a| SkillTeamAssembly {
         admin: a.admin,
@@ -591,7 +601,7 @@ pub(crate) async fn build_domain_services(
     );
     team_toolsets.start_invalidation_subscription(bus.clone(), shutdown.clone());
     #[cfg(feature = "attachments")]
-    let artifacts = Some(Arc::new(artifact::ArtifactService::new(
+    let artifacts = Some(Arc::new(attachments::artifact::ArtifactService::new(
         storage.clone(),
         db.as_ref().clone(),
     )));
@@ -600,7 +610,7 @@ pub(crate) async fn build_domain_services(
     #[cfg(feature = "attachments")]
     let adk_artifacts: Option<Arc<dyn adk_artifact::ArtifactService>> =
         artifacts.as_ref().map(|svc| {
-            Arc::new(artifact::adk_adapter::AdkArtifactAdapter::new(
+            Arc::new(attachments::artifact::adk_adapter::AdkArtifactAdapter::new(
                 svc.clone(),
                 db.as_ref().clone(),
             )) as _
@@ -636,7 +646,7 @@ pub(crate) async fn build_domain_services(
         )),
         governor: Arc::new(tools::OutputGovernor::new(
             64 * 1024,
-            util_redact::Redactor::new(),
+            util::redact::Redactor::new(),
         )),
         approvals: Some(approval_gate.clone() as Arc<dyn tools::ApprovalStore>),
         // native 会话写短锁（`native-tx-write:{id}`）：owner 统一口径的租约桥直取底层
@@ -1098,7 +1108,7 @@ struct BusRunEventForwarder {
     /// 响应经 `bridge_tool_response` 抄送对象存储 → transcript 落 artifact 行 +
     /// `ArtifactCreated` 发布同通道（attended 链 BusSink 同款单一逻辑，同源防漂移）；
     /// None = 桥旁路（能力缺席不降级主事件流）。
-    artifacts: Option<Arc<artifact::ArtifactService>>,
+    artifacts: Option<Arc<attachments::artifact::ArtifactService>>,
     /// 产物落库行写入面（抄送成功后 transcript `artifact` 行——回放侧产物卡同源）。
     transcript: transcript::TranscriptStore,
     /// 工具工作区根（抄送读文件锚——与 attended 链装配同源 [`tool_workspace_root`]）。
@@ -1176,7 +1186,7 @@ impl goal::RunEventForwarder for BusRunEventForwarder {
                 let Ok(owner_user_id) = uuid::Uuid::parse_str(&ctx.user_id) else {
                     continue;
                 };
-                let tool_ctx = artifact::ToolArtifactCtx {
+                let tool_ctx = attachments::artifact::ToolArtifactCtx {
                     tenant_id,
                     owner_user_id,
                     session_id: Some(session_id),
@@ -1479,7 +1489,7 @@ pub struct SubagentAssemblyInput<'a> {
     pub sessions: Arc<session_store::DbSessionService>,
     /// 对象存储（fork 复制臂 transcript 构造源——TranscriptStore 不可 Clone，
     /// host 持独立实例，与 sessions 内部实例分离）。
-    pub storage: storage::ObjectStorage,
+    pub storage: transcript::storage::ObjectStorage,
     /// goal worker 活跃注册桥（CompositeActivityHook 写、CompositeSteerer 读）。
     pub registry: Arc<subagent::SteerRegistry>,
     /// steering 聚合实现（生产 = CompositeSteerer(registry, agent)；测试可注假件）。
@@ -1658,7 +1668,7 @@ pub struct GoalAssembly {
 pub struct GoalAssemblyInput<'a> {
     pub cfg: &'a config::AppConfig,
     pub db: Arc<db_core::Database>,
-    pub storage: storage::ObjectStorage,
+    pub storage: transcript::storage::ObjectStorage,
     pub bus: bus::EventBus,
     /// DurableRunStore（solo 独立文件 / cluster 共享库——调用方经
     /// [`connect_run_store_for_profile`] 或测试自备构造）
@@ -1683,7 +1693,7 @@ pub struct GoalAssemblyInput<'a> {
     /// 成功响应抄送对象存储并下发 `ArtifactCreated`（与 attended 链 BusSink 同款
     /// `bridge_tool_response` 单一逻辑）；None = 桥旁路（既有行为——能力缺席不
     /// 降级主事件流）。
-    pub artifacts: Option<Arc<artifact::ArtifactService>>,
+    pub artifacts: Option<Arc<attachments::artifact::ArtifactService>>,
 }
 
 /// goal 装配（GoalSection.enabled 才启用；disabled 时全链零装配返回 None、
@@ -1859,10 +1869,10 @@ fn spawn_scheduler_driver(
         tracing::warn!("scheduler driver 未 spawn：goal runs 缺席（goal 未启用或装配降级）");
         return;
     };
-    let driver = scheduler::SchedulerDriver::new(
+    let driver = goal::scheduler::SchedulerDriver::new(
         schedules,
         runs,
-        scheduler::SchedulerDriverConfig::new(
+        goal::scheduler::SchedulerDriverConfig::new(
             cfg.scheduler.queue.clone(),
             std::time::Duration::from_millis(cfg.scheduler.poll_interval_ms),
             cfg.scheduler.catch_up_limit,
@@ -2376,7 +2386,7 @@ pub struct TeamToolsetSource {
     global: Arc<dyn adk_core::Toolset>,
     /// MCP 管理域（按团队 load_enabled_configs → 内核 build_toolset）；None =
     /// mcp feature 未装配（该层缺席）。
-    mcp: Option<Arc<mcp_admin::McpAdminService>>,
+    mcp: Option<Arc<mcp::admin::McpAdminService>>,
     /// skill 装配材料；None = skill 域关闭（该层缺席）。
     skill: Option<SkillTeamAssembly>,
     /// 已装配团队缓存：(tenant_id, team_id) → 产物（Arc 共享给失效订阅任务）。
@@ -2397,7 +2407,7 @@ type CacheHandle = std::sync::Arc<
 impl TeamToolsetSource {
     pub fn new(
         global: Arc<dyn adk_core::Toolset>,
-        mcp: Option<Arc<mcp_admin::McpAdminService>>,
+        mcp: Option<Arc<mcp::admin::McpAdminService>>,
         skill: Option<SkillTeamAssembly>,
         policy_gate: Arc<approval::ApprovalGateImpl>,
     ) -> Self {
@@ -2687,15 +2697,15 @@ fn tool_workspace_root() -> std::path::PathBuf {
 /// 修复——工具自行登记 + resume 消费决定）。
 #[cfg(feature = "sandbox")]
 fn build_builtin_toolset(
-    storage: storage::ObjectStorage,
+    storage: transcript::storage::ObjectStorage,
     gate: Arc<approval::ApprovalGateImpl>,
     window_slot: Option<agent::SharedWindowSlot>,
-    web_fetch: Option<Arc<dyn builtin_tools::WebFetcher>>,
+    web_fetch: Option<Arc<dyn tools::builtin::WebFetcher>>,
     tool_results: tools::ToolResultStore,
 ) -> tools::ToolRegistry {
     let governor = Arc::new(tools::OutputGovernor::new(
         64 * 1024,
-        util_redact::Redactor::new(),
+        util::redact::Redactor::new(),
     ));
     let approvals: Arc<dyn tools::ApprovalStore> = gate.clone();
     // 工作区根目录实体化（真机流程测试根因修复）：builtin-tools 的 resolve()
@@ -2712,20 +2722,20 @@ fn build_builtin_toolset(
     // directory 行数据源——canonicalize 绝对路径（相对路径会被模型按服务 cwd 二次
     // 解读）。OnceLock 幂等，两条装配路径（sandbox/not）各自调用安全
     agent::env_probe::set_workspace_root(workspace_root.display().to_string());
-    let registry = builtin_tools::build_registry(builtin_tools::BuiltinConfig {
+    let registry = tools::builtin::build_registry(tools::builtin::BuiltinConfig {
         root: workspace_root.clone(),
         governor,
         // 动态窗口接线（best-practices §3.6）：闭包读共享槽（assemble 每次解析刷新）
         context_window_of: window_slot.map(|slot| {
             Arc::new(move || agent::read_window_slot(&slot).map(|w| w.context_window))
-                as builtin_tools::WindowProvider
+                as tools::builtin::WindowProvider
         }),
         // usage 种子键（get_context_remaining measured 口径）——agent window.rs 单一事实源
         usage_seed_key: agent::USAGE_SEED_KEY,
         // 沙箱 shell 执行器绑定同一工具工作区根：cwd=None 落工作区根，显式 cwd 必须
         // canonicalize 后在该根内（或声明允许根内），否则执行前 InvalidInput 拒绝
         shell: Some(Arc::new(
-            sandbox::SandboxShellExecutor::with_workspace_root(workspace_root),
+            approval::sandbox::SandboxShellExecutor::with_workspace_root(workspace_root),
         )),
         web_fetch,
         approvals: Some(approvals),
@@ -2738,15 +2748,15 @@ fn build_builtin_toolset(
 /// 无沙箱 feature：shell 工具缺席（无执行层即不暴露裸命令工具），其余内置工具照常。
 #[cfg(not(feature = "sandbox"))]
 fn build_builtin_toolset(
-    storage: storage::ObjectStorage,
+    storage: transcript::storage::ObjectStorage,
     gate: Arc<approval::ApprovalGateImpl>,
     window_slot: Option<agent::SharedWindowSlot>,
-    web_fetch: Option<Arc<dyn builtin_tools::WebFetcher>>,
+    web_fetch: Option<Arc<dyn tools::builtin::WebFetcher>>,
     _tool_results: tools::ToolResultStore,
 ) -> tools::ToolRegistry {
     let governor = Arc::new(tools::OutputGovernor::new(
         64 * 1024,
-        util_redact::Redactor::new(),
+        util::redact::Redactor::new(),
     ));
     let approvals: Arc<dyn tools::ApprovalStore> = gate.clone();
     // env_probe 工作区根锚点（O-2）——无沙箱装配路径同接线（OnceLock 幂等）
@@ -2754,13 +2764,13 @@ fn build_builtin_toolset(
     if let Ok(abs) = std::fs::canonicalize(&ws) {
         agent::env_probe::set_workspace_root(abs.display().to_string());
     }
-    let registry = builtin_tools::build_registry(builtin_tools::BuiltinConfig {
+    let registry = tools::builtin::build_registry(tools::builtin::BuiltinConfig {
         root: ws,
         governor,
         // 动态窗口接线（best-practices §3.6）：闭包读共享槽（assemble 每次解析刷新）
         context_window_of: window_slot.map(|slot| {
             Arc::new(move || agent::read_window_slot(&slot).map(|w| w.context_window))
-                as builtin_tools::WindowProvider
+                as tools::builtin::WindowProvider
         }),
         // usage 种子键（get_context_remaining measured 口径）——agent window.rs 单一事实源
         usage_seed_key: agent::USAGE_SEED_KEY,
@@ -4088,14 +4098,16 @@ fn adk_input_error(message: &str) -> adk_core::AdkError {
 
 #[cfg(feature = "sandbox")]
 struct SandboxGateBridge {
-    exec: sandbox::SandboxShellExecutor,
+    exec: approval::sandbox::SandboxShellExecutor,
 }
 
 #[cfg(feature = "sandbox")]
 impl SandboxGateBridge {
     fn new() -> Self {
         Self {
-            exec: sandbox::SandboxShellExecutor::with_workspace_root(tool_workspace_root()),
+            exec: approval::sandbox::SandboxShellExecutor::with_workspace_root(
+                tool_workspace_root(),
+            ),
         }
     }
 }
@@ -4127,15 +4139,15 @@ impl approval::SandboxGate for SandboxGateBridge {
 mod kv_memory_shim {
     /// Cache<String,String> + PubSub 双 trait 聚合（分体成员各自实现，转发语义）。
     pub struct MemoryKv {
-        cache: kv_memory::MemoryCache<String, String>,
-        pubsub: kv_memory::MemoryPubSub,
+        cache: kv_core::memory::MemoryCache<String, String>,
+        pubsub: kv_core::memory::MemoryPubSub,
     }
 
     impl MemoryKv {
         pub fn new() -> Self {
             Self {
-                cache: kv_memory::MemoryCache::new(1024),
-                pubsub: kv_memory::MemoryPubSub::new(64),
+                cache: kv_core::memory::MemoryCache::new(1024),
+                pubsub: kv_core::memory::MemoryPubSub::new(64),
             }
         }
     }
@@ -4207,9 +4219,9 @@ mod tests {
             .unwrap_or_else(|e| panic!("迁移失败：{e}"));
         let cfg = config::AppConfig::default();
         let cache: Arc<dyn kv_core::Cache<String, String>> =
-            Arc::new(kv_memory::MemoryCache::<String, String>::new(1024));
-        let pubsub: Arc<dyn kv_core::PubSub> = Arc::new(kv_memory::MemoryPubSub::new(64));
-        let storage = storage::ObjectStorage::new(&config::StorageSection::default())
+            Arc::new(kv_core::memory::MemoryCache::<String, String>::new(1024));
+        let pubsub: Arc<dyn kv_core::PubSub> = Arc::new(kv_core::memory::MemoryPubSub::new(64));
+        let storage = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
             .unwrap_or_else(|e| panic!("存储构造失败：{e}"));
         let shutdown = tokio_util::sync::CancellationToken::new();
         let ds = crate::build_domain_services(
@@ -4265,9 +4277,9 @@ mod tests {
             .unwrap_or_else(|e| panic!("迁移失败：{e}"));
         let cfg = config::AppConfig::default();
         let cache: Arc<dyn kv_core::Cache<String, String>> =
-            Arc::new(kv_memory::MemoryCache::<String, String>::new(1024));
-        let pubsub: Arc<dyn kv_core::PubSub> = Arc::new(kv_memory::MemoryPubSub::new(64));
-        let storage = storage::ObjectStorage::new(&config::StorageSection::default())
+            Arc::new(kv_core::memory::MemoryCache::<String, String>::new(1024));
+        let pubsub: Arc<dyn kv_core::PubSub> = Arc::new(kv_core::memory::MemoryPubSub::new(64));
+        let storage = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
             .unwrap_or_else(|e| panic!("存储构造失败：{e}"));
         let shutdown = tokio_util::sync::CancellationToken::new();
         let ds = crate::build_domain_services(
@@ -4534,14 +4546,14 @@ mod tests {
     async fn approval_wrappers_forward_full_declaration() {
         struct NoopFetcher;
         #[async_trait::async_trait]
-        impl builtin_tools::WebFetcher for NoopFetcher {
+        impl tools::builtin::WebFetcher for NoopFetcher {
             async fn fetch(
                 &self,
                 _tenant_id: &str,
                 _url: &str,
                 _prompt: &str,
-            ) -> util::AppResult<builtin_tools::WebFetchOutput> {
-                Ok(builtin_tools::WebFetchOutput {
+            ) -> util::AppResult<tools::builtin::WebFetchOutput> {
+                Ok(tools::builtin::WebFetchOutput {
                     url: String::new(),
                     final_url: String::new(),
                     status: 200,
@@ -4554,14 +4566,14 @@ mod tests {
         }
         struct NoopShell;
         #[async_trait::async_trait]
-        impl builtin_tools::ShellExecutor for NoopShell {
+        impl tools::builtin::ShellExecutor for NoopShell {
             async fn exec(
                 &self,
                 _command: &str,
                 _cwd: Option<&str>,
                 _t: std::time::Duration,
-            ) -> util::AppResult<builtin_tools::ShellOutput> {
-                Ok(builtin_tools::ShellOutput {
+            ) -> util::AppResult<tools::builtin::ShellOutput> {
+                Ok(tools::builtin::ShellOutput {
                     stdout: String::new(),
                     stderr: String::new(),
                     exit_code: 0,
@@ -4572,10 +4584,10 @@ mod tests {
         let (gate, _db) = ask_gate(uuid::Uuid::now_v7()).await;
         let governor = Arc::new(tools::OutputGovernor::new(
             64 * 1024,
-            util_redact::Redactor::new(),
+            util::redact::Redactor::new(),
         ));
-        let wf_inner = builtin_tools::web_fetch_tool(Arc::new(NoopFetcher), governor.clone());
-        let sh_inner = builtin_tools::shell_tool(Arc::new(NoopShell), governor);
+        let wf_inner = tools::builtin::web_fetch_tool(Arc::new(NoopFetcher), governor.clone());
+        let sh_inner = tools::builtin::shell_tool(Arc::new(NoopShell), governor);
         let wf = super::ApprovalUrlTool {
             inner: wf_inner.clone(),
             gate: gate.clone(),
@@ -5034,7 +5046,7 @@ mod tests {
         }
         let gov = Arc::new(tools::OutputGovernor::new(
             64 * 1024,
-            util_redact::Redactor::new(),
+            util::redact::Redactor::new(),
         ));
         let tool = super::BudgetedBrowserTool::new(Arc::new(StubText), gov);
         use adk_core::Tool as _;
@@ -5077,7 +5089,7 @@ mod tests {
             workspace_root: std::env::temp_dir(),
             governor: Arc::new(tools::OutputGovernor::new(
                 64 * 1024,
-                util_redact::Redactor::new(),
+                util::redact::Redactor::new(),
             )),
         };
         use adk_core::Toolset as _;
@@ -5694,7 +5706,7 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("租户/属主父行造数失败：{e}"));
         }
-        let storage = storage::ObjectStorage::new(&config::StorageSection::default())
+        let storage = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
             .unwrap_or_else(|e| panic!("测试存储构造失败：{e}"));
         let transcript = transcript::TranscriptStore::new(db.clone(), storage);
         let launches = std::sync::Arc::new(subagent::LaunchStore::new(db.clone()));
@@ -5714,7 +5726,7 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("adk_runs 迁移失败：{} {}", e.code, e.message));
         let runs: std::sync::Arc<dyn adk_core::DurableRunStore> = std::sync::Arc::new(runs);
-        let bus = bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64)));
+        let bus = bus::EventBus::new(std::sync::Arc::new(kv_core::memory::MemoryPubSub::new(64)));
         let sink: std::sync::Arc<dyn subagent::SubagentEventSink> =
             std::sync::Arc::new(BusSubagentSink {
                 bus: bus.clone(),
@@ -6135,10 +6147,12 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("父行造数失败：{e}"));
         }
-        let storage = storage::ObjectStorage::new(&config::StorageSection::default())
+        let storage = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
             .unwrap_or_else(|e| panic!("测试存储构造失败：{e}"));
-        let artifacts =
-            std::sync::Arc::new(artifact::ArtifactService::new(storage.clone(), db.clone()));
+        let artifacts = std::sync::Arc::new(attachments::artifact::ArtifactService::new(
+            storage.clone(),
+            db.clone(),
+        ));
         let transcript = transcript::TranscriptStore::new(db.clone(), storage);
         // 临时工作区 + 产物文件预置（抄送读文件锚——workspace_root.join(rel_path)）
         let workspace =
@@ -6146,7 +6160,7 @@ mod tests {
         std::fs::create_dir_all(&workspace).unwrap_or_else(|e| panic!("工作区创建失败：{e}"));
         std::fs::write(workspace.join("out.txt"), "goal worker 写文件产物")
             .unwrap_or_else(|e| panic!("产物文件预置失败：{e}"));
-        let bus = bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64)));
+        let bus = bus::EventBus::new(std::sync::Arc::new(kv_core::memory::MemoryPubSub::new(64)));
         let forwarder = BusRunEventForwarder {
             bus: bus.clone(),
             progress: None,
@@ -6299,7 +6313,7 @@ mod tests {
 
     #[tokio::test]
     async fn forwarder_publishes_child_tools_to_child_channel() {
-        let bus = bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64)));
+        let bus = bus::EventBus::new(std::sync::Arc::new(kv_core::memory::MemoryPubSub::new(64)));
         let child = uuid::Uuid::now_v7();
         let forwarder = BusRunEventForwarder {
             bus: bus.clone(),
@@ -6309,7 +6323,7 @@ mod tests {
                 db_core::Database::test_sqlite()
                     .await
                     .unwrap_or_else(|e| panic!("夹具失败：{e:?}")),
-                storage::ObjectStorage::new(&config::StorageSection::default())
+                transcript::storage::ObjectStorage::new(&config::StorageSection::default())
                     .unwrap_or_else(|e| panic!("存储构造失败：{e}")),
             ),
             workspace_root: std::env::temp_dir(),
@@ -6923,7 +6937,7 @@ mod sandbox_gate_cwd_tests {
             .unwrap_or_else(|e| panic!("{e}"));
         std::fs::create_dir_all(ws.join("sub")).unwrap_or_else(|e| panic!("{e}"));
         let bridge = SandboxGateBridge {
-            exec: sandbox::SandboxShellExecutor::with_workspace_root(ws.clone()),
+            exec: approval::sandbox::SandboxShellExecutor::with_workspace_root(ws.clone()),
         };
         let gate: &dyn approval::SandboxGate = &bridge;
         let base_direct = gate.can_sandbox("shell", "git status");

@@ -19,7 +19,7 @@ async fn setup_with_session() -> (
         .unwrap_or_else(|e| panic!("迁移失败: {e}"));
     let root = std::env::temp_dir().join(format!("adk-ss-ann-{}", uuid::Uuid::now_v7().simple()));
     std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("前置步骤失败: {e}"));
-    let store = storage::ObjectStorage::new(&config::StorageSection {
+    let store = transcript::storage::ObjectStorage::new(&config::StorageSection {
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),

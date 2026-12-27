@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 pub struct FixedKeyProvider(pub [u8; 32]);
 
-impl util_crypto::KeyProvider for FixedKeyProvider {
+impl util::crypto::KeyProvider for FixedKeyProvider {
     fn master_key(&self) -> AppResult<[u8; 32]> {
         Ok(self.0)
     }
@@ -126,7 +126,7 @@ impl NativeModelProvider for MapModelProvider {
 pub struct ClusterFixture {
     pub dir: PathBuf,
     pub db: db_core::Database,
-    pub broker: Arc<kv_memory::MemoryPubSub>,
+    pub broker: Arc<kv_core::memory::MemoryPubSub>,
     pub run_url: String,
     pub sessions: Arc<session_store::DbSessionService>,
     pub tools: Arc<dyn agent::ToolsetSource>,
@@ -198,7 +198,7 @@ impl ClusterFixture {
             bucket: String::new(),
             ..Default::default()
         };
-        let storage = storage::ObjectStorage::new(&storage_cfg)
+        let storage = transcript::storage::ObjectStorage::new(&storage_cfg)
             .unwrap_or_else(|e| panic!("对象存储失败：{e}"));
         let sessions = Arc::new(session_store::DbSessionService::new(
             db.clone(),
@@ -213,7 +213,7 @@ impl ClusterFixture {
         Self {
             dir,
             db,
-            broker: Arc::new(kv_memory::MemoryPubSub::new(4096)),
+            broker: Arc::new(kv_core::memory::MemoryPubSub::new(4096)),
             run_url,
             sessions,
             tools: Arc::new(StaticToolset::new(tools)),
@@ -274,9 +274,9 @@ impl ClusterFixture {
             bucket: String::new(),
             ..Default::default()
         };
-        let st1 = storage::ObjectStorage::new(&storage_cfg)
+        let st1 = transcript::storage::ObjectStorage::new(&storage_cfg)
             .unwrap_or_else(|e| panic!("对象存储失败：{e}"));
-        let st2 = storage::ObjectStorage::new(&storage_cfg)
+        let st2 = transcript::storage::ObjectStorage::new(&storage_cfg)
             .unwrap_or_else(|e| panic!("对象存储失败：{e}"));
         let source =
             llm::DbModelSource::new(self.db.clone(), Arc::new(FixedKeyProvider([7u8; 32])));
@@ -294,7 +294,7 @@ impl ClusterFixture {
             )),
             governor: Arc::new(tools::OutputGovernor::new(
                 2048,
-                util_redact::Redactor::new(),
+                util::redact::Redactor::new(),
             )),
             approvals,
             lease_store,
@@ -315,8 +315,8 @@ impl ClusterFixture {
             bucket: String::new(),
             ..Default::default()
         };
-        let st =
-            storage::ObjectStorage::new(&storage_cfg).unwrap_or_else(|e| panic!("storage: {e}"));
+        let st = transcript::storage::ObjectStorage::new(&storage_cfg)
+            .unwrap_or_else(|e| panic!("storage: {e}"));
         transcript::TranscriptStore::new(self.db.clone(), st)
     }
 

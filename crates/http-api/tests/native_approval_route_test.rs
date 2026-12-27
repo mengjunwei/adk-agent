@@ -251,7 +251,7 @@ impl Rig {
             )),
             governor: Arc::new(tools::OutputGovernor::new(
                 2048,
-                util_redact::Redactor::new(),
+                util::redact::Redactor::new(),
             )),
             // 审批域（窄表 `approval_pending` 投影 + 决定消费面）——审批闭环必需。
             approvals: Some(state.approval.clone().unwrap_or_else(|| panic!("approval"))),
@@ -1080,7 +1080,7 @@ async fn cross_node_approve(rig: &Rig, session: Uuid, call_id: &str) -> bool {
         )),
         governor: Arc::new(tools::OutputGovernor::new(
             2048,
-            util_redact::Redactor::new(),
+            util::redact::Redactor::new(),
         )),
         approvals: Some(gate_b as Arc<dyn tools::ApprovalStore>),
         lease_store: Some(Arc::new(adk_core::InMemoryLeaseStore::new())),

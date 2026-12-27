@@ -304,7 +304,7 @@ async fn finished_sub_run_emits_notice_and_enqueues_parent_run() {
     db_migration::migrate(&db)
         .await
         .unwrap_or_else(|e| panic!("迁移失败：{e}"));
-    let store = storage::ObjectStorage::new(&config::StorageSection::default())
+    let store = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("对象存储失败：{e}"));
     let sessions = Arc::new(DbSessionService::new(
         db.clone(),
@@ -348,7 +348,7 @@ async fn steered_parent_skips_notice_enqueue() {
     db_migration::migrate(&db)
         .await
         .unwrap_or_else(|e| panic!("迁移失败：{e}"));
-    let store = storage::ObjectStorage::new(&config::StorageSection::default())
+    let store = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("对象存储失败：{e}"));
     let sessions = Arc::new(DbSessionService::new(
         db.clone(),
@@ -385,7 +385,7 @@ async fn notify_false_suppresses_notice_but_keeps_sink() {
     db_migration::migrate(&db)
         .await
         .unwrap_or_else(|e| panic!("迁移失败：{e}"));
-    let store = storage::ObjectStorage::new(&config::StorageSection::default())
+    let store = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("对象存储失败：{e}"));
     let sessions = Arc::new(DbSessionService::new(
         db.clone(),
@@ -414,7 +414,7 @@ async fn non_subagent_run_passes_through_untouched() {
     db_migration::migrate(&db)
         .await
         .unwrap_or_else(|e| panic!("迁移失败：{e}"));
-    let store = storage::ObjectStorage::new(&config::StorageSection::default())
+    let store = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("对象存储失败：{e}"));
     let sessions = Arc::new(DbSessionService::new(
         db.clone(),
@@ -448,7 +448,7 @@ async fn waiting_approval_emits_on_waiting() {
     db_migration::migrate(&db)
         .await
         .unwrap_or_else(|e| panic!("迁移失败：{e}"));
-    let store = storage::ObjectStorage::new(&config::StorageSection::default())
+    let store = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("对象存储失败：{e}"));
     let sessions = Arc::new(DbSessionService::new(
         db.clone(),
@@ -546,7 +546,7 @@ async fn cancelled_run_notice_without_report() {
     db_migration::migrate(&db)
         .await
         .unwrap_or_else(|e| panic!("迁移失败：{e}"));
-    let store = storage::ObjectStorage::new(&config::StorageSection::default())
+    let store = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("对象存储失败：{e}"));
     let sessions = Arc::new(DbSessionService::new(
         db.clone(),
@@ -579,7 +579,7 @@ async fn sessions_rig() -> (db_core::Database, Arc<DbSessionService>) {
     db_migration::migrate(&db)
         .await
         .unwrap_or_else(|e| panic!("迁移失败：{e}"));
-    let store = storage::ObjectStorage::new(&config::StorageSection::default())
+    let store = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("对象存储失败：{e}"));
     let sessions = Arc::new(DbSessionService::new(
         db.clone(),

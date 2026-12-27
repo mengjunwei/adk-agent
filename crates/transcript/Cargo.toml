@@ -10,17 +10,21 @@ license.workspace = true
 workspace = true
 
 [features]
-default = ["sqlite"]
+# storage 模块（原 storage crate，item 160 期 2 并入）后端门控：local 默认开
+# （原 storage default=["local"]；transcript 生产依赖 storage 的编译面照旧），
+# s3 = object_store/aws（原 storage/s3；cluster 链经 server-core/storage→transcript 透传）
+default = ["sqlite", "local"]
 sqlite = ["db-core/sqlite", "db-entities/sqlite"]
 mysql = ["db-core/mysql", "db-entities/mysql"]
 postgres = ["db-core/postgres", "db-entities/postgres"]
+local = ["dep:object_store"]
+s3 = ["dep:object_store", "object_store/aws"]
 test-support = []
 
 [dependencies]
 util.workspace = true
 db-core.workspace = true
 db-entities.workspace = true
-storage.workspace = true
 sea-orm.workspace = true
 uuid.workspace = true
 chrono.workspace = true
@@ -28,6 +32,11 @@ serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true
 tracing.workspace = true
+# storage 模块依赖（原 storage crate；object_store 随 local/s3 feature 门控）
+config.workspace = true
+bytes.workspace = true
+tokio-stream.workspace = true
+object_store = { workspace = true, optional = true }
 
 [dev-dependencies]
 db-entities = { workspace = true, features = ["test-support"] } # 集成测试夹具（db_entities::fixtures）

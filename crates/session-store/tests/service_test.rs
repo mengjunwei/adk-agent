@@ -4,12 +4,12 @@ use adk_core::{Content, Event, EventActions, LlmResponse};
 use adk_session::{CreateRequest, DeleteRequest, GetRequest, ListRequest, Session, SessionService};
 use uuid::Uuid;
 
-async fn setup() -> util::AppResult<(db_core::Database, storage::ObjectStorage)> {
+async fn setup() -> util::AppResult<(db_core::Database, transcript::storage::ObjectStorage)> {
     let db = db_core::Database::test_sqlite().await?;
     db_migration::migrate(&db).await?;
     let root = std::env::temp_dir().join(format!("adk-ss-{}", uuid::Uuid::now_v7().simple()));
     std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("前置步骤失败: {e}"));
-    let store = storage::ObjectStorage::new(&config::StorageSection {
+    let store = transcript::storage::ObjectStorage::new(&config::StorageSection {
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),

@@ -19,7 +19,6 @@ adk-session.workspace = true
 db-core.workspace = true
 db-entities.workspace = true
 transcript.workspace = true
-storage.workspace = true
 config.workspace = true
 util.workspace = true
 sea-orm.workspace = true

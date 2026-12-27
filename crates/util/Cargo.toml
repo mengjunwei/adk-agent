@@ -9,9 +9,25 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# crypto（原 util-crypto，默认关）：AES-256-GCM 信封加密 / JWT / argon2id——
+# 加密依赖（aes-gcm/argon2/jsonwebtoken/hex）不进 util 默认编译面，
+# 需要加密面的消费方（authn/llm/mcp-admin/http-api/server-core/admin-cli）
+# 显式 features = ["crypto"] 引入
+crypto = ["dep:aes-gcm", "dep:argon2", "dep:jsonwebtoken", "dep:hex"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
 thiserror.workspace = true
 ts-rs.workspace = true
+# util-id 并入（id 模块）：IdGenerator trait + UUIDv7 默认实现
+uuid.workspace = true
+# util-redact 并入（redact 模块）：日志与工具输出的敏感信息掩码
+regex.workspace = true
+# crypto feature 门控依赖（原 util-crypto；默认不编译）
+aes-gcm = { workspace = true, optional = true }
+argon2 = { workspace = true, optional = true }
+jsonwebtoken = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }

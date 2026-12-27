@@ -19,7 +19,7 @@ use reqwest::header::{ACCEPT, LOCATION};
 use url::Url;
 use util::{AppError, AppResult};
 
-use builtin_tools::{RedirectHop, WebFetchOutput, WebFetcher};
+use tools::builtin::{RedirectHop, WebFetchOutput, WebFetcher};
 
 /// 出口 UA：浏览器形态（真机回归：UA 嗅探 WAF 对自报 UA 降级出空壳——百度对
 /// "adk-agent-WebFetch/0.1" 回 227 字节 JS 降级页，浏览器 UA 回完整 17KB 页面；
@@ -292,7 +292,7 @@ struct ProcessInput<'a> {
     redirects: Vec<RedirectHop>,
 }
 
-/// web_fetch 桥：[`builtin_tools::WebFetcher`] 的服务端实现。
+/// web_fetch 桥：[`tools::builtin::WebFetcher`] 的服务端实现。
 pub struct WebFetchBridge {
     resolver: Arc<llm::ModelResolver>,
     client: reqwest::Client,

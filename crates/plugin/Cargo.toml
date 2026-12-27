@@ -18,10 +18,9 @@ sha2.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 util.workspace = true
-util-id.workspace = true
 wire.workspace = true
 skill.workspace = true
-mcp-admin.workspace = true
+mcp = { workspace = true, features = ["admin", "sqlite"] }
 archive-install.workspace = true
 adk-skill.workspace = true
 bus.workspace = true
@@ -33,10 +32,10 @@ tracing.workspace = true
 config.workspace = true
 zip.workspace = true
 async-trait.workspace = true
-util-crypto.workspace = true
+util = { workspace = true, features = ["crypto"] }
+kv-core.workspace = true              # 测试总线（原 kv-memory dev-dep，期 2 并入 kv-core/memory）
 db-migration.workspace = true
 adk-core.workspace = true
-kv-memory.workspace = true
 db-entities = { workspace = true, features = ["test-support"] }
 
 [lints]

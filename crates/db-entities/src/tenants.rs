@@ -18,7 +18,7 @@ pub struct Model {
     #[sea_orm(nullable)]
     pub created_by: Option<Uuid>,
     /// 1 启用 / 0 停用（批③ QA 收口终态语义：停用租户在判定层整体出界——
-    /// 成员读/写/登录显式拒绝，authz::tenant_is_alive 单一事实源）
+    /// 成员读/写/登录显式拒绝，auth::authz::tenant_is_alive 单一事实源）
     pub status: i16,
     pub created_at: DateTimeUtc,
 }

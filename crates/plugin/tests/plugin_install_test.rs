@@ -10,7 +10,7 @@ use util::{AppError, ErrorCode};
 use uuid::Uuid;
 
 struct FixedKey;
-impl util_crypto::KeyProvider for FixedKey {
+impl util::crypto::KeyProvider for FixedKey {
     fn master_key(&self) -> util::AppResult<[u8; 32]> {
         Ok([7u8; 32])
     }
@@ -58,7 +58,7 @@ fn md(name: &str, body: &str) -> String {
 struct Env {
     db: db_core::Database,
     skill_admin: Arc<SkillAdminService>,
-    mcp_admin: Arc<mcp_admin::McpAdminService>,
+    mcp_admin: Arc<::mcp::admin::McpAdminService>,
     plugin_svc: PluginService,
     _root: tempfile::TempDir,
     mat_root: std::path::PathBuf,
@@ -93,9 +93,9 @@ async fn setup() -> Env {
         mat_root.clone(),
         None,
     ));
-    let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64)));
-    let key: Arc<dyn util_crypto::KeyProvider> = Arc::new(FixedKey);
-    let mcp_admin = Arc::new(mcp_admin::McpAdminService::new(
+    let bus = bus::EventBus::new(Arc::new(kv_core::memory::MemoryPubSub::new(64)));
+    let key: Arc<dyn util::crypto::KeyProvider> = Arc::new(FixedKey);
+    let mcp_admin = Arc::new(::mcp::admin::McpAdminService::new(
         db.clone(),
         None,
         bus.clone(),

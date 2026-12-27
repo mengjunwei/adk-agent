@@ -10,7 +10,13 @@ license.workspace = true
 workspace = true
 
 [features]
-default = []
+# memory 后端（原 kv-memory，item 160 期 2 并入）默认开：solo/测试面不变
+# （kv-memory 原本就在默认编译面，moka 随 memory 模块进图）
+default = ["memory"]
+memory = ["dep:moka", "dep:tokio"]
+# redis 后端（原 kv-redis crate，item 160 期 5 并入）：不进 default——solo 编译面
+# 零变化（redis-rs 不入图）；server-core cluster feature 经 kv-core/redis 开启
+redis = ["dep:redis", "dep:futures", "dep:tokio", "dep:tracing", "dep:serde", "dep:uuid"]
 test-support = []
 
 [dependencies]
@@ -18,6 +24,15 @@ util.workspace = true
 bytes.workspace = true
 async-trait.workspace = true
 tokio-stream.workspace = true
+# memory 后端门控依赖（原 kv-memory；默认随 feature 编译）
+moka = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+# redis 后端门控依赖（原 kv-redis；随 feature "redis" 编译）
+redis = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio.workspace = true

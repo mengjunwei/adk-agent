@@ -15,7 +15,7 @@ use crate::routes::db_err;
 use crate::state::AppState;
 
 /// mcp feature 关闭时域服务类型不存在，恒 None（端点全量 404）。
-fn svc(state: &AppState) -> Option<std::sync::Arc<mcp_admin::McpAdminService>> {
+fn svc(state: &AppState) -> Option<std::sync::Arc<mcp::admin::McpAdminService>> {
     #[cfg(feature = "mcp")]
     {
         state.mcp.clone()
@@ -66,13 +66,16 @@ pub async fn list_aggregate(
     let Some(_svc) = svc(&state) else {
         return error_response(util::AppError::NotFound, &new_trace_id());
     };
-    let (member_teams, manage_teams) =
-        match crate::context::member_and_manage_teams(&state, p.user_id, authz::perms::MCP_MANAGE)
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => return error_response(e, &new_trace_id()),
-        };
+    let (member_teams, manage_teams) = match crate::context::member_and_manage_teams(
+        &state,
+        p.user_id,
+        auth::authz::perms::MCP_MANAGE,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
     let mut items = Vec::new();
     for team in member_teams {
         let tenant = db_entities::teams::Entity::find_by_id(team)
@@ -102,7 +105,7 @@ pub async fn list_aggregate(
             if !visible {
                 continue;
             }
-            items.push(mcp_admin::to_dto(m));
+            items.push(mcp::admin::to_dto(m));
             if let Some(cap) = q.limit
                 && items.len() >= cap as usize
             {
@@ -115,7 +118,7 @@ pub async fn list_aggregate(
 
 pub async fn list(State(state): State<AppState>, ctx: TeamCtx) -> Response {
     // §5.2：列表与单查 `*:read`（私有行再经 §4.1 行级面过滤）
-    if let Err(resp) = ctx.require(authz::perms::MCP_READ) {
+    if let Err(resp) = ctx.require(auth::authz::perms::MCP_READ) {
         return resp;
     }
     let Some(svc) = svc(&state) else {
@@ -165,7 +168,7 @@ pub async fn create(
     ctx: TeamCtx,
     axum::Json(body): axum::Json<McpBody>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::MCP_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::MCP_MANAGE) {
         return resp;
     }
     let Some(svc) = svc(&state) else {
@@ -179,7 +182,7 @@ pub async fn create(
             &new_trace_id(),
         );
     }
-    let input = mcp_admin::McpServerInput {
+    let input = mcp::admin::McpServerInput {
         slug: body.slug,
         display_name,
         transport: body.transport,
@@ -240,7 +243,7 @@ pub async fn patch(
     let Some(svc) = svc(&state) else {
         return error_response(util::AppError::NotFound, &new_trace_id());
     };
-    let patch = mcp_admin::McpServerPatch {
+    let patch = mcp::admin::McpServerPatch {
         display_name: body.display_name,
         command: body.command,
         args: body.args,
@@ -288,7 +291,7 @@ pub async fn probe(
     ctx: TeamCtx,
     Path((_team_id, id)): Path<(Uuid, Uuid)>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::MCP_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::MCP_MANAGE) {
         return resp;
     }
     let Some(svc) = svc(&state) else {

@@ -73,7 +73,7 @@ impl NativeModelProvider for FixedModelProvider {
 }
 
 struct KProvider;
-impl util_crypto::KeyProvider for KProvider {
+impl util::crypto::KeyProvider for KProvider {
     fn master_key(&self) -> util::AppResult<[u8; 32]> {
         Ok([7u8; 32])
     }
@@ -90,8 +90,10 @@ fn deps_for(
         bucket: String::new(),
         ..Default::default()
     };
-    let s1 = storage::ObjectStorage::new(&storage_cfg).unwrap_or_else(|e| panic!("s1: {e}"));
-    let s2 = storage::ObjectStorage::new(&storage_cfg).unwrap_or_else(|e| panic!("s2: {e}"));
+    let s1 =
+        transcript::storage::ObjectStorage::new(&storage_cfg).unwrap_or_else(|e| panic!("s1: {e}"));
+    let s2 =
+        transcript::storage::ObjectStorage::new(&storage_cfg).unwrap_or_else(|e| panic!("s2: {e}"));
     let source = llm::DbModelSource::new(db.clone(), Arc::new(KProvider));
     Arc::new(AgentDeps {
         transcript: Arc::new(transcript::TranscriptStore::new(db.clone(), s1)),
@@ -107,7 +109,7 @@ fn deps_for(
         )),
         governor: Arc::new(tools::OutputGovernor::new(
             2048,
-            util_redact::Redactor::new(),
+            util::redact::Redactor::new(),
         )),
         approvals: None,
         lease_store: Some(Arc::new(adk_core::InMemoryLeaseStore::new())),

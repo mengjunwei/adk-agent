@@ -56,7 +56,7 @@ async fn setup() -> (
     .unwrap_or_else(|e| panic!("插供应商失败: {e}"));
     // TranscriptStore 非 Clone：服务与测试断言各持一个实例（local 后端空 endpoint 同根目录）
     let objects = || {
-        storage::ObjectStorage::new(&config::StorageSection::default())
+        transcript::storage::ObjectStorage::new(&config::StorageSection::default())
             .unwrap_or_else(|e| panic!("存储初始化失败: {e}"))
     };
     let ts = transcript::TranscriptStore::new(db.clone(), objects());

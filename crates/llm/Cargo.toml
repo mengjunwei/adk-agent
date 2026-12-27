@@ -20,8 +20,7 @@ adk-model.workspace = true
 reqwest.workspace = true           # Anthropic 兼容网关 Bearer 双头注入（request_adapter）
 db-core.workspace = true
 db-entities.workspace = true
-util.workspace = true
-util-crypto.workspace = true
+util = { workspace = true, features = ["crypto"] }
 sea-orm.workspace = true
 async-trait.workspace = true
 serde.workspace = true

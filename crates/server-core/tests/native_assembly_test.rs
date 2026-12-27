@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 struct Kp;
-impl util_crypto::KeyProvider for Kp {
+impl util::crypto::KeyProvider for Kp {
     fn master_key(&self) -> util::AppResult<[u8; 32]> {
         Ok([7u8; 32])
     }
@@ -23,8 +23,8 @@ async fn test_deps(db: db_core::Database, dir: &std::path::Path) -> Arc<AgentDep
         bucket: String::new(),
         ..Default::default()
     };
-    let s1 = storage::ObjectStorage::new(&scfg).unwrap_or_else(|e| panic!("s1: {e}"));
-    let s2 = storage::ObjectStorage::new(&scfg).unwrap_or_else(|e| panic!("s2: {e}"));
+    let s1 = transcript::storage::ObjectStorage::new(&scfg).unwrap_or_else(|e| panic!("s1: {e}"));
+    let s2 = transcript::storage::ObjectStorage::new(&scfg).unwrap_or_else(|e| panic!("s2: {e}"));
     let source = llm::DbModelSource::new(db.clone(), Arc::new(Kp));
     Arc::new(AgentDeps {
         db: db.clone(),
@@ -40,7 +40,7 @@ async fn test_deps(db: db_core::Database, dir: &std::path::Path) -> Arc<AgentDep
         )),
         governor: Arc::new(tools::OutputGovernor::new(
             2048,
-            util_redact::Redactor::new(),
+            util::redact::Redactor::new(),
         )),
         approvals: None,
         lease_store: Some(Arc::new(adk_core::InMemoryLeaseStore::new())),
@@ -106,7 +106,7 @@ async fn native_kernel_assembly_runs_worker_and_stops_on_shutdown_token() {
     .await
     .unwrap_or_else(|e| panic!("team: {e}"));
     let provider_id = Uuid::now_v7();
-    let sealed = util_crypto::envelope::seal(
+    let sealed = util::crypto::envelope::seal(
         &[7u8; 32],
         b"sk-test",
         &llm::api_key_aad(tenant, provider_id),
@@ -147,7 +147,7 @@ async fn native_kernel_assembly_runs_worker_and_stops_on_shutdown_token() {
             db.clone(),
             transcript::TranscriptStore::new(
                 db.clone(),
-                storage::ObjectStorage::new(&config::StorageSection {
+                transcript::storage::ObjectStorage::new(&config::StorageSection {
                     backend: "local".into(),
                     endpoint: dir.join("obj").display().to_string(),
                     bucket: String::new(),
@@ -189,7 +189,7 @@ async fn native_kernel_assembly_runs_worker_and_stops_on_shutdown_token() {
     ));
     llm::test_support::install_default(mock);
     let deps = test_deps(db.clone(), &dir).await;
-    let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(1024)));
+    let bus = bus::EventBus::new(Arc::new(kv_core::memory::MemoryPubSub::new(1024)));
     // 默认装配测试：**零显式配置**——P5 起无开关（native 是唯一执行路径），
     // `AppConfig::default()` 直接装配即产出 worker + gate。
     let cfg = config::AppConfig::default();

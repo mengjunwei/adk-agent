@@ -15,6 +15,10 @@ default = ["sqlite"]
 sqlite = ["db-core/sqlite", "db-entities/sqlite"]
 mysql = ["db-core/mysql", "db-entities/mysql"]
 postgres = ["db-core/postgres", "db-entities/postgres"]
+# sandbox 模块（原 sandbox crate，item 160 期 4 并入）门控：默认关——adk-sandbox
+# 执行层随 feature 编译；server-core 同名 feature 透传开启（sandbox-linux/windows/
+# macos 转发开关语义不变）
+sandbox = ["dep:adk-sandbox"]
 
 [dependencies]
 tracing.workspace = true
@@ -31,9 +35,12 @@ uuid.workspace = true
 sea-orm.workspace = true
 chrono.workspace = true           # AdkSlot.requested_at 时点 / adjudicate 生效窗口比较
 tokio.workspace = true
+# sandbox 模块门控依赖（原 sandbox crate；默认不编译）
+adk-sandbox = { workspace = true, optional = true }
 
 [dev-dependencies]
 config.workspace = true
+tempfile.workspace = true             # executor 集成测试的 cwd 临时目录（原 sandbox dev-dep）
 db-migration.workspace = true
 chrono.workspace = true
 tokio.workspace = true

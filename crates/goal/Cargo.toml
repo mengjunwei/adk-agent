@@ -17,7 +17,6 @@ postgres = ["adk-session/postgres"]
 [dependencies]
 db-core.workspace = true
 util.workspace = true
-util-id.workspace = true
 wire.workspace = true
 sea-orm.workspace = true
 chrono.workspace = true
@@ -54,10 +53,5 @@ adk-model.workspace = true
 # Task 3 真路由端到端：决定面双视图（ApprovalGateImpl 生产同构单实例）+
 # ask_user 平台工具（窄 store 注入 + resume 文本注入消费）
 approval.workspace = true
-builtin-tools.workspace = true
 # lifecycle 测试（Task 7）：DbSessionService 装配（真实持久会话路径）
-storage.workspace = true
 transcript.workspace = true
-# 登记项 7（scheduler 消费侧端到端）：SchedulerDriver 驱动 due → enqueue
-# （中性 "tasks" 队列）→ worker claim 全链断言
-scheduler.workspace = true

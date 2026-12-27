@@ -112,7 +112,7 @@ fn schedule_json(s: &adk_core::Schedule, team_id: Option<Uuid>) -> serde_json::V
 }
 
 pub async fn list(State(state): State<AppState>, ctx: TenantCtx) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::SCHEDULER_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::SCHEDULER_MANAGE) {
         return resp;
     }
     let Some(store) = state.schedules.clone() else {
@@ -144,7 +144,7 @@ pub async fn get_one(
     ctx: TenantCtx,
     Path((_tenant_id, id)): Path<(Uuid, String)>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::SCHEDULER_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::SCHEDULER_MANAGE) {
         return resp;
     }
     let Some(store) = state.schedules.clone() else {
@@ -254,7 +254,7 @@ pub async fn upsert(
     ctx: TenantCtx,
     body: Option<axum::Json<ScheduleBody>>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::SCHEDULER_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::SCHEDULER_MANAGE) {
         return resp;
     }
     let Some(store) = state.schedules.clone() else {
@@ -295,7 +295,7 @@ pub async fn set_paused(
     Path((_tenant_id, id)): Path<(Uuid, String)>,
     body: axum::Json<PausedBody>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::SCHEDULER_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::SCHEDULER_MANAGE) {
         return resp;
     }
     let Some(store) = state.schedules.clone() else {
@@ -320,7 +320,7 @@ pub async fn delete(
     ctx: TenantCtx,
     Path((_tenant_id, id)): Path<(Uuid, String)>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::SCHEDULER_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::SCHEDULER_MANAGE) {
         return resp;
     }
     let Some(store) = state.schedules.clone() else {

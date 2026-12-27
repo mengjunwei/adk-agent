@@ -54,7 +54,9 @@ pub async fn list_aggregate(
     let mut manage_any_teams = Vec::new();
     for team in &team_ids {
         if let Ok(Some(access)) = state.authz.team_access(p.user_id, *team).await
-            && access.perms.contains(authz::perms::SESSION_MANAGE_ANY)
+            && access
+                .perms
+                .contains(auth::authz::perms::SESSION_MANAGE_ANY)
         {
             manage_any_teams.push(*team);
         }
@@ -136,7 +138,7 @@ pub async fn list_aggregate(
     ok_json(wire::dto::Page { items, next_cursor })
 }
 
-/// QA 补漏 D-1：授权臂会话 id 集按父租户终态过滤（[`authz::tenant_is_alive`]
+/// QA 补漏 D-1：授权臂会话 id 集按父租户终态过滤（[`auth::authz::tenant_is_alive`]
 /// 单一事实源）——死租户的 grant 直达行不进聚合可见臂。
 async fn alive_granted_session_ids(
     state: &AppState,
@@ -158,7 +160,7 @@ async fn alive_granted_session_ids(
         .map_err(db_err)?;
     let alive: Vec<Uuid> = tenants
         .into_iter()
-        .filter(authz::tenant_is_alive)
+        .filter(auth::authz::tenant_is_alive)
         .map(|t| t.id)
         .collect();
     Ok(sess_rows
@@ -179,7 +181,7 @@ pub async fn list(
     // 与上传；成员侧列表无 403 分支，非成员/不存在/已归档一律 404 防探测。
     // mine_only=true 恒严格本人。
     let mine_only = q.mine_only.unwrap_or(false);
-    let manage_any = !mine_only && ctx.perms.contains(authz::perms::SESSION_MANAGE_ANY);
+    let manage_any = !mine_only && ctx.perms.contains(auth::authz::perms::SESSION_MANAGE_ANY);
     let (owner, grant_ids) = if manage_any {
         (None, Vec::new())
     } else {
@@ -316,7 +318,7 @@ pub async fn create(
     ctx: crate::context::TeamCtx,
     axum::Json(body): axum::Json<SessionCreateBody>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::SESSION_CREATE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::SESSION_CREATE) {
         return resp;
     }
     let model_id = body
@@ -618,7 +620,7 @@ fn kind_name(kind: i16) -> String {
 ///（属主/admin/editor/viewer/manage_any）。
 pub(crate) async fn ensure_access(
     state: &AppState,
-    p: &authn::AuthPrincipal,
+    p: &auth::authn::AuthPrincipal,
     session_id: Uuid,
 ) -> util::AppResult<()> {
     let ctx = load_session_ctx(state, p, session_id).await?;

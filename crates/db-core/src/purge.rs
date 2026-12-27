@@ -2,8 +2,8 @@
 //! 清理回调（A2）。
 //!
 //! 背景：`session::SessionService::purge` 走 `SessionPurgeListener`（单会话）已接入
-//! native 派生行清理；但 `authz::TenantTeamService::delete_tenant` 与
-//! `authn::AuthService::delete_account` 是**批删**路径（raw SQL 批量 `DELETE FROM
+//! native 派生行清理；但 `auth::authz::TenantTeamService::delete_tenant` 与
+//! `auth::authn::AuthService::delete_account` 是**批删**路径（raw SQL 批量 `DELETE FROM
 //! sessions`），绕过 `purge`，不触发 `SessionPurgeListener` → native 侧
 //! `adk_native_steer_inbox` / 框架 `adk_approval_pending`/`adk_approval_decisions` /
 //! `adk_native_terminal_marks` 会留孤儿行。

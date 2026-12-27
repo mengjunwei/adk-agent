@@ -28,7 +28,7 @@ async fn assert_purge_cascades(db: db_core::Database) {
     let ts = || {
         transcript::TranscriptStore::new(
             db.clone(),
-            storage::ObjectStorage::new(&config::StorageSection::default())
+            transcript::storage::ObjectStorage::new(&config::StorageSection::default())
                 .unwrap_or_else(|e| panic!("存储初始化失败: {e}")),
         )
     };

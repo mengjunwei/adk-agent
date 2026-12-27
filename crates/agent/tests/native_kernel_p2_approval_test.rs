@@ -942,7 +942,7 @@ fn function_response_texts(req: &adk_core::LlmRequest) -> String {
 }
 
 fn ask_user_registry(gate: &Arc<approval::ApprovalGateImpl>) -> Arc<dyn adk_core::Toolset> {
-    build_registry(vec![builtin_tools::ask_user_tool(Some(
+    build_registry(vec![tools::builtin::ask_user_tool(Some(
         gate.clone() as Arc<dyn tools::ApprovalStore>
     ))])
 }

@@ -10,7 +10,16 @@ license.workspace = true
 workspace = true
 
 [features]
+# admin 模块（原 mcp-admin crate，item 160 期 4 并入）门控：默认关——管理面
+# （mcp_servers CRUD/加密/失效广播）随消费方 feature 显式开启（server-core 的
+# mcp feature、admin-cli/plugin 显式 features）。db 后端经 sqlite/mysql/postgres
+# 转发（原 mcp-admin default=["sqlite"] 由消费方与 admin 一并显式开）。
 default = []
+admin = ["dep:db-core", "dep:db-entities", "dep:sea-orm", "dep:bus", "dep:wire",
+    "dep:uuid", "dep:chrono", "util/crypto"]
+sqlite = ["db-core/sqlite", "db-entities/sqlite"]
+mysql = ["db-core/mysql", "db-entities/mysql"]
+postgres = ["db-core/postgres", "db-entities/postgres"]
 test-support = []
 
 [dependencies]
@@ -23,6 +32,20 @@ serde_json.workspace = true
 serde.workspace = true
 async-trait.workspace = true
 dashmap.workspace = true
+# admin 模块门控依赖（原 mcp-admin；随 feature "admin" 编译）
+db-core = { workspace = true, optional = true }
+db-entities = { workspace = true, optional = true }
+sea-orm = { workspace = true, optional = true }
+bus = { workspace = true, optional = true }
+wire = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
 
 [dev-dependencies]
 async-trait.workspace = true
+# admin 模块测试（原 mcp-admin dev-deps，item 160 期 4 随迁）
+db-entities = { workspace = true, features = ["test-support"] } # 集成测试夹具（db_entities::fixtures）
+config.workspace = true
+db-migration.workspace = true
+kv-core.workspace = true
+chrono.workspace = true

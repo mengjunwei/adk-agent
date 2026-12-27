@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tools::{
     OutputGovernor, ToolResultStore, ToolResultsToolset, atomic_write, atomic_write_async,
 };
-use util_redact::Redactor;
+use util::redact::Redactor;
 
 struct StubCtx {
     content: adk_core::Content,

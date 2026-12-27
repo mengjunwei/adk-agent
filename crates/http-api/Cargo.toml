@@ -12,7 +12,7 @@ workspace = true
 [features]
 # agent/auth/approval 恒开（设计 §1.3）：无开关即恒编译，不设 feature
 default = ["mcp", "attachments"]
-mcp = ["dep:mcp-admin"]
+mcp = ["dep:mcp", "mcp/admin", "mcp/sqlite"]
 attachments = []
 # skill 管理面（二期 skill P2 Task 4：五端点 + state.skill 挂点）。**不进 default**
 # ——server-core 消费 http-api default 时 Inner 无本字段（禁触面零改动可编译）；
@@ -23,35 +23,31 @@ skill = ["dep:skill"]
 # 审计协议面（trait）恒在本 crate；audit crate 实现由 server-core 装配直填
 # Inner.audit/audit_query（Task 13 ledger ⑤：inventory 注册链为死路，已移除）
 # OIDC 接口预留：联动 authn/oidc（OidcProvider trait 所在模块本身被门控）
-oidc = ["authn/oidc"]
-# 测试支撑（minimal_state 夹具）；db-migration/kv-memory 仅夹具需要，optional 挂载
-test-support = ["dep:db-migration", "dep:kv-memory"]
+oidc = ["auth/oidc"]
+# 测试支撑（minimal_state 夹具）；db-migration 仅夹具需要，optional 挂载（kv 后端随 kv-core memory 默认面）
+test-support = ["dep:db-migration"]
 # 集群执行面会话门（routing.rs）编译门控；P5 起零外部依赖（cluster/consensus crate
 # 均已退役）——由 server-core 的同名 feature 透传开启
 cluster = []
 
 [dependencies]
-util.workspace = true
-util-crypto.workspace = true
+util = { workspace = true, features = ["crypto"] }
 config.workspace = true
 db-core.workspace = true
 db-entities.workspace = true
 db-migration = { workspace = true, optional = true }
+mcp = { workspace = true, optional = true }   # MCP 管理面（feature "mcp" 挂载，原 mcp-admin optional，期 4 并入 mcp）
 transcript.workspace = true
-storage.workspace = true
 kv-core.workspace = true
-kv-memory = { workspace = true, optional = true }
 bus.workspace = true
 wire.workspace = true
 plugin.workspace = true
-authn.workspace = true
-authz.workspace = true
+auth.workspace = true                  # 认证+组织权限（原 authn/authz，期 7 并入 auth::authn/authz）
 session.workspace = true
 agent.workspace = true            # 契约 A/B（AgentService/RunInput/EventSink/SessionLease，Task 11 装配）
 llm = { workspace = true, features = ["test-support"] } # 契约 E（ModelResolver；test-support 供 MockLlm，Task 11）
 session-store.workspace = true    # 契约 G（DbSessionService——AgentDeps.sessions 装配，Task 11）
-attachments.workspace = true      # AttachmentInput/Normalizer（RunInput.attachments，Task 11）
-util-redact.workspace = true      # OutputGovernor::new(max_chars, Redactor)（Task 11）
+attachments = { workspace = true, features = ["artifact"] } # AttachmentInput/Normalizer + 出站产物管理面（原 artifact crate，期 6 并入 attachments/artifact）
 adk-core.workspace = true         # Arc<dyn Toolset> 等 adk 类型具名（AgentDeps 字段，Task 11）
 async-trait.workspace = true      # BusSink impl agent::EventSink（Task 11）
 tools.workspace = true            # ApprovalDecision/ApprovalStore/ToolRegistry（AgentDeps.approvals，Task 11）
@@ -61,8 +57,6 @@ subagent.workspace = true         # 子代理 REST 回读（Task 5：LaunchStore
 board.workspace = true            # envelope clip_preview（SubagentSnapshot 预览截断——映射函数单一源）
 tokio-stream.workspace = true     # ReceiverStream（bus 订阅 → SSE 帧流，Task 11）
 tracing.workspace = true          # run 后台任务失败告警（Task 11）
-artifact.workspace = true
-mcp-admin = { workspace = true, optional = true }
 skill = { workspace = true, optional = true } # skill 管理面（feature "skill"，Task 4）
 serde.workspace = true
 serde_json.workspace = true
@@ -89,7 +83,6 @@ http-api = { path = ".", features = ["test-support", "skill"] }
 goal.workspace = true
 adk-session.workspace = true
 # 审批恢复链 e2e（approval resume）：ask_user 工具注入 mock agent（工具内挂起形态）
-builtin-tools.workspace = true
 # test_sqlite 夹具仅测试期编译（db-core/cluster 同款惯例）
 db-core = { workspace = true, features = ["test-support"] }
 # 测试内 uuid::Uuid::new_v4 需要 v4 feature（workspace 根声明仅含 v7）

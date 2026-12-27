@@ -82,18 +82,18 @@ fn clone_inner_for_node(
 /// 返回 `(node_a, node_b, tenant, team, tester_user_id)`。
 pub async fn minimal_pair_on_shared_bus() -> (AppState, AppState, Uuid, Uuid, Uuid) {
     let (inner_a, tenant, team, tester) = minimal_inner().await;
-    let broker = Arc::new(kv_memory::MemoryPubSub::new(4096)) as Arc<dyn kv_core::PubSub>;
+    let broker = Arc::new(kv_core::memory::MemoryPubSub::new(4096)) as Arc<dyn kv_core::PubSub>;
     let bus_a = bus::EventBus::new(broker.clone());
     let bus_b = bus::EventBus::new(broker);
     let inner_a2 = clone_inner_for_node(
         &inner_a,
         bus_a,
-        Arc::new(kv_memory::MemoryCache::<String, String>::new(1024)),
+        Arc::new(kv_core::memory::MemoryCache::<String, String>::new(1024)),
     );
     let inner_b2 = clone_inner_for_node(
         &inner_a,
         bus_b,
-        Arc::new(kv_memory::MemoryCache::<String, String>::new(1024)),
+        Arc::new(kv_core::memory::MemoryCache::<String, String>::new(1024)),
     );
     (
         AppState::from_inner(inner_a2),
@@ -153,7 +153,7 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
         id: sea_orm::Set(tester),
         username: sea_orm::Set(Some("tester".into())),
         password_hash: sea_orm::Set(
-            util_crypto::password::hash_password("pw123456").unwrap_or_default(),
+            util::crypto::password::hash_password("pw123456").unwrap_or_default(),
         ),
         display_name: sea_orm::Set("Tester".into()),
         is_platform_admin: sea_orm::Set(true),
@@ -178,19 +178,22 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
     .await
     .unwrap_or_else(|e| panic!("插入默认团队失败: {e}"));
 
-    // ObjectStorage/TranscriptStore 不可 Clone 的旧结论已失效（storage::ObjectStorage
+    // ObjectStorage/TranscriptStore 不可 Clone 的旧结论已失效（transcript::storage::ObjectStorage
     // derive(Clone)）：各消费方独立装配保留（local 后端同根目录，语义等价）
-    let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64)));
-    let auth = Arc::new(authn::AuthService::new(
+    let bus = bus::EventBus::new(Arc::new(kv_core::memory::MemoryPubSub::new(64)));
+    let auth = Arc::new(auth::authn::AuthService::new(
         db.clone(),
-        util_crypto::jwt::JwtIssuer::new(&[3u8; 32]),
+        util::crypto::jwt::JwtIssuer::new(&[3u8; 32]),
     ));
-    let authz = Arc::new(authz::GrantsBook::new(
+    let authz = Arc::new(auth::authz::GrantsBook::new(
         db.clone(),
-        Arc::new(kv_memory::MemoryCache::<String, String>::new(1024)),
+        Arc::new(kv_core::memory::MemoryCache::<String, String>::new(1024)),
     ));
     // 组织管理服务（过渡期路由解析默认团队、管理面写入经此）——夹具期即用。
-    let tenant_team = Arc::new(::authz::TenantTeamService::new(db.clone(), authz.clone()));
+    let tenant_team = Arc::new(::auth::authz::TenantTeamService::new(
+        db.clone(),
+        authz.clone(),
+    ));
     // 内置角色 + perm_items 播种（ensure_tenant_roles 内含 seed_perm_items）。
     tenant_team
         .ensure_tenant_roles(tenant)
@@ -223,7 +226,7 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
     // 固定主密钥测试桩（mcp-admin 测试同款先例）：不直接用 EnvKeyProvider+环境变量——
     // 测试进程并行 case 间 set_var 竞态且 CI 环境未必注入 ADK_MASTER_KEY；Task 12 起
     // provider/api_key 加密入库路径（seal/open）依赖 master_key 必须稳定可用。
-    let key: Arc<dyn util_crypto::KeyProvider> = Arc::new(FixedKey);
+    let key: Arc<dyn util::crypto::KeyProvider> = Arc::new(FixedKey);
     // db/bus/key 挂点共享：approval/artifacts/mcp 装配与 Inner 同库同总线同密钥
     let db_for_approval = db.clone();
     let bus_for_mcp = bus.clone();
@@ -238,7 +241,7 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
     // perm_items 播种已由上方 ensure_tenant_roles 覆盖（内置角色 + 全量码）。
 
     #[cfg(feature = "mcp")]
-    let mcp_admin_svc = Arc::new(mcp_admin::McpAdminService::new(
+    let mcp_admin_svc = Arc::new(mcp::admin::McpAdminService::new(
         db_for_approval.clone(),
         None,
         bus_for_mcp.clone(),
@@ -285,7 +288,7 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
     let mut inner = Inner {
         cfg,
         db,
-        cache: Arc::new(kv_memory::MemoryCache::<String, String>::new(1024)),
+        cache: Arc::new(kv_core::memory::MemoryCache::<String, String>::new(1024)),
         bus,
         plugin: Some(plugin_svc),
         auth,
@@ -307,7 +310,7 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
         // 影响 server-core 装配段，挂点表达"本节点是否已装配"与 mcp 同款）
         skill: Some(skill_admin_svc.clone()),
         #[cfg(feature = "attachments")]
-        artifacts: Some(Arc::new(artifact::ArtifactService::new(
+        artifacts: Some(Arc::new(attachments::artifact::ArtifactService::new(
             mk_storage(),
             db_for_approval.clone(),
         ))),
@@ -342,7 +345,7 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
 /// 固定主密钥测试桩（字节 "01"/"02" 交错；mcp-admin 测试 FixedKey 同款）。
 struct FixedKey;
 
-impl util_crypto::KeyProvider for FixedKey {
+impl util::crypto::KeyProvider for FixedKey {
     fn master_key(&self) -> util::AppResult<[u8; 32]> {
         let mut k = [0u8; 32];
         for (i, b) in k.iter_mut().enumerate() {
@@ -352,8 +355,8 @@ impl util_crypto::KeyProvider for FixedKey {
     }
 }
 
-fn mk_storage() -> storage::ObjectStorage {
-    storage::ObjectStorage::new(&config::StorageSection::default())
+fn mk_storage() -> transcript::storage::ObjectStorage {
+    transcript::storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("测试存储装配失败: {e}"))
 }
 
@@ -431,8 +434,8 @@ impl crate::state::AppState {
 
 /// 以夹具同密钥（[3u8; 32]）签 access token——各路由测试的 Bearer 面。
 pub fn sign_access_token(user_id: Uuid) -> String {
-    util_crypto::jwt::JwtIssuer::new(&[3u8; 32])
-        .issue(&util_crypto::jwt::Claims {
+    util::crypto::jwt::JwtIssuer::new(&[3u8; 32])
+        .issue(&util::crypto::jwt::Claims {
             sub: user_id.to_string(),
             exp: chrono::Utc::now().timestamp() + 3600,
             iat: chrono::Utc::now().timestamp(),

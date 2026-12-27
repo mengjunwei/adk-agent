@@ -1,6 +1,6 @@
 //! 输出治理三段管线：压缩（仅折叠连续空行，保留缩进） → 脱敏 → 截断。
 use tools::OutputGovernor;
-use util_redact::Redactor;
+use util::redact::Redactor;
 
 #[test]
 fn truncate_then_redact() {

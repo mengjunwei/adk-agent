@@ -1,6 +1,6 @@
 //! 权限码种子表：协调库白名单（§2.4；cluster 下进独立协调库）。
 //! 权限码经迁移幂等播种（组织与权限基座 spec §3.1），本表只承载注册结构；
-//! Rust 侧唯一字面源是 `authz::perms::CATALOG`。
+//! Rust 侧唯一字面源是 `auth::authz::perms::CATALOG`。
 use sea_orm::entity::prelude::*;
 
 /// kind 列取值：菜单类（控制入口显隐）。

@@ -12,11 +12,12 @@ workspace = true
 [features]
 default = []
 test-support = []
+# screenshot（原 builtin-tools 同名 feature，默认关——截屏工具随 feature 编译）
+screenshot = ["dep:base64"]
 
 [dependencies]
 adk-core.workspace = true
 util.workspace = true
-util-redact.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -24,8 +25,20 @@ uuid.workspace = true
 chrono.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-schemars.workspace = true
+# 工具参数 schema 用 1.x（workspace 统一 0.8 的例外，原 builtin-tools 口径）：
+# adk-tool FunctionTool::with_parameters_schema 的 JsonSchema trait 边界是 adk-tool 的
+# schemars 1.x，且 1.x derive 展开硬编码 `schemars::` 路径，不能 rename（真机空参数
+# 调用根治，见 builtin/code.rs 参数 schema 段注）；本 crate 0.8 唯一使用点
+# （suggestion::RuleSuggestion derive）随 1.x 等价编译，schema 无消费方零行为差
+schemars = "1"
 ts-rs.workspace = true
+# builtin 模块依赖（原 builtin-tools，item 160 期 3 并入）
+adk-tool.workspace = true
+similar.workspace = true
+glob.workspace = true
+regex.workspace = true
+dashmap.workspace = true
+base64 = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio.workspace = true
@@ -33,5 +46,4 @@ async-trait.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 util.workspace = true
-util-redact.workspace = true
 tempfile.workspace = true

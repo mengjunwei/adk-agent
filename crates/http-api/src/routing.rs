@@ -19,7 +19,7 @@ use uuid::Uuid;
 pub struct ClusterSessionGate {
     /// 鉴权前置：与 handler `Auth` 提取器同源校验（verify_access），
     /// 401 文案同 error_map 统一信封。
-    pub auth: Arc<authn::AuthService>,
+    pub auth: Arc<auth::authn::AuthService>,
     /// 会话存在性前置：读 sessions 行，不存在 404。
     pub db: db_core::Database,
 }

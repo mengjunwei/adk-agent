@@ -20,9 +20,9 @@ use adk_runner::Runner;
 use adk_session::SessionService as _;
 use adk_session::inmemory::InMemorySessionService;
 use adk_session::service::CreateRequest;
-use builtin_tools::{FileLocks, code_tools};
 use futures::StreamExt;
 use llm::test_support::MockLlm;
+use tools::builtin::{FileLocks, code_tools};
 use tools::{AdkConfirmationBridge, ApprovalCtx, ApprovalDecision, ApprovalRequest, ApprovalStore};
 use util::AppResult;
 
@@ -126,7 +126,7 @@ async fn write_file_survives_attended_assembly_with_bridge() {
             Arc::new(FileLocks::new()),
             Arc::new(tools::OutputGovernor::new(
                 64 * 1024,
-                util_redact::Redactor::new(),
+                util::redact::Redactor::new(),
             )),
         ) {
             reg.register(t);

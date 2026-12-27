@@ -8,18 +8,18 @@ pub struct Inner {
     pub db: db_core::Database,
     pub cache: Arc<dyn kv_core::Cache<String, String>>,
     pub bus: bus::EventBus,
-    pub auth: Arc<authn::AuthService>,
-    pub authz: Arc<authz::GrantsBook>,
+    pub auth: Arc<auth::authn::AuthService>,
+    pub authz: Arc<auth::authz::GrantsBook>,
     /// 组织管理服务（租户 / 团队 / 成员 / 角色）：路由解析归属团队、管理面写入经此。
-    pub tenant_team: Arc<authz::TenantTeamService>,
+    pub tenant_team: Arc<auth::authz::TenantTeamService>,
     pub sessions: Arc<session::SessionService>,
     pub transcript: transcript::TranscriptStore,
-    pub key: Arc<dyn util_crypto::KeyProvider>,
+    pub key: Arc<dyn util::crypto::KeyProvider>,
     // 审批域恒开（设计 §1.3）：approve/ask-answer 直调 approval 域（P4 起 legacy
     // `AgentService` 已退役——审批回填不再经 agent 挂点）。
     pub approval: Option<Arc<approval::ApprovalGateImpl>>,
     #[cfg(feature = "mcp")]
-    pub mcp: Option<Arc<mcp_admin::McpAdminService>>,
+    pub mcp: Option<Arc<mcp::admin::McpAdminService>>,
     /// skill 管理面挂点（二期 skill P2 Task 4：server-core 装配直填——装配接线
     /// 在 Task 5；None = 本节点未装配或 kill switch（cfg.skill.enabled=false）关，
     /// 端点统一 404 兜底（§1.3 连带行为矩阵）。enabled 且装配成功才上报
@@ -30,7 +30,7 @@ pub struct Inner {
     /// 非 feature 门控（与 server-core `plugin` 恒依赖一致），内部经 skill_admin/mcp_admin 挂点联动。
     pub plugin: Option<Arc<plugin::PluginService>>,
     #[cfg(feature = "attachments")]
-    pub artifacts: Option<Arc<artifact::ArtifactService>>,
+    pub artifacts: Option<Arc<attachments::artifact::ArtifactService>>,
     /// 工具工作区根目录（后端联动批 4：产物抄送桥的读文件锚——write_file/
     /// edit_file 响应的 path 是工作区相对路径；server-core 装配经
     /// `tool_workspace_root()` 同源直填。None = 未装配产物桥抄送跳过）
@@ -45,11 +45,11 @@ pub struct Inner {
     /// OIDC 实现方挂点（feature "oidc" 保字段编译；server-core 装配**恒 None**
     /// ——注入链未接线，挂点预留。None = 未配置，oidc_provider 恒 None 走未配置臂）
     #[cfg(feature = "oidc")]
-    pub oidc: Option<Arc<dyn authn::oidc::OidcProvider>>,
+    pub oidc: Option<Arc<dyn auth::authn::oidc::OidcProvider>>,
     /// 测试支撑夹具存储（Task 13 从 cfg 字段改恒有 Option：feature unification 下
     /// workspace --all-targets 会让 test-support 泄漏给所有 http-api 消费方——cfg
     /// 字段使 server-core 的 Inner 构造在无该 feature 时编译失败；生产装配恒 None）
-    pub test_storage: Option<storage::ObjectStorage>,
+    pub test_storage: Option<transcript::storage::ObjectStorage>,
     /// goal 无人值守运行时挂点（Task 9：server-core 装配直填；None = goal 未启用
     /// 或装配降级——端点走"未启用"兜底 404。enabled **且装配成功**才上报
     /// wire::CAPABILITY_GOAL 能力位（降级不上报——health 是能力探针，上报未装配
@@ -129,7 +129,7 @@ impl AppState {
 
     /// OIDC 实现方读取（auth 端点回调判定"已配置/未配置"用；feature "oidc" 下存在）。
     #[cfg(feature = "oidc")]
-    pub fn oidc_provider(&self) -> Option<Arc<dyn authn::oidc::OidcProvider>> {
+    pub fn oidc_provider(&self) -> Option<Arc<dyn auth::authn::oidc::OidcProvider>> {
         self.oidc.clone()
     }
 
@@ -173,7 +173,7 @@ impl AppState {
 }
 
 /// Bearer 鉴权提取器：除 login/refresh/health 外全部端点使用（§4.1）。
-pub struct Auth(pub authn::AuthPrincipal);
+pub struct Auth(pub auth::authn::AuthPrincipal);
 
 impl FromRequestParts<AppState> for Auth {
     type Rejection = Response;

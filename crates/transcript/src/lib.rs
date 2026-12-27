@@ -5,6 +5,11 @@
 //! ②前崩溃=DB 无引用、会话不完整但不损坏。
 //! 消费者：agent（运行时事件写入）与 session（回放/级联删除）；
 //! fork 语义归 session，本 crate 只提供前缀寻址读取原语。
+/// storage 模块（原 storage crate，item 160 期 2 并入）：object_store 封装
+/// （local/s3 按 feature 装配、key 规范、两阶段 GC 水位线）——大块外置与事件
+/// 原语本就是设计 §3.4 的契约对，收拢后 crate 内直连。
+pub mod storage;
+
 use chrono::{DateTime, Utc};
 use sea_orm::entity::prelude::*;
 use sea_orm::{

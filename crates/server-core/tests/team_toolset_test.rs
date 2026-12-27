@@ -129,7 +129,7 @@ async fn two_teams_see_only_their_toolsets() {
         .await
         .unwrap_or_else(|e| panic!("团队 B skill 创建失败: {e}"));
 
-    let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64)));
+    let bus = bus::EventBus::new(Arc::new(kv_core::memory::MemoryPubSub::new(64)));
     let source = server_core::TeamToolsetSource::new(
         Arc::new(tools::ToolRegistry::new()) as Arc<dyn adk_core::Toolset>,
         None,
@@ -180,7 +180,7 @@ async fn invalidation_rebuilds_team_toolset() {
     let root = std::env::temp_dir().join(format!("adk-team-ts-inv-{}", Uuid::now_v7().simple()));
     std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("物化根创建失败: {e}"));
     let section = skill_section(&root);
-    let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64)));
+    let bus = bus::EventBus::new(Arc::new(kv_core::memory::MemoryPubSub::new(64)));
     // admin 携同一 bus：create/update 经 publish_toolset_invalidation 广播失效
     //（TeamToolsetSource 订阅消费清缓存——失效链闭环）
     let admin = Arc::new(skill::SkillAdminService::new(

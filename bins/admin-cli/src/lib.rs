@@ -32,11 +32,11 @@ pub struct BootstrapReport {
 }
 
 /// 组织管理服务（CLI 现场构造：判定缓存进程内即弃——CLI 无在线判定）。
-pub fn org_service(db: &db_core::Database) -> authz::TenantTeamService {
-    let cache = std::sync::Arc::new(kv_memory::MemoryCache::<String, String>::new(1024));
-    authz::TenantTeamService::new(
+pub fn org_service(db: &db_core::Database) -> auth::authz::TenantTeamService {
+    let cache = std::sync::Arc::new(kv_core::memory::MemoryCache::<String, String>::new(1024));
+    auth::authz::TenantTeamService::new(
         db.clone(),
-        std::sync::Arc::new(authz::GrantsBook::new(db.clone(), cache)),
+        std::sync::Arc::new(auth::authz::GrantsBook::new(db.clone(), cache)),
     )
 }
 
@@ -69,7 +69,7 @@ pub async fn run_bootstrap(
         if let Some(tid) = tenant_id {
             org.ensure_tenant_roles(tid).await?;
         }
-        authz::perms::seed_perm_items(db.conn()).await?;
+        auth::authz::perms::seed_perm_items(db.conn()).await?;
         return Ok(BootstrapReport {
             tenant_id: tenant_id.unwrap_or_default(),
             admin_user_id: u.id,
@@ -77,14 +77,14 @@ pub async fn run_bootstrap(
         });
     }
     // ① perm_items 种子（幂等；事务外——全局目录与引导原子性解耦）
-    authz::perms::seed_perm_items(db.conn()).await?;
+    auth::authz::perms::seed_perm_items(db.conn()).await?;
     // ② 全新库单事务原子引导：create_account_on（平台管理员）+ init_tenant_on
     //    （default 租户 + 内置角色播种 + 默认团队 + 管理员双级成员，plan Task 4.5）
-    let key: std::sync::Arc<dyn util_crypto::KeyProvider> =
-        std::sync::Arc::new(util_crypto::EnvKeyProvider);
-    let auth = authn::AuthService::new(
+    let key: std::sync::Arc<dyn util::crypto::KeyProvider> =
+        std::sync::Arc::new(util::crypto::EnvKeyProvider);
+    let auth = auth::authn::AuthService::new(
         db.clone(),
-        util_crypto::jwt::JwtIssuer::new(&key.master_key()?),
+        util::crypto::jwt::JwtIssuer::new(&key.master_key()?),
     );
     let txn = db.conn().begin().await.map_err(db_err)?;
     let result = async {
@@ -126,7 +126,7 @@ pub async fn user_add(
     password: &str,
     display: &str,
 ) -> AppResult<Uuid> {
-    let hash = util_crypto::password::hash_password(password)?;
+    let hash = util::crypto::password::hash_password(password)?;
     let id = Uuid::now_v7();
     db_entities::users::ActiveModel {
         id: Set(id),
@@ -148,7 +148,7 @@ pub async fn user_add(
         .list_roles(tenant_id, None)
         .await?
         .into_iter()
-        .find(|r| r.code == authz::perms::TEAM_MEMBER)
+        .find(|r| r.code == auth::authz::perms::TEAM_MEMBER)
         .unwrap_or_else(|| panic!("内置角色 team_member 应已播种"))
         .id;
     org_service(db).add_team_member(team, id, role, id).await?;
@@ -219,7 +219,7 @@ pub async fn user_passwd(db: &db_core::Database, username: &str, password: &str)
         .map_err(db_err)?
         .ok_or(AppError::NotFound)?;
     let mut am = m.into_active_model();
-    am.password_hash = Set(util_crypto::password::hash_password(password)?);
+    am.password_hash = Set(util::crypto::password::hash_password(password)?);
     am.update(db.conn()).await.map_err(db_err)?;
     Ok(())
 }
@@ -279,10 +279,10 @@ pub async fn mcp_import(db: &db_core::Database, team_id: Uuid, path: &str) -> Ap
     if items.is_empty() {
         return Err(AppError::Invalid("导入文件为空".into()));
     }
-    let key: std::sync::Arc<dyn util_crypto::KeyProvider> =
-        std::sync::Arc::new(util_crypto::EnvKeyProvider);
-    let bus = bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64))); // CLI 场景广播无订阅者，仅满足构造
-    let svc = mcp_admin::McpAdminService::new(db.clone(), None, bus, key);
+    let key: std::sync::Arc<dyn util::crypto::KeyProvider> =
+        std::sync::Arc::new(util::crypto::EnvKeyProvider);
+    let bus = bus::EventBus::new(std::sync::Arc::new(kv_core::memory::MemoryPubSub::new(64))); // CLI 场景广播无订阅者，仅满足构造
+    let svc = mcp::admin::McpAdminService::new(db.clone(), None, bus, key);
     // 归属租户的默认团队，属主取团队创建人（CLI 无操作人上下文；`--team` 随
     // 团队参数上线后由调用方指定）
     // team_id/owner 已由团队行反查（--team 参数化）
@@ -292,7 +292,7 @@ pub async fn mcp_import(db: &db_core::Database, team_id: Uuid, path: &str) -> Ap
             tenant_id,
             team_id,
             owner,
-            mcp_admin::McpServerInput {
+            mcp::admin::McpServerInput {
                 slug: item.slug.clone(),
                 // 导入 JSON 未带 display_name 时回退 slug（存量导出文件兼容）
                 display_name: {
@@ -342,8 +342,8 @@ pub async fn key_rotate(
     for m in providers {
         if let Some(enc) = m.api_key_enc.clone() {
             let aad = format!("llm_providers:{}:{}", m.tenant_id, m.id);
-            let plain = util_crypto::envelope::open(old_key, &enc, aad.as_bytes())?;
-            let re = util_crypto::envelope::seal(new_key, &plain, aad.as_bytes())?;
+            let plain = util::crypto::envelope::open(old_key, &enc, aad.as_bytes())?;
+            let re = util::crypto::envelope::seal(new_key, &plain, aad.as_bytes())?;
             let mut am = m.into_active_model();
             am.api_key_enc = Set(Some(re));
             am.update(db.conn()).await.map_err(db_err)?;
@@ -361,8 +361,8 @@ pub async fn key_rotate(
         let headers_enc = m.headers_enc.clone();
         let mut am = m.into_active_model();
         if let Some(enc) = env_enc {
-            let plain = util_crypto::envelope::open(old_key, &enc, aad.as_bytes())?;
-            am.env_enc = Set(Some(util_crypto::envelope::seal(
+            let plain = util::crypto::envelope::open(old_key, &enc, aad.as_bytes())?;
+            am.env_enc = Set(Some(util::crypto::envelope::seal(
                 new_key,
                 &plain,
                 aad.as_bytes(),
@@ -370,8 +370,8 @@ pub async fn key_rotate(
             report.mcp_envs += 1;
         }
         if let Some(enc) = headers_enc {
-            let plain = util_crypto::envelope::open(old_key, &enc, aad.as_bytes())?;
-            am.headers_enc = Set(Some(util_crypto::envelope::seal(
+            let plain = util::crypto::envelope::open(old_key, &enc, aad.as_bytes())?;
+            am.headers_enc = Set(Some(util::crypto::envelope::seal(
                 new_key,
                 &plain,
                 aad.as_bytes(),

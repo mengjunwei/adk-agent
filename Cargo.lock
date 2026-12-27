@@ -361,8 +361,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 name = "admin-cli"
 version = "0.1.0"
 dependencies = [
- "authn",
- "authz",
+ "auth",
  "bus",
  "chrono",
  "clap",
@@ -371,8 +370,8 @@ dependencies = [
  "db-entities",
  "db-migration",
  "hex",
- "kv-memory",
- "mcp-admin",
+ "kv-core",
+ "mcp",
  "reqwest 0.12.28",
  "sea-orm",
  "serde",
@@ -380,7 +379,6 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "util",
- "util-crypto",
  "uuid",
 ]
 
@@ -437,7 +435,6 @@ dependencies = [
  "attachments",
  "base64 0.22.1",
  "board",
- "builtin-tools",
  "bus",
  "chrono",
  "config",
@@ -447,7 +444,6 @@ dependencies = [
  "db-migration",
  "futures",
  "kv-core",
- "kv-memory",
  "llm",
  "sea-orm",
  "serde",
@@ -456,15 +452,12 @@ dependencies = [
  "session-store",
  "sha2 0.10.9",
  "sqlx",
- "storage",
  "tokio",
  "tokio-util",
  "tools",
  "tracing",
  "transcript",
  "util",
- "util-crypto",
- "util-redact",
  "uuid",
  "wire",
 ]
@@ -601,6 +594,7 @@ name = "approval"
 version = "0.1.0"
 dependencies = [
  "adk-core",
+ "adk-sandbox",
  "async-trait",
  "chrono",
  "config",
@@ -610,6 +604,7 @@ dependencies = [
  "sea-orm",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tools",
  "tracing",
@@ -846,31 +841,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "artifact"
-version = "0.1.0"
-dependencies = [
- "adk-artifact",
- "adk-core",
- "async-trait",
- "chrono",
- "config",
- "db-core",
- "db-entities",
- "db-migration",
- "hex",
- "sea-orm",
- "serde_json",
- "sha2 0.10.9",
- "storage",
- "tokio",
- "tracing",
- "transcript",
- "util",
- "uuid",
- "wire",
-]
-
-[[package]]
 name = "async-channel"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1025,14 +995,26 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 name = "attachments"
 version = "0.1.0"
 dependencies = [
+ "adk-artifact",
  "adk-core",
  "async-trait",
+ "chrono",
+ "config",
+ "db-core",
+ "db-entities",
+ "db-migration",
+ "hex",
  "image",
+ "sea-orm",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
+ "tracing",
+ "transcript",
  "util",
  "uuid",
+ "wire",
 ]
 
 [[package]]
@@ -1052,39 +1034,15 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "storage",
  "tokio",
  "tracing",
  "transcript",
  "util",
- "util-redact",
  "uuid",
 ]
 
 [[package]]
-name = "authn"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "config",
- "db-core",
- "db-entities",
- "db-migration",
- "futures",
- "sea-orm",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "tracing",
- "util",
- "util-crypto",
- "uuid",
- "wire",
-]
-
-[[package]]
-name = "authz"
+name = "auth"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -1093,13 +1051,17 @@ dependencies = [
  "db-core",
  "db-entities",
  "db-migration",
+ "futures",
  "kv-core",
- "kv-memory",
  "sea-orm",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tracing",
  "util",
  "uuid",
+ "wire",
 ]
 
 [[package]]
@@ -1400,31 +1362,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "builtin-tools"
-version = "0.1.0"
-dependencies = [
- "adk-core",
- "adk-tool",
- "async-trait",
- "base64 0.22.1",
- "chrono",
- "dashmap",
- "glob",
- "regex",
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "similar",
- "tempfile",
- "tokio",
- "tools",
- "tracing",
- "util",
- "util-redact",
- "uuid",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1438,7 +1375,6 @@ dependencies = [
  "bytes",
  "futures",
  "kv-core",
- "kv-memory",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1685,22 +1621,6 @@ name = "clap_lex"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
-
-[[package]]
-name = "cluster"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "db-core",
- "db-entities",
- "db-migration",
- "sea-orm",
- "serde_json",
- "tokio",
- "tracing",
- "util",
- "uuid",
-]
 
 [[package]]
 name = "cmake"
@@ -3052,24 +2972,20 @@ dependencies = [
  "agent",
  "approval",
  "async-trait",
- "builtin-tools",
  "chrono",
  "config",
  "db-core",
  "db-migration",
  "futures",
- "scheduler",
  "sea-orm",
  "serde_json",
  "session-store",
- "storage",
  "tokio",
  "tokio-util",
  "tools",
  "tracing",
  "transcript",
  "util",
- "util-id",
  "uuid",
  "wire",
 ]
@@ -3293,14 +3209,11 @@ dependencies = [
  "adk-session",
  "agent",
  "approval",
- "artifact",
  "async-trait",
  "attachments",
- "authn",
- "authz",
+ "auth",
  "axum",
  "board",
- "builtin-tools",
  "bus",
  "chrono",
  "config",
@@ -3312,9 +3225,8 @@ dependencies = [
  "goal",
  "http-api",
  "kv-core",
- "kv-memory",
  "llm",
- "mcp-admin",
+ "mcp",
  "plugin",
  "reqwest 0.12.28",
  "sea-orm",
@@ -3324,7 +3236,6 @@ dependencies = [
  "session-store",
  "sha2 0.10.9",
  "skill",
- "storage",
  "subagent",
  "tar",
  "tokio",
@@ -3336,8 +3247,6 @@ dependencies = [
  "tracing",
  "transcript",
  "util",
- "util-crypto",
- "util-redact",
  "uuid",
  "wire",
  "zip",
@@ -4038,40 +3947,15 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
- "tokio",
- "tokio-stream",
- "util",
-]
-
-[[package]]
-name = "kv-memory"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "kv-core",
- "moka",
- "tokio",
- "tokio-stream",
- "util",
-]
-
-[[package]]
-name = "kv-redis"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
  "futures",
- "kv-core",
- "kv-memory",
+ "moka",
  "redis",
  "serde",
  "tokio",
  "tokio-stream",
  "tracing",
  "util",
- "util-id",
+ "uuid",
 ]
 
 [[package]]
@@ -4246,7 +4130,6 @@ dependencies = [
  "tokio",
  "tracing",
  "util",
- "util-crypto",
  "uuid",
 ]
 
@@ -4315,35 +4198,20 @@ dependencies = [
  "adk-core",
  "adk-tool",
  "async-trait",
- "dashmap",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "util",
-]
-
-[[package]]
-name = "mcp-admin"
-version = "0.1.0"
-dependencies = [
- "adk-core",
- "async-trait",
  "bus",
  "chrono",
  "config",
+ "dashmap",
  "db-core",
  "db-entities",
  "db-migration",
- "kv-memory",
- "mcp",
+ "kv-core",
  "sea-orm",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
  "util",
- "util-crypto",
  "uuid",
  "wire",
 ]
@@ -5256,8 +5124,8 @@ dependencies = [
  "db-entities",
  "db-migration",
  "flate2",
- "kv-memory",
- "mcp-admin",
+ "kv-core",
+ "mcp",
  "sea-orm",
  "serde",
  "serde_json",
@@ -5268,8 +5136,6 @@ dependencies = [
  "tokio",
  "tracing",
  "util",
- "util-crypto",
- "util-id",
  "uuid",
  "wire",
  "zip",
@@ -5994,40 +5860,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "sandbox"
-version = "0.1.0"
-dependencies = [
- "adk-sandbox",
- "async-trait",
- "builtin-tools",
- "tempfile",
- "tokio",
- "util",
-]
-
-[[package]]
 name = "schannel"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9cb23c424d8ee841bb4d813677ca237e2a610067d594fec130f87d6093495ab5"
 dependencies = [
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "scheduler"
-version = "0.1.0"
-dependencies = [
- "adk-core",
- "adk-session",
- "chrono",
- "futures",
- "serde_json",
- "tokio",
- "tokio-util",
- "tracing",
- "util",
- "uuid",
 ]
 
 [[package]]
@@ -6567,19 +6405,15 @@ dependencies = [
  "adk-session",
  "agent",
  "approval",
- "artifact",
  "async-trait",
  "attachments",
  "audit",
- "authn",
- "authz",
+ "auth",
  "axum",
  "base64 0.22.1",
  "board",
- "builtin-tools",
  "bus",
  "chrono",
- "cluster",
  "config",
  "db-core",
  "db-entities",
@@ -6588,17 +6422,12 @@ dependencies = [
  "goal",
  "http-api",
  "kv-core",
- "kv-memory",
- "kv-redis",
  "llm",
  "mcp",
- "mcp-admin",
  "moka",
  "plugin",
  "regex",
  "reqwest 0.12.28",
- "sandbox",
- "scheduler",
  "sea-orm",
  "serde",
  "serde_json",
@@ -6606,7 +6435,6 @@ dependencies = [
  "session-store",
  "sha2 0.10.9",
  "skill",
- "storage",
  "subagent",
  "telemetry",
  "tempfile",
@@ -6617,8 +6445,6 @@ dependencies = [
  "transcript",
  "url",
  "util",
- "util-crypto",
- "util-redact",
  "uuid",
  "wire",
 ]
@@ -6644,7 +6470,6 @@ dependencies = [
  "llm",
  "sea-orm",
  "serde_json",
- "storage",
  "tokio",
  "tracing",
  "transcript",
@@ -6668,7 +6493,6 @@ dependencies = [
  "sea-orm",
  "serde",
  "serde_json",
- "storage",
  "tokio",
  "tracing",
  "transcript",
@@ -6803,7 +6627,6 @@ dependencies = [
  "tokio",
  "tracing",
  "util",
- "util-id",
  "uuid",
  "wire",
  "zip",
@@ -7116,21 +6939,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ff7589a1859b09232522bb9edf076ca7fcf14ded96685d3fa629db73023ffbb7"
 
 [[package]]
-name = "storage"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "chrono",
- "config",
- "object_store",
- "tokio",
- "tokio-stream",
- "tracing",
- "util",
- "uuid",
-]
-
-[[package]]
 name = "string_cache"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7206,7 +7014,6 @@ dependencies = [
  "sea-orm",
  "serde_json",
  "session-store",
- "storage",
  "tokio",
  "tokio-util",
  "tracing",
@@ -7929,17 +7736,22 @@ name = "tools"
 version = "0.1.0"
 dependencies = [
  "adk-core",
+ "adk-tool",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
- "schemars 0.8.22",
+ "dashmap",
+ "glob",
+ "regex",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
+ "similar",
  "tempfile",
  "tokio",
  "tracing",
  "ts-rs",
  "util",
- "util-redact",
  "uuid",
 ]
 
@@ -8079,17 +7891,19 @@ dependencies = [
 name = "transcript"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "chrono",
  "config",
  "db-core",
  "db-entities",
  "db-migration",
  "hex",
+ "object_store",
  "sea-orm",
  "serde_json",
  "sha2 0.10.9",
- "storage",
  "tokio",
+ "tokio-stream",
  "tracing",
  "util",
  "uuid",
@@ -8290,37 +8104,17 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 name = "util"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
+ "argon2",
+ "hex",
+ "jsonwebtoken",
+ "regex",
  "schemars 0.8.22",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "ts-rs",
-]
-
-[[package]]
-name = "util-crypto"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "argon2",
- "hex",
- "jsonwebtoken",
- "serde",
- "util",
-]
-
-[[package]]
-name = "util-id"
-version = "0.1.0"
-dependencies = [
  "uuid",
-]
-
-[[package]]
-name = "util-redact"
-version = "0.1.0"
-dependencies = [
- "regex",
 ]
 
 [[package]]

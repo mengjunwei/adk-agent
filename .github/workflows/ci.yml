@@ -58,14 +58,17 @@ jobs:
         with: { components: "rustfmt,clippy" }
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
-      # P5 起 consensus crate 已退役——五 crate 口径（与 CLAUDE.md 门禁一致）
-      - run: cargo clippy -p http-api -p server-core -p server -p cluster -p kv-redis --features server/cluster --all-targets -- -D warnings
+      # P5 起 consensus crate 已退役；item 160 期 5/8 起 kv-redis 并入 kv-core（redis
+      # 后端模块）、cluster 并入 server-core（cluster feature 模块）——四 crate 口径 +
+      # server-core/cluster 形态（与 CLAUDE.md 门禁一致）
+      - run: cargo clippy -p http-api -p server-core -p server -p kv-core --features server-core/cluster --all-targets -- -D warnings
       - run: cargo test -p http-api --features cluster
       - run: cargo test -p server-core --features cluster
       # item 156：s3 凭据/region 透传的防回归锚（s3_builder_tests）默认集不跑，
-      # 随 cluster 组合在此固化（--features cluster 拉起 storage/s3 但不跑其单测）
-      - run: cargo test -p storage --features s3
-      - run: cargo test -p cluster -p kv-redis
+      # 随 cluster 组合在此固化（--features cluster 拉起 transcript/s3 但不跑其单测；
+      # storage crate 已并入 transcript 的 storage 模块——item 160 期 2）
+      - run: cargo test -p transcript --features s3
+      - run: cargo test -p kv-core --features redis
   db-matrix:
     name: 迁移三库矩阵（mysql/postgres 容器）
     runs-on: ubuntu-latest
@@ -104,7 +107,9 @@ jobs:
           cargo clippy -p db-migration -p db-core --features db-migration/mysql,db-migration/postgres -- -D warnings
           cargo test -p db-migration --features mysql,postgres
       - name: SQLite 全量（无容器段）
-        run: cargo test -p db-migration -p db-core -p db-entities -p transcript -p lease
+        # lease crate 已随 SessionLease 直替框架 LeaseStore 删除（e93b732）——残留
+        # -p lease 键令本 job 在 main 恒红（item 160 合并前微修摘除）
+        run: cargo test -p db-migration -p db-core -p db-entities -p transcript
   web:
     runs-on: ubuntu-latest
     steps:
