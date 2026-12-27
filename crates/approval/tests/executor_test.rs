@@ -1,3 +1,5 @@
+#![cfg(feature = "sandbox")]
+
 //! 执行层迁移集成测试（P0 best-practices 附录 B 决议）：SandboxShellExecutor 的执行
 //! 路径委托 adk-sandbox（Windows: restricted-token spawn_contained + Job Object；
 //! Unix: ProcessBackend::with_sandbox + Seatbelt/bubblewrap）。验证面：

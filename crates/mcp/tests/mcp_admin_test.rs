@@ -1,3 +1,5 @@
+#![cfg(feature = "admin")]
+
 //! mcp-admin 集成测试：CRUD 脱敏往返 / 现场加密解密往返 / bus 失效广播 / probe 未注入运行时行为。
 //! 测试全程离线（SQLite + 内存 bus + runtime=None，不起真 MCP 服务）；夹具用临时文件 SQLite——
 //! 内存库每连接独立，db-core 读写双池会拿到空库（镜像 session_test 夹具口径）。

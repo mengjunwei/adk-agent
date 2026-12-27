@@ -1,3 +1,5 @@
+#![cfg(feature = "sandbox")]
+
 use approval::sandbox::{SandboxExecutor, can_sandbox};
 
 #[test]

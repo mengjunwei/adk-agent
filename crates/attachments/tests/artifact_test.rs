@@ -1,3 +1,5 @@
+#![cfg(feature = "artifact")]
+
 //! artifact 域集成测试：mime sniff / 上传读往返与 key 规范 / 20MB 超限 / 归属校验代理读。
 //! 测试全程离线（SQLite 临时文件 + local 对象存储系统临时目录）；夹具口径镜像 mcp_admin_test
 //! 与 session_test——内存库每连接独立，db-core 读写双池会拿到空库，故用临时文件 DSN；

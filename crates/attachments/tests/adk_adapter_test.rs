@@ -1,3 +1,5 @@
+#![cfg(feature = "artifact")]
+
 //! adk_artifact::ArtifactService 适配桥一致性测试（item 150）：
 //! 同一操作序列跑「框架 InMemoryArtifactService 参照实现」与「适配器（我方对象
 //! 存储 + attachments 行；SQLite 临时文件 + local 对象存储，全程离线）」，断言
