@@ -19,8 +19,7 @@ postgres = ["db-core/postgres", "db-entities/postgres"]
 oidc = ["dep:futures", "dep:serde", "dep:serde_json"]
 
 [dependencies]
-util.workspace = true
-util-crypto.workspace = true
+util = { workspace = true, features = ["crypto"] }
 db-core.workspace = true
 db-entities.workspace = true
 wire.workspace = true

@@ -15,7 +15,7 @@ use sea_orm::ActiveValue::Set;
 
 struct FixedKeyProvider([u8; 32]);
 
-impl util_crypto::KeyProvider for FixedKeyProvider {
+impl util::crypto::KeyProvider for FixedKeyProvider {
     fn master_key(&self) -> util::AppResult<[u8; 32]> {
         Ok(self.0)
     }
@@ -60,7 +60,7 @@ async fn setup() -> AgentDeps {
         )),
         governor: Arc::new(tools::OutputGovernor::new(
             2048,
-            util_redact::Redactor::new(),
+            util::redact::Redactor::new(),
         )),
         approvals: None,
         lease_store: Some(Arc::new(adk_core::InMemoryLeaseStore::new())),
@@ -106,7 +106,7 @@ async fn seed_and_session(
     let team = db_entities::fixtures::seed_team(deps.db.conn(), tenant, owner).await;
     let provider_id = uuid::Uuid::now_v7();
     let model_id = uuid::Uuid::now_v7();
-    let sealed = util_crypto::envelope::seal(
+    let sealed = util::crypto::envelope::seal(
         &[7u8; 32],
         b"sk-test",
         &llm::api_key_aad(tenant, provider_id),

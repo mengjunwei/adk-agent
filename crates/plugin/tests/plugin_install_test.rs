@@ -10,7 +10,7 @@ use util::{AppError, ErrorCode};
 use uuid::Uuid;
 
 struct FixedKey;
-impl util_crypto::KeyProvider for FixedKey {
+impl util::crypto::KeyProvider for FixedKey {
     fn master_key(&self) -> util::AppResult<[u8; 32]> {
         Ok([7u8; 32])
     }
@@ -94,7 +94,7 @@ async fn setup() -> Env {
         None,
     ));
     let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64)));
-    let key: Arc<dyn util_crypto::KeyProvider> = Arc::new(FixedKey);
+    let key: Arc<dyn util::crypto::KeyProvider> = Arc::new(FixedKey);
     let mcp_admin = Arc::new(mcp_admin::McpAdminService::new(
         db.clone(),
         None,

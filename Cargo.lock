@@ -380,7 +380,6 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "util",
- "util-crypto",
  "uuid",
 ]
 
@@ -463,8 +462,6 @@ dependencies = [
  "tracing",
  "transcript",
  "util",
- "util-crypto",
- "util-redact",
  "uuid",
  "wire",
 ]
@@ -1057,7 +1054,6 @@ dependencies = [
  "tracing",
  "transcript",
  "util",
- "util-redact",
  "uuid",
 ]
 
@@ -1078,7 +1074,6 @@ dependencies = [
  "tokio",
  "tracing",
  "util",
- "util-crypto",
  "uuid",
  "wire",
 ]
@@ -1420,7 +1415,6 @@ dependencies = [
  "tools",
  "tracing",
  "util",
- "util-redact",
  "uuid",
 ]
 
@@ -3069,7 +3063,6 @@ dependencies = [
  "tracing",
  "transcript",
  "util",
- "util-id",
  "uuid",
  "wire",
 ]
@@ -3336,8 +3329,6 @@ dependencies = [
  "tracing",
  "transcript",
  "util",
- "util-crypto",
- "util-redact",
  "uuid",
  "wire",
  "zip",
@@ -4071,7 +4062,6 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "util",
- "util-id",
 ]
 
 [[package]]
@@ -4246,7 +4236,6 @@ dependencies = [
  "tokio",
  "tracing",
  "util",
- "util-crypto",
  "uuid",
 ]
 
@@ -4343,7 +4332,6 @@ dependencies = [
  "tokio",
  "tracing",
  "util",
- "util-crypto",
  "uuid",
  "wire",
 ]
@@ -5268,8 +5256,6 @@ dependencies = [
  "tokio",
  "tracing",
  "util",
- "util-crypto",
- "util-id",
  "uuid",
  "wire",
  "zip",
@@ -6617,8 +6603,6 @@ dependencies = [
  "transcript",
  "url",
  "util",
- "util-crypto",
- "util-redact",
  "uuid",
  "wire",
 ]
@@ -6803,7 +6787,6 @@ dependencies = [
  "tokio",
  "tracing",
  "util",
- "util-id",
  "uuid",
  "wire",
  "zip",
@@ -7939,7 +7922,6 @@ dependencies = [
  "tracing",
  "ts-rs",
  "util",
- "util-redact",
  "uuid",
 ]
 
@@ -8290,37 +8272,17 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 name = "util"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
+ "argon2",
+ "hex",
+ "jsonwebtoken",
+ "regex",
  "schemars 0.8.22",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "ts-rs",
-]
-
-[[package]]
-name = "util-crypto"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "argon2",
- "hex",
- "jsonwebtoken",
- "serde",
- "util",
-]
-
-[[package]]
-name = "util-id"
-version = "0.1.0"
-dependencies = [
  "uuid",
-]
-
-[[package]]
-name = "util-redact"
-version = "0.1.0"
-dependencies = [
- "regex",
 ]
 
 [[package]]

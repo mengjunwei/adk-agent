@@ -278,7 +278,7 @@ pub(crate) struct DomainServices {
     /// scheduler 触发层（二期 P2）：cfg.scheduler.enabled 时装配（独立文件
     /// adk-runs.db——与 runs 表同库，migrate 表名空间独立）
     pub schedules: Option<Arc<dyn adk_core::ScheduleStore>>,
-    pub key: Arc<dyn util_crypto::KeyProvider>,
+    pub key: Arc<dyn util::crypto::KeyProvider>,
     pub storage: storage::ObjectStorage,
     pub capabilities: Vec<String>,
     pub static_dir: Option<std::path::PathBuf>,
@@ -342,11 +342,11 @@ pub(crate) async fn build_domain_services(
     lease_store_for_write_lock: Option<Arc<dyn adk_core::LeaseStore>>,
     shutdown: CancellationToken,
 ) -> AppResult<DomainServices> {
-    let key: Arc<dyn util_crypto::KeyProvider> = Arc::new(util_crypto::EnvKeyProvider);
+    let key: Arc<dyn util::crypto::KeyProvider> = Arc::new(util::crypto::EnvKeyProvider);
     let bus = bus::EventBus::new(pubsub);
     let auth = Arc::new(authn::AuthService::new(
         db.as_ref().clone(),
-        util_crypto::jwt::JwtIssuer::new(&key.master_key()?),
+        util::crypto::jwt::JwtIssuer::new(&key.master_key()?),
     ));
     let authz = Arc::new(authz::GrantsBook::new(db.as_ref().clone(), cache.clone()));
     let tenant_team = Arc::new(authz::TenantTeamService::new(
@@ -393,7 +393,7 @@ pub(crate) async fn build_domain_services(
         let ws = std::fs::canonicalize(&ws0).unwrap_or(ws0);
         let gov = Arc::new(tools::OutputGovernor::new(
             64 * 1024,
-            util_redact::Redactor::new(),
+            util::redact::Redactor::new(),
         ));
         tools::ToolResultStore::new(ws, gov)
     };
@@ -478,7 +478,7 @@ pub(crate) async fn build_domain_services(
             workspace_root: tool_workspace_root(),
             governor: Arc::new(tools::OutputGovernor::new(
                 64 * 1024,
-                util_redact::Redactor::new(),
+                util::redact::Redactor::new(),
             )),
         });
         members.push(Arc::new(ApprovalFilterToolset {
@@ -636,7 +636,7 @@ pub(crate) async fn build_domain_services(
         )),
         governor: Arc::new(tools::OutputGovernor::new(
             64 * 1024,
-            util_redact::Redactor::new(),
+            util::redact::Redactor::new(),
         )),
         approvals: Some(approval_gate.clone() as Arc<dyn tools::ApprovalStore>),
         // native 会话写短锁（`native-tx-write:{id}`）：owner 统一口径的租约桥直取底层
@@ -2695,7 +2695,7 @@ fn build_builtin_toolset(
 ) -> tools::ToolRegistry {
     let governor = Arc::new(tools::OutputGovernor::new(
         64 * 1024,
-        util_redact::Redactor::new(),
+        util::redact::Redactor::new(),
     ));
     let approvals: Arc<dyn tools::ApprovalStore> = gate.clone();
     // 工作区根目录实体化（真机流程测试根因修复）：builtin-tools 的 resolve()
@@ -2746,7 +2746,7 @@ fn build_builtin_toolset(
 ) -> tools::ToolRegistry {
     let governor = Arc::new(tools::OutputGovernor::new(
         64 * 1024,
-        util_redact::Redactor::new(),
+        util::redact::Redactor::new(),
     ));
     let approvals: Arc<dyn tools::ApprovalStore> = gate.clone();
     // env_probe 工作区根锚点（O-2）——无沙箱装配路径同接线（OnceLock 幂等）
@@ -4572,7 +4572,7 @@ mod tests {
         let (gate, _db) = ask_gate(uuid::Uuid::now_v7()).await;
         let governor = Arc::new(tools::OutputGovernor::new(
             64 * 1024,
-            util_redact::Redactor::new(),
+            util::redact::Redactor::new(),
         ));
         let wf_inner = builtin_tools::web_fetch_tool(Arc::new(NoopFetcher), governor.clone());
         let sh_inner = builtin_tools::shell_tool(Arc::new(NoopShell), governor);
@@ -5034,7 +5034,7 @@ mod tests {
         }
         let gov = Arc::new(tools::OutputGovernor::new(
             64 * 1024,
-            util_redact::Redactor::new(),
+            util::redact::Redactor::new(),
         ));
         let tool = super::BudgetedBrowserTool::new(Arc::new(StubText), gov);
         use adk_core::Tool as _;
@@ -5077,7 +5077,7 @@ mod tests {
             workspace_root: std::env::temp_dir(),
             governor: Arc::new(tools::OutputGovernor::new(
                 64 * 1024,
-                util_redact::Redactor::new(),
+                util::redact::Redactor::new(),
             )),
         };
         use adk_core::Toolset as _;

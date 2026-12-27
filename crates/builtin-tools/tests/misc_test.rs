@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use adk_core::{EventActions, ToolContext};
 use builtin_tools::{ShellExecutor, ShellOutput, ask_user_tool, env_probe_tool, shell_tool};
 use tools::OutputGovernor;
-use util_redact::Redactor;
+use util::redact::Redactor;
 
 struct FakeShell;
 #[async_trait::async_trait]

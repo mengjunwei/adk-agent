@@ -1,7 +1,8 @@
-use util_crypto::envelope::{open, seal};
-use util_crypto::jwt::{Claims, JwtIssuer};
-use util_crypto::password::{hash_password, verify_password};
-use util_crypto::{EnvKeyProvider, KeyProvider};
+#![cfg(feature = "crypto")]
+use util::crypto::envelope::{open, seal};
+use util::crypto::jwt::{Claims, JwtIssuer};
+use util::crypto::password::{hash_password, verify_password};
+use util::crypto::{EnvKeyProvider, KeyProvider};
 
 fn key() -> [u8; 32] {
     [7u8; 32]

@@ -12,7 +12,7 @@ use db_core::Database;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, NotSet, QueryFilter, Set,
 };
-use util_crypto::jwt::JwtIssuer;
+use util::crypto::jwt::JwtIssuer;
 use uuid::Uuid;
 
 /// 双方言共享场景：bob（被删）与 alice（幸存）双账号 + bob 会话 + 五面旁表行 +

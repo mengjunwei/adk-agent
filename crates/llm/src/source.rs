@@ -71,7 +71,7 @@ pub struct ResolvedModel {
     pub model_key: String,
     pub protocol: ProviderProtocol,
     pub base_url: String,
-    /// 明文 api_key（`util_crypto::envelope::open` 解出，仅在内存短暂存在，不落日志）。
+    /// 明文 api_key（`util::crypto::envelope::open` 解出，仅在内存短暂存在，不落日志）。
     pub api_key: String,
     pub context_window: u64,
     /// thinking 能力三态（item 110 低项 2）：缺键 = `Unknown`（保守不可下发 + 解析面

@@ -11,10 +11,9 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 # 内部 crate（L0，计划 1）
+# util-id/util-redact/util-crypto 已并入 util（id/redact/crypto 模块，item 160 期 1）；
+# crypto 模块挂 util feature "crypto"（默认关）——加密依赖不进 util 默认编译面
 util = { path = "crates/util" }
-util-id = { path = "crates/util-id" }
-util-crypto = { path = "crates/util-crypto" }
-util-redact = { path = "crates/util-redact" }
 config = { path = "crates/config" }
 telemetry = { path = "crates/telemetry" }
 # 内部 crate（L1，计划 2）

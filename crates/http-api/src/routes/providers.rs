@@ -261,7 +261,7 @@ fn seal_key(
 ) -> util::AppResult<(Option<Vec<u8>>, Option<String>)> {
     let mk = state.key.master_key()?;
     let aad = format!("llm_providers:{tenant}:{id}");
-    let sealed = util_crypto::envelope::seal(&mk, key.as_bytes(), aad.as_bytes())?;
+    let sealed = util::crypto::envelope::seal(&mk, key.as_bytes(), aad.as_bytes())?;
     let suffix = key
         .chars()
         .rev()
@@ -606,7 +606,7 @@ mod probe_payload_tests {
 fn open_key(state: &AppState, tenant: &Uuid, id: Uuid, sealed: &[u8]) -> Option<String> {
     let mk = state.key.master_key().ok()?;
     let aad = format!("llm_providers:{tenant}:{id}");
-    let plain = util_crypto::envelope::open(&mk, sealed, aad.as_bytes()).ok()?;
+    let plain = util::crypto::envelope::open(&mk, sealed, aad.as_bytes()).ok()?;
     String::from_utf8(plain).ok()
 }
 

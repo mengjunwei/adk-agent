@@ -81,7 +81,7 @@ impl GoalStore {
                 "goal token_budget 必须为正整数，实际 {budget}"
             )));
         }
-        let goal_id = util_id::new_id();
+        let goal_id = util::id::new_id();
         let now = Utc::now();
         let params = [
             Value::Uuid(Some(goal_id)),

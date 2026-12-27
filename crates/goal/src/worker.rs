@@ -242,7 +242,7 @@ impl GoalWorkerConfig {
         }
         Ok(Self {
             queue: section.queue.clone(),
-            worker_id: format!("goal-worker-{}", util_id::new_id().simple()),
+            worker_id: format!("goal-worker-{}", util::id::new_id().simple()),
             activity_hook: None, // from_section 换算面无钩子来源——装配侧
             // with_activity_hook 后置注入（subagent P3 Task 3/5）
             event_forwarder: None, // from_section 换算面无转发来源——装配侧

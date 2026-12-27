@@ -18,8 +18,7 @@ name = "admin-cli"
 path = "src/main.rs"
 
 [dependencies]
-util.workspace = true
-util-crypto.workspace = true
+util = { workspace = true, features = ["crypto"] }
 config.workspace = true
 db-core.workspace = true
 db-migration.workspace = true

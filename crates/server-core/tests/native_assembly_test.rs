@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 struct Kp;
-impl util_crypto::KeyProvider for Kp {
+impl util::crypto::KeyProvider for Kp {
     fn master_key(&self) -> util::AppResult<[u8; 32]> {
         Ok([7u8; 32])
     }
@@ -40,7 +40,7 @@ async fn test_deps(db: db_core::Database, dir: &std::path::Path) -> Arc<AgentDep
         )),
         governor: Arc::new(tools::OutputGovernor::new(
             2048,
-            util_redact::Redactor::new(),
+            util::redact::Redactor::new(),
         )),
         approvals: None,
         lease_store: Some(Arc::new(adk_core::InMemoryLeaseStore::new())),
@@ -106,7 +106,7 @@ async fn native_kernel_assembly_runs_worker_and_stops_on_shutdown_token() {
     .await
     .unwrap_or_else(|e| panic!("team: {e}"));
     let provider_id = Uuid::now_v7();
-    let sealed = util_crypto::envelope::seal(
+    let sealed = util::crypto::envelope::seal(
         &[7u8; 32],
         b"sk-test",
         &llm::api_key_aad(tenant, provider_id),

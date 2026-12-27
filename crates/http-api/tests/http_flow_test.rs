@@ -945,9 +945,9 @@ async fn seed_plain_user(
 /// 以夹具同 secret（minimal_state 用 [3u8; 32]）为任意已存在用户直签 access token。
 /// 返回裸 JWT：调用方须自行拼 "Bearer " 前缀（json_req/empty_req 收完整头值）。
 fn sign_access_token(user_id: uuid::Uuid) -> String {
-    let issuer = util_crypto::jwt::JwtIssuer::new(&[3u8; 32]);
+    let issuer = util::crypto::jwt::JwtIssuer::new(&[3u8; 32]);
     let now = chrono::Utc::now().timestamp();
-    let claims = util_crypto::jwt::Claims {
+    let claims = util::crypto::jwt::Claims {
         sub: user_id.to_string(),
         exp: now + 300,
         iat: now - 60,

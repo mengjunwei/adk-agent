@@ -7,8 +7,8 @@ use sea_orm::{
     QueryFilter, QuerySelect, Set,
 };
 use sha2::{Digest, Sha256};
+use util::crypto::jwt::Claims;
 use util::{AppError, AppResult};
-use util_crypto::jwt::Claims;
 use uuid::Uuid;
 
 pub const ACCESS_TTL_SECS: i64 = 15 * 60; // access 15 分钟
@@ -51,7 +51,7 @@ pub struct AccountPatch {
 
 pub struct AuthService {
     db: db_core::Database,
-    issuer: util_crypto::jwt::JwtIssuer,
+    issuer: util::crypto::jwt::JwtIssuer,
     /// 配对码等待表（进程内内存态：一次性、5 分钟时效；solo 单节点成立）
     pairing_slots: std::sync::Mutex<std::collections::HashMap<String, PairingSlot>>,
     /// 批量会话硬删的 native 派生行清理钩子（A2）：由 server-core 在 native 内核
@@ -102,7 +102,7 @@ fn new_pairing_code() -> String {
 }
 
 impl AuthService {
-    pub fn new(db: db_core::Database, issuer: util_crypto::jwt::JwtIssuer) -> Self {
+    pub fn new(db: db_core::Database, issuer: util::crypto::jwt::JwtIssuer) -> Self {
         Self {
             db,
             issuer,
@@ -142,11 +142,12 @@ impl AuthService {
             .map_err(db_err)?;
         // 用户不存在：对哑哈希跑一次等价 Argon2 校验再返回，与密码错误路径耗时对齐（防用户名枚举）
         let Some(user) = user else {
-            let _ = util_crypto::password::verify_password(DUMMY_HASH, password);
+            let _ = util::crypto::password::verify_password(DUMMY_HASH, password);
             return Err(AppError::Invalid("用户名或密码错误".into()));
         };
         // 密码不匹配 / 哈希格式异常：同一文案、同一错误形态（防用户名探测）
-        if !util_crypto::password::verify_password(&user.password_hash, password).unwrap_or(false) {
+        if !util::crypto::password::verify_password(&user.password_hash, password).unwrap_or(false)
+        {
             return Err(AppError::Invalid("用户名或密码错误".into()));
         }
         self.issue_for_user(user.id).await
@@ -275,7 +276,7 @@ impl AuthService {
         display_name: Option<&str>,
         is_platform_admin: bool,
     ) -> AppResult<Uuid> {
-        let hash = util_crypto::password::hash_password(password)?;
+        let hash = util::crypto::password::hash_password(password)?;
         let user_id = Uuid::now_v7();
         let row = db_entities::users::ActiveModel {
             id: Set(user_id),
@@ -327,7 +328,7 @@ impl AuthService {
             am.display_name = Set(display_name);
         }
         if let Some(password) = patch.password {
-            am.password_hash = Set(util_crypto::password::hash_password(&password)?);
+            am.password_hash = Set(util::crypto::password::hash_password(&password)?);
         }
         if let Some(platform_admin) = patch.platform_admin {
             am.is_platform_admin = Set(platform_admin);

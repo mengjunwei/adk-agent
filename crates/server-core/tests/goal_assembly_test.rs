@@ -129,7 +129,7 @@ async fn seed_default_model(db: &db_core::Database, tenant: Uuid, master: &[u8; 
     let provider = Uuid::now_v7();
     let model = Uuid::now_v7();
     let aad = format!("llm_providers:{tenant}:{provider}").into_bytes();
-    let sealed = util_crypto::envelope::seal(master, b"sk-goal-test", &aad)
+    let sealed = util::crypto::envelope::seal(master, b"sk-goal-test", &aad)
         .unwrap_or_else(|e| panic!("api_key 加密失败: {e}"));
     // 供应商行自组织基座迁移起挂团队（team_id/owner_user_id NOT NULL FK）——
     // 先补 users / teams 父行，可见性团队共享。

@@ -188,7 +188,7 @@ async fn user_add_full_chain_on_migrated_schema() {
     assert!(!row.is_platform_admin, "普通用户非平台管理员");
     assert!(row.disabled_at.is_none(), "在役账号未停用");
     assert!(
-        util_crypto::password::verify_password(&row.password_hash, "pw654321").unwrap_or(false),
+        util::crypto::password::verify_password(&row.password_hash, "pw654321").unwrap_or(false),
         "口令哈希落位可验"
     );
     // 派生成员行落位（add_team_member 半链——基础角色 team_member）

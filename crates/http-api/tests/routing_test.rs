@@ -21,7 +21,7 @@ async fn new_gate() -> Option<(Arc<ClusterSessionGate>, Arc<db_core::Database>)>
             // 同密钥签发的 access token 可验
             auth: Arc::new(authn::AuthService::new(
                 db.as_ref().clone(),
-                util_crypto::jwt::JwtIssuer::new(&[3u8; 32]),
+                util::crypto::jwt::JwtIssuer::new(&[3u8; 32]),
             )),
             db: db.as_ref().clone(),
         }),
@@ -50,7 +50,7 @@ async fn seed_session(db: &db_core::Database) -> (uuid::Uuid, uuid::Uuid) {
     db_entities::users::ActiveModel {
         id: Set(user),
         username: Set(Some("gate-user".into())),
-        password_hash: Set(util_crypto::password::hash_password("pw123456").unwrap_or_default()),
+        password_hash: Set(util::crypto::password::hash_password("pw123456").unwrap_or_default()),
         display_name: Set("gate".into()),
         is_platform_admin: Set(false),
         created_at: Set(now),

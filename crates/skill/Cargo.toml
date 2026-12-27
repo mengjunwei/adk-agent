@@ -18,7 +18,6 @@ postgres = ["db-core/postgres", "db-entities/postgres"]
 
 [dependencies]
 util.workspace = true
-util-id.workspace = true          # 主键生成（UuidV7 应用层生成纪律）
 config.workspace = true           # SkillSection 构造签名透传面（server-core 装配消费）
 db-core.workspace = true
 db-entities.workspace = true

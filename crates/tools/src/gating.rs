@@ -187,7 +187,7 @@ pub fn is_sensitive_key(key: &str) -> bool {
 
 /// 递归脱敏 JSON（保证返回仍是合法 JSON 值结构）：敏感 key 名下的字符串值整体替换为
 /// `[REDACTED]`，其余字符串值跑 `Redactor` 正则；非字符串值继续递归。
-pub fn redact_value(value: &Value, redactor: &util_redact::Redactor) -> Value {
+pub fn redact_value(value: &Value, redactor: &util::redact::Redactor) -> Value {
     match value {
         Value::String(s) => Value::String(redactor.redact(s)),
         Value::Array(arr) => Value::Array(arr.iter().map(|v| redact_value(v, redactor)).collect()),
@@ -216,7 +216,7 @@ fn truncate_chars(s: &str, max_chars: usize, notice: &str) -> String {
 
 /// 审批卡参数预览：Redactor 脱敏 + 2048 字符（~2KB）上限 + 截断提示。
 pub fn redacted_preview(args: &Value) -> String {
-    let redactor = util_redact::Redactor::new();
+    let redactor = util::redact::Redactor::new();
     let redacted = redact_value(args, &redactor);
     let raw = serde_json::to_string(&redacted).unwrap_or_default();
     let safe = redactor.redact(&raw);
@@ -229,7 +229,7 @@ pub fn redacted_preview(args: &Value) -> String {
 
 /// 审计 command 展示串（脱敏且限长，避免大参数撑爆审计 ext）。
 fn safe_subject_for_audit(subject: &str) -> String {
-    let redactor = util_redact::Redactor::new();
+    let redactor = util::redact::Redactor::new();
     let safe = redactor.redact(subject);
     truncate_chars(&safe, PREVIEW_MAX_CHARS, "\n...[truncated]")
 }
@@ -499,7 +499,7 @@ impl Tool for GatedTool {
                     function_call_id: Some(call_id.clone()),
                     // 卡面/收件箱预览参数：脱敏后的 JSON 值（恢复执行取原 FunctionCall
                     // 的 held.args，不消费本字段——密钥不落 adk_pending/transcript meta）
-                    args: redact_value(&args, &util_redact::Redactor::new()),
+                    args: redact_value(&args, &util::redact::Redactor::new()),
                     acting: Some(Box::new(ctx.acting_context().clone())),
                     origin: Some(ToolOrigin::of(self)),
                     evidence: Vec::new(),
@@ -635,7 +635,7 @@ mod tests {
             "nested": { "accessToken": "plain-refresh-value", "note": "keep-visible" },
             "tokenCount": 42
         });
-        let redacted = redact_value(&args, &util_redact::Redactor::new());
+        let redacted = redact_value(&args, &util::redact::Redactor::new());
         assert_eq!(redacted["password"], json!("[REDACTED]"));
         assert_eq!(redacted["apiKey"], json!("[REDACTED]"));
         assert_eq!(redacted["nested"]["accessToken"], json!("[REDACTED]"));
@@ -697,7 +697,7 @@ mod tests {
     #[test]
     fn redact_value_keeps_valid_json_structure() {
         let args = json!({ "nested": { "list": ["sk-test1234567890", 42] } });
-        let redacted = redact_value(&args, &util_redact::Redactor::new());
+        let redacted = redact_value(&args, &util::redact::Redactor::new());
         assert!(redacted.is_object());
         assert_eq!(redacted["nested"]["list"][1], json!(42));
         let s = redacted["nested"]["list"][0].as_str().unwrap_or_default();

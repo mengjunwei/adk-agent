@@ -73,7 +73,7 @@ impl NativeModelProvider for FixedModelProvider {
 }
 
 struct KProvider;
-impl util_crypto::KeyProvider for KProvider {
+impl util::crypto::KeyProvider for KProvider {
     fn master_key(&self) -> util::AppResult<[u8; 32]> {
         Ok([7u8; 32])
     }
@@ -107,7 +107,7 @@ fn deps_for(
         )),
         governor: Arc::new(tools::OutputGovernor::new(
             2048,
-            util_redact::Redactor::new(),
+            util::redact::Redactor::new(),
         )),
         approvals: None,
         lease_store: Some(Arc::new(adk_core::InMemoryLeaseStore::new())),

@@ -1,6 +1,6 @@
+use crate::{AppError, AppResult};
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
-use util::{AppError, AppResult};
 
 /// AES-256-GCM 信封加密：输出 = nonce(12) || ciphertext+tag。
 pub fn seal(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> AppResult<Vec<u8>> {

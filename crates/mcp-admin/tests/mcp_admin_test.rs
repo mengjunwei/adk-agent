@@ -11,7 +11,7 @@ use uuid::Uuid;
 /// edition 2024 下 std::env::set_var 为 unsafe 且并行测试进程内写 env 存在数据竞争）。
 struct FixedKey;
 
-impl util_crypto::KeyProvider for FixedKey {
+impl util::crypto::KeyProvider for FixedKey {
     fn master_key(&self) -> util::AppResult<[u8; 32]> {
         let mut k = [0u8; 32];
         for (i, b) in k.iter_mut().enumerate() {
@@ -24,7 +24,7 @@ impl util_crypto::KeyProvider for FixedKey {
 /// 与 FixedKey 字节不同的密钥桩（制造解密失败：密钥不匹配 → envelope open 报错）。
 struct WrongKey;
 
-impl util_crypto::KeyProvider for WrongKey {
+impl util::crypto::KeyProvider for WrongKey {
     fn master_key(&self) -> util::AppResult<[u8; 32]> {
         let mut k = [0u8; 32];
         for (i, b) in k.iter_mut().enumerate() {
@@ -70,7 +70,7 @@ async fn connect_db() -> db_core::Database {
 }
 
 /// runtime=None：单测不触运行时探测；key 可注入（WrongKey 制造解密失败场景）。
-fn make_service(db: db_core::Database, key: Arc<dyn util_crypto::KeyProvider>) -> McpAdminService {
+fn make_service(db: db_core::Database, key: Arc<dyn util::crypto::KeyProvider>) -> McpAdminService {
     McpAdminService::new(
         db,
         None,

@@ -1,4 +1,4 @@
-use util_redact::Redactor;
+use util::redact::Redactor;
 
 #[test]
 fn redacts_email_phone_and_tokens() {

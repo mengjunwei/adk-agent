@@ -18,7 +18,6 @@ postgres = ["db-core/postgres", "db-entities/postgres"]
 
 [dependencies]
 util.workspace = true
-util-redact.workspace = true
 http-api.workspace = true         # 设计钦定分层例外（trait 定义在 http-api，§1.2 audit 条目）
 db-core.workspace = true
 db-entities.workspace = true

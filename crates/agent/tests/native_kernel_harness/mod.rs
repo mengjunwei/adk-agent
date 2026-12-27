@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 pub struct FixedKeyProvider(pub [u8; 32]);
 
-impl util_crypto::KeyProvider for FixedKeyProvider {
+impl util::crypto::KeyProvider for FixedKeyProvider {
     fn master_key(&self) -> AppResult<[u8; 32]> {
         Ok(self.0)
     }
@@ -294,7 +294,7 @@ impl ClusterFixture {
             )),
             governor: Arc::new(tools::OutputGovernor::new(
                 2048,
-                util_redact::Redactor::new(),
+                util::redact::Redactor::new(),
             )),
             approvals,
             lease_store,

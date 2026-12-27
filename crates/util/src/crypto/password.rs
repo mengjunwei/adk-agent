@@ -1,8 +1,8 @@
+use crate::{AppError, AppResult};
 use argon2::Argon2;
 use argon2::password_hash::{
     PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng,
 };
-use util::{AppError, AppResult};
 
 /// Argon2id（默认参数）口令哈希，返回 PHC 字符串。
 pub fn hash_password(plain: &str) -> AppResult<String> {

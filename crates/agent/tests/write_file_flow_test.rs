@@ -126,7 +126,7 @@ async fn write_file_survives_attended_assembly_with_bridge() {
             Arc::new(FileLocks::new()),
             Arc::new(tools::OutputGovernor::new(
                 64 * 1024,
-                util_redact::Redactor::new(),
+                util::redact::Redactor::new(),
             )),
         ) {
             reg.register(t);

@@ -17,7 +17,6 @@ postgres = ["adk-session/postgres"]
 [dependencies]
 db-core.workspace = true
 util.workspace = true
-util-id.workspace = true
 wire.workspace = true
 sea-orm.workspace = true
 chrono.workspace = true

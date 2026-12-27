@@ -105,10 +105,12 @@ adk-agent/
 ├─ crates/
 │  ├─ 基础设施层（零业务语义，不依赖任何业务 crate）
 │  │  ├─ util           错误码分段信封 + AppResult + 通用工具（全项目唯一错误出口，见 §2.5）
-│  │  ├─ util-id        IdGenerator trait + UUIDv7 默认实现
-│  │  ├─ util-crypto    AES-256-GCM 信封加密 / JWT 签发校验 / argon2id facade
-│  │  │                 KeyProvider trait（env / KMS / Vault 适配，支持轮换）
-│  │  ├─ util-redact    脱敏与日志掩码（工具输出治理第三段复用）
+│  │  │                 + id：IdGenerator trait + UUIDv7 默认实现（原 util-id）
+│  │  │                 + redact：脱敏与日志掩码，工具输出治理第三段复用（原 util-redact）
+│  │  │                 + crypto：AES-256-GCM 信封加密 / JWT 签发校验 / argon2id facade
+│  │  │                 + KeyProvider trait（env / KMS / Vault 适配，支持轮换）
+│  │  │                 （原 util-crypto；feature "crypto" 门控默认关，加密依赖不进
+│  │  │                 util 默认编译面——item 160 期 1 微件归并）
 │  │  ├─ config         分层配置（默认值+profile+env 覆盖链）+ JSON Schema 导出（见 §5.5）
 │  │  └─ telemetry      tracing/OTLP + trace context 编解码（W3C；跨节点传播由 bus 执行）
 │  ├─ 数据与持久化层（统一 ORM）
@@ -669,7 +671,7 @@ DB 内配置读取路径：启动加载 + 变更后经 bus 失效广播热生效
 
 ### 6.3 可观测性
 
-telemetry：tracing + OTLP；bus 在 PubSub 载荷注入/提取 W3C trace context（跨节点 SSE 转发不断链，编解码由 telemetry 提供）；RED 指标 + token 用量/成本聚合（usage 事件 → 聚合表。**边界**：聚合仅供租户内用量观测的 RED 口径，非平台级计费口径——计费面板见 §0 显式非目标）；日志采样与 util-redact 联动。
+telemetry：tracing + OTLP；bus 在 PubSub 载荷注入/提取 W3C trace context（跨节点 SSE 转发不断链，编解码由 telemetry 提供）；RED 指标 + token 用量/成本聚合（usage 事件 → 聚合表。**边界**：聚合仅供租户内用量观测的 RED 口径，非平台级计费口径——计费面板见 §0 显式非目标）；日志采样与 util::redact 联动。
 
 ### 6.4 CI/CD 与分发
 

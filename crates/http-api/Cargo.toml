@@ -31,8 +31,7 @@ test-support = ["dep:db-migration", "dep:kv-memory"]
 cluster = []
 
 [dependencies]
-util.workspace = true
-util-crypto.workspace = true
+util = { workspace = true, features = ["crypto"] }
 config.workspace = true
 db-core.workspace = true
 db-entities.workspace = true
@@ -51,7 +50,6 @@ agent.workspace = true            # 契约 A/B（AgentService/RunInput/EventSink
 llm = { workspace = true, features = ["test-support"] } # 契约 E（ModelResolver；test-support 供 MockLlm，Task 11）
 session-store.workspace = true    # 契约 G（DbSessionService——AgentDeps.sessions 装配，Task 11）
 attachments.workspace = true      # AttachmentInput/Normalizer（RunInput.attachments，Task 11）
-util-redact.workspace = true      # OutputGovernor::new(max_chars, Redactor)（Task 11）
 adk-core.workspace = true         # Arc<dyn Toolset> 等 adk 类型具名（AgentDeps 字段，Task 11）
 async-trait.workspace = true      # BusSink impl agent::EventSink（Task 11）
 tools.workspace = true            # ApprovalDecision/ApprovalStore/ToolRegistry（AgentDeps.approvals，Task 11）

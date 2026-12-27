@@ -82,7 +82,7 @@ pub struct McpAdminService {
     db: db_core::Database,
     runtime: Option<Arc<dyn McpRuntime>>,
     event_bus: bus::EventBus,
-    key: Arc<dyn util_crypto::KeyProvider>,
+    key: Arc<dyn util::crypto::KeyProvider>,
 }
 
 /// 内核 MCP 运行时入口（L2 `mcp::build_toolset` / `mcp::probe` 的封装；接口反转便于
@@ -133,7 +133,7 @@ fn seal_map(
 ) -> AppResult<(Vec<u8>, Vec<String>)> {
     let plain =
         serde_json::to_vec(map).map_err(|e| AppError::Internal(format!("env 序列化失败：{e}")))?;
-    let sealed = util_crypto::envelope::seal(key, &plain, aad.as_bytes())?;
+    let sealed = util::crypto::envelope::seal(key, &plain, aad.as_bytes())?;
     let mut mask: Vec<String> = map.keys().cloned().collect();
     mask.sort();
     Ok((sealed, mask))
@@ -147,7 +147,7 @@ fn open_map(
     let Some(sealed) = sealed else {
         return Ok(HashMap::new());
     };
-    let plain = util_crypto::envelope::open(key, &sealed, aad.as_bytes())?;
+    let plain = util::crypto::envelope::open(key, &sealed, aad.as_bytes())?;
     serde_json::from_slice(&plain).map_err(|e| AppError::Internal(format!("env 反序列化失败：{e}")))
 }
 
@@ -156,7 +156,7 @@ impl McpAdminService {
         db: db_core::Database,
         runtime: Option<Arc<dyn McpRuntime>>,
         event_bus: bus::EventBus,
-        key: Arc<dyn util_crypto::KeyProvider>,
+        key: Arc<dyn util::crypto::KeyProvider>,
     ) -> Self {
         Self {
             db,

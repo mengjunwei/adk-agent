@@ -1,4 +1,4 @@
-use util_id::{IdGenerator, UuidV7Generator, new_id};
+use util::id::{IdGenerator, UuidV7Generator, new_id};
 
 #[test]
 fn ids_are_time_ordered_and_unique() {

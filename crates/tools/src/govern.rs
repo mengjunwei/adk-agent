@@ -1,5 +1,5 @@
 //! 输出治理三段管线（设计 §4.2）：① 压缩（仅折叠连续零长度空行）② 脱敏 ③ 截断（阈值 + 尾标）。
-use util_redact::Redactor;
+use util::redact::Redactor;
 
 pub struct OutputGovernor {
     max_chars: usize,

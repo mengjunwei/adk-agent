@@ -4,7 +4,7 @@ use std::sync::Arc;
 use adk_core::{Tool, ToolContext};
 use builtin_tools::{FileLocks, code_tools};
 use tools::OutputGovernor;
-use util_redact::Redactor;
+use util::redact::Redactor;
 
 /// 简易 ToolContext 测试替身（形态同 crates/tools/tests/registry_test.rs）。
 struct StubCtx {

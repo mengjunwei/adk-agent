@@ -244,7 +244,7 @@ async fn run_direct(cli: Cli) -> AppResult<()> {
                     header,
                 } => {
                     let tenant = first_tenant(&db).await?;
-                    let key = std::sync::Arc::new(util_crypto::EnvKeyProvider);
+                    let key = std::sync::Arc::new(util::crypto::EnvKeyProvider);
                     let bus =
                         bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64)));
                     let svc = mcp_admin::McpAdminService::new(db.clone(), None, bus, key);
@@ -272,7 +272,7 @@ async fn run_direct(cli: Cli) -> AppResult<()> {
                 }
                 McpAction::List => {
                     let tenant = first_tenant(&db).await?;
-                    let key = std::sync::Arc::new(util_crypto::EnvKeyProvider);
+                    let key = std::sync::Arc::new(util::crypto::EnvKeyProvider);
                     let bus =
                         bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64)));
                     let svc = mcp_admin::McpAdminService::new(db.clone(), None, bus, key);
@@ -291,7 +291,7 @@ async fn run_direct(cli: Cli) -> AppResult<()> {
                 } => {
                     let tenant = first_tenant(&db).await?;
                     let id = mcp_id_by_slug(&db, tenant, &slug).await?;
-                    let key = std::sync::Arc::new(util_crypto::EnvKeyProvider);
+                    let key = std::sync::Arc::new(util::crypto::EnvKeyProvider);
                     let bus =
                         bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64)));
                     let svc = mcp_admin::McpAdminService::new(db.clone(), None, bus, key); // 直写模式不做运行时探测
@@ -315,7 +315,7 @@ async fn run_direct(cli: Cli) -> AppResult<()> {
                 McpAction::Enable { slug, on } => {
                     let tenant = first_tenant(&db).await?;
                     let id = mcp_id_by_slug(&db, tenant, &slug).await?;
-                    let key = std::sync::Arc::new(util_crypto::EnvKeyProvider);
+                    let key = std::sync::Arc::new(util::crypto::EnvKeyProvider);
                     let bus =
                         bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64)));
                     let svc = mcp_admin::McpAdminService::new(db.clone(), None, bus, key);
@@ -326,7 +326,7 @@ async fn run_direct(cli: Cli) -> AppResult<()> {
                     let tenant = first_tenant(&db).await?;
                     let id = mcp_id_by_slug(&db, tenant, &slug).await?;
                     let runtime = std::sync::Arc::new(mcp_admin::KernelMcpRuntime); // probe 经内核 build_toolset + probe
-                    let key = std::sync::Arc::new(util_crypto::EnvKeyProvider);
+                    let key = std::sync::Arc::new(util::crypto::EnvKeyProvider);
                     let bus =
                         bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64)));
                     let svc = mcp_admin::McpAdminService::new(db.clone(), Some(runtime), bus, key);
@@ -343,8 +343,8 @@ async fn run_direct(cli: Cli) -> AppResult<()> {
             }
         }
         Cmd::KeyRotate { new_key } => {
-            use util_crypto::KeyProvider;
-            let old = util_crypto::EnvKeyProvider.master_key()?;
+            use util::crypto::KeyProvider;
+            let old = util::crypto::EnvKeyProvider.master_key()?;
             let new = hex::decode(&new_key)
                 .map_err(|e| AppError::Invalid(format!("new_key 非法 hex：{e}")))?;
             let new: [u8; 32] = new.try_into().map_err(|v: Vec<u8>| {

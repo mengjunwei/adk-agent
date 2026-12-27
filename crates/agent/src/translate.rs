@@ -15,7 +15,7 @@ use wire::SseEvent;
 /// 审批预览治理器（翻译层专用 500 字窗；静态复用免逐事件重建，审查 M10）。
 fn preview_governor() -> &'static tools::OutputGovernor {
     static GOVERNOR: OnceLock<tools::OutputGovernor> = OnceLock::new();
-    GOVERNOR.get_or_init(|| tools::OutputGovernor::new(500, util_redact::Redactor::new()))
+    GOVERNOR.get_or_init(|| tools::OutputGovernor::new(500, util::redact::Redactor::new()))
 }
 
 /// 一条翻译产出：可选 SSE 事件 + 可选落库行（partial 只产 SSE、终态正文只产行）。

@@ -17,8 +17,7 @@ mysql = ["db-core/mysql", "db-entities/mysql"]
 postgres = ["db-core/postgres", "db-entities/postgres"]
 
 [dependencies]
-util.workspace = true
-util-crypto.workspace = true
+util = { workspace = true, features = ["crypto"] }
 db-core.workspace = true
 db-entities.workspace = true
 bus.workspace = true

@@ -80,11 +80,11 @@ pub async fn run_bootstrap(
     authz::perms::seed_perm_items(db.conn()).await?;
     // ② 全新库单事务原子引导：create_account_on（平台管理员）+ init_tenant_on
     //    （default 租户 + 内置角色播种 + 默认团队 + 管理员双级成员，plan Task 4.5）
-    let key: std::sync::Arc<dyn util_crypto::KeyProvider> =
-        std::sync::Arc::new(util_crypto::EnvKeyProvider);
+    let key: std::sync::Arc<dyn util::crypto::KeyProvider> =
+        std::sync::Arc::new(util::crypto::EnvKeyProvider);
     let auth = authn::AuthService::new(
         db.clone(),
-        util_crypto::jwt::JwtIssuer::new(&key.master_key()?),
+        util::crypto::jwt::JwtIssuer::new(&key.master_key()?),
     );
     let txn = db.conn().begin().await.map_err(db_err)?;
     let result = async {
@@ -126,7 +126,7 @@ pub async fn user_add(
     password: &str,
     display: &str,
 ) -> AppResult<Uuid> {
-    let hash = util_crypto::password::hash_password(password)?;
+    let hash = util::crypto::password::hash_password(password)?;
     let id = Uuid::now_v7();
     db_entities::users::ActiveModel {
         id: Set(id),
@@ -219,7 +219,7 @@ pub async fn user_passwd(db: &db_core::Database, username: &str, password: &str)
         .map_err(db_err)?
         .ok_or(AppError::NotFound)?;
     let mut am = m.into_active_model();
-    am.password_hash = Set(util_crypto::password::hash_password(password)?);
+    am.password_hash = Set(util::crypto::password::hash_password(password)?);
     am.update(db.conn()).await.map_err(db_err)?;
     Ok(())
 }
@@ -279,8 +279,8 @@ pub async fn mcp_import(db: &db_core::Database, team_id: Uuid, path: &str) -> Ap
     if items.is_empty() {
         return Err(AppError::Invalid("导入文件为空".into()));
     }
-    let key: std::sync::Arc<dyn util_crypto::KeyProvider> =
-        std::sync::Arc::new(util_crypto::EnvKeyProvider);
+    let key: std::sync::Arc<dyn util::crypto::KeyProvider> =
+        std::sync::Arc::new(util::crypto::EnvKeyProvider);
     let bus = bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64))); // CLI 场景广播无订阅者，仅满足构造
     let svc = mcp_admin::McpAdminService::new(db.clone(), None, bus, key);
     // 归属租户的默认团队，属主取团队创建人（CLI 无操作人上下文；`--team` 随
@@ -342,8 +342,8 @@ pub async fn key_rotate(
     for m in providers {
         if let Some(enc) = m.api_key_enc.clone() {
             let aad = format!("llm_providers:{}:{}", m.tenant_id, m.id);
-            let plain = util_crypto::envelope::open(old_key, &enc, aad.as_bytes())?;
-            let re = util_crypto::envelope::seal(new_key, &plain, aad.as_bytes())?;
+            let plain = util::crypto::envelope::open(old_key, &enc, aad.as_bytes())?;
+            let re = util::crypto::envelope::seal(new_key, &plain, aad.as_bytes())?;
             let mut am = m.into_active_model();
             am.api_key_enc = Set(Some(re));
             am.update(db.conn()).await.map_err(db_err)?;
@@ -361,8 +361,8 @@ pub async fn key_rotate(
         let headers_enc = m.headers_enc.clone();
         let mut am = m.into_active_model();
         if let Some(enc) = env_enc {
-            let plain = util_crypto::envelope::open(old_key, &enc, aad.as_bytes())?;
-            am.env_enc = Set(Some(util_crypto::envelope::seal(
+            let plain = util::crypto::envelope::open(old_key, &enc, aad.as_bytes())?;
+            am.env_enc = Set(Some(util::crypto::envelope::seal(
                 new_key,
                 &plain,
                 aad.as_bytes(),
@@ -370,8 +370,8 @@ pub async fn key_rotate(
             report.mcp_envs += 1;
         }
         if let Some(enc) = headers_enc {
-            let plain = util_crypto::envelope::open(old_key, &enc, aad.as_bytes())?;
-            am.headers_enc = Set(Some(util_crypto::envelope::seal(
+            let plain = util::crypto::envelope::open(old_key, &enc, aad.as_bytes())?;
+            am.headers_enc = Set(Some(util::crypto::envelope::seal(
                 new_key,
                 &plain,
                 aad.as_bytes(),

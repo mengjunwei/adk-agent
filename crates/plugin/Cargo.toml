@@ -18,7 +18,6 @@ sha2.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 util.workspace = true
-util-id.workspace = true
 wire.workspace = true
 skill.workspace = true
 mcp-admin.workspace = true
@@ -33,7 +32,7 @@ tracing.workspace = true
 config.workspace = true
 zip.workspace = true
 async-trait.workspace = true
-util-crypto.workspace = true
+util = { workspace = true, features = ["crypto"] }
 db-migration.workspace = true
 adk-core.workspace = true
 kv-memory.workspace = true

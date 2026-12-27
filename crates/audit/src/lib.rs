@@ -17,7 +17,7 @@ fn db_err(e: DbErr) -> AppError {
 
 pub struct AuditRecorderImpl {
     db: db_core::Database,
-    redactor: util_redact::Redactor,
+    redactor: util::redact::Redactor,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -48,7 +48,7 @@ impl AuditRecorderImpl {
     pub fn new(db: db_core::Database) -> Self {
         Self {
             db,
-            redactor: util_redact::Redactor::new(),
+            redactor: util::redact::Redactor::new(),
         }
     }
 
@@ -144,7 +144,7 @@ impl AuditRecorder for AuditRecorderImpl {
     fn record(&self, entry: AuditEntry) -> BoxFuture<'static, Result<(), util::ErrorEnvelope>> {
         let this = AuditRecorderImpl {
             db: self.db.clone(),
-            redactor: util_redact::Redactor::new(),
+            redactor: util::redact::Redactor::new(),
         };
         Box::pin(async move { this.write(entry).await.map_err(util::ErrorEnvelope::from) })
     }
@@ -161,7 +161,7 @@ impl http_api::audit::AuditQueryProvider for AuditRecorderImpl {
     ) -> BoxFuture<'static, util::AppResult<Vec<http_api::audit::AuditLogRow>>> {
         let this = AuditRecorderImpl {
             db: self.db.clone(),
-            redactor: util_redact::Redactor::new(),
+            redactor: util::redact::Redactor::new(),
         };
         Box::pin(async move {
             let q = AuditQuery {

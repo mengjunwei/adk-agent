@@ -46,7 +46,7 @@ async fn cache_roundtrip_with_ttl() {
     let Some(kv) = kv else { return };
     assert!(kv.descriptor().has(kv_core::Capability::Cache));
     let cache = kv.cache();
-    let key = format!("adk:t:{}", util_id::new_id());
+    let key = format!("adk:t:{}", util::id::new_id());
     cache
         .set_with_ttl(
             key.clone(),
@@ -77,7 +77,7 @@ async fn pubsub_and_queue_roundtrip() {
     let Some(addr) = redis_addr() else { return };
     let kv = kv_redis::KvRedis::connect(&[addr]).await.ok();
     let Some(kv) = kv else { return };
-    let topic = format!("t-{}", util_id::new_id());
+    let topic = format!("t-{}", util::id::new_id());
     // PubSub：RESP 家族共同能力（消费经 kv_core::Subscription Stream）
     use futures::StreamExt;
     let ps = kv.pubsub();

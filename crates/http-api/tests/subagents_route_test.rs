@@ -33,9 +33,9 @@ async fn body_json(resp: axum::response::Response) -> serde_json::Value {
 
 /// 以夹具同 secret（minimal_state 用 [3u8; 32]）签 access token。
 fn signed_access_token(user_id: Uuid) -> String {
-    let issuer = util_crypto::jwt::JwtIssuer::new(&[3u8; 32]);
+    let issuer = util::crypto::jwt::JwtIssuer::new(&[3u8; 32]);
     let now = chrono::Utc::now().timestamp();
-    let claims = util_crypto::jwt::Claims {
+    let claims = util::crypto::jwt::Claims {
         sub: user_id.to_string(),
         exp: now + 600,
         iat: now - 60,

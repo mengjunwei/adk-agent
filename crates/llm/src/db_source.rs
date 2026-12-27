@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use sea_orm::QueryOrder;
 use sea_orm::entity::prelude::*;
+use util::crypto::KeyProvider;
 use util::{AppError, AppResult};
-use util_crypto::KeyProvider;
 use uuid::Uuid;
 
 use crate::source::{ModelSource, ProviderProtocol, ResolvedModel};
@@ -234,7 +234,7 @@ impl ModelSource for DbModelSource {
         let sealed = provider
             .api_key_enc
             .ok_or_else(|| AppError::Invalid("provider 未配置 api_key".into()))?;
-        let plain = util_crypto::envelope::open(
+        let plain = util::crypto::envelope::open(
             &master,
             &sealed,
             &api_key_aad(model.tenant_id, provider.id),

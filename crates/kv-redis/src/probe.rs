@@ -57,7 +57,7 @@ pub async fn probe_backend(client: &redis::Client) -> AppResult<kv_core::Backend
         .query_async(&mut conn)
         .await
         .unwrap_or_default();
-    let probe_key = format!("adk:probe:{}", util_id::new_id());
+    let probe_key = format!("adk:probe:{}", util::id::new_id());
     let streams_ok = redis::cmd("XADD")
         .arg(&probe_key)
         .arg("*")

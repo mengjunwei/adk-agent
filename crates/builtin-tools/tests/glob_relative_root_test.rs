@@ -31,7 +31,7 @@ async fn glob_and_grep_survive_relative_root() {
         Arc::new(builtin_tools::FileLocks::default()),
         Arc::new(tools::OutputGovernor::new(
             64 * 1024,
-            util_redact::Redactor::new(),
+            util::redact::Redactor::new(),
         )),
     );
     let ctx: Arc<dyn adk_core::ToolContext> = Arc::new(StubCtx {});

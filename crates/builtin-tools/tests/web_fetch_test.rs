@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use adk_core::{EventActions, ToolContext};
 use builtin_tools::{WebFetchOutput, WebFetcher, web_fetch_tool};
 use tools::OutputGovernor;
-use util_redact::Redactor;
+use util::redact::Redactor;
 
 /// 记录调用参数的假抓取器（url/prompt 透传断言）。
 struct RecordingFetcher {

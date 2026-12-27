@@ -1298,7 +1298,7 @@ async fn g3_real_builtin_registry_wraps_write_and_edit_without_changing_construc
         tr_root,
         Arc::new(tools::OutputGovernor::new(
             64 * 1024,
-            util_redact::Redactor::new(),
+            util::redact::Redactor::new(),
         )),
     );
     let raw_reg = super::build_builtin_toolset(storage, env.gate.clone(), None, None, tool_results);

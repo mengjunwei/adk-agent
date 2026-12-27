@@ -14,7 +14,7 @@ pub struct Inner {
     pub tenant_team: Arc<authz::TenantTeamService>,
     pub sessions: Arc<session::SessionService>,
     pub transcript: transcript::TranscriptStore,
-    pub key: Arc<dyn util_crypto::KeyProvider>,
+    pub key: Arc<dyn util::crypto::KeyProvider>,
     // 审批域恒开（设计 §1.3）：approve/ask-answer 直调 approval 域（P4 起 legacy
     // `AgentService` 已退役——审批回填不再经 agent 挂点）。
     pub approval: Option<Arc<approval::ApprovalGateImpl>>,

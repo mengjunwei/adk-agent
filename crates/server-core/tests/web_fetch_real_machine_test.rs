@@ -21,7 +21,7 @@ fn trunc_for_log(s: &str) -> String {
 /// 固定探针密钥（与 seed 信封加密同钥——不依赖环境变量；lib.rs 测试同款惯例）。
 struct FixedProbeKey;
 
-impl util_crypto::KeyProvider for FixedProbeKey {
+impl util::crypto::KeyProvider for FixedProbeKey {
     fn master_key(&self) -> AppResult<[u8; 32]> {
         Ok([7u8; 32])
     }
@@ -85,7 +85,7 @@ async fn seeded_db() -> AppResult<(db_core::Database, uuid::Uuid)> {
         .insert(db.conn())
         .await,
     );
-    let sealed = util_crypto::envelope::seal(
+    let sealed = util::crypto::envelope::seal(
         &[7u8; 32],
         b"sk-real-machine-probe",
         &llm::api_key_aad(tenant, provider_id),

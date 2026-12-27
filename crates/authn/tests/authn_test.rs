@@ -4,8 +4,8 @@
 use authn::{ACCESS_TTL_SECS, AccountPatch, AuthService};
 use db_core::Database;
 use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Statement};
-use util_crypto::jwt::JwtIssuer;
-use util_crypto::password::hash_password;
+use util::crypto::jwt::JwtIssuer;
+use util::crypto::password::hash_password;
 use uuid::Uuid;
 
 async fn setup() -> (AuthService, db_core::Database, Uuid, Uuid) {
