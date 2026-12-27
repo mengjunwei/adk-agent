@@ -1,0 +1,108 @@
+diff --git a/es/hooks/useAlign.js b/es/hooks/useAlign.js
+index 3532e7ca1b0d557be5765a75aba017120cf112fd..671ce58bed0984948bfa67ce08b33f64753584f5 100644
+--- a/es/hooks/useAlign.js
++++ b/es/hooks/useAlign.js
+@@ -117,6 +117,20 @@ export default function useAlign(open, popupEle, target, placement, builtinPlace
+       var originRight = popupElement.style.right;
+       var originBottom = popupElement.style.bottom;
+       var originOverflow = popupElement.style.overflow;
++      // [item166 stale-layout fix] Pre-mutation geometry read. See note at the
++      // popupRect recovery below.
++      var item166PreRect = popupElement.getBoundingClientRect();
++      var item166ParseInline = function (v) {
++        if (!v) return 0;
++        var m = /^(-?[\d.]+)(px|vw|vh)?$/.exec(String(v).trim());
++        if (!m) return 0;
++        var num = parseFloat(m[1]);
++        if (m[2] === 'vw') return (num / 100) * (win.innerWidth || doc.documentElement.clientWidth || 0);
++        if (m[2] === 'vh') return (num / 100) * (win.innerHeight || doc.documentElement.clientHeight || 0);
++        return num;
++      };
++      var item166PreLeft = item166ParseInline(originLeft);
++      var item166PreTop = item166ParseInline(originTop);
+ 
+       // Placement
+       var placementInfo = _objectSpread(_objectSpread({}, builtinPlacements[placement]), popupAlign);
+@@ -158,7 +172,27 @@ export default function useAlign(open, popupEle, target, placement, builtinPlace
+           height: rect.height
+         };
+       }
+-      var popupRect = popupElement.getBoundingClientRect();
++      var popupRectRaw = popupElement.getBoundingClientRect();
++      // [item166 stale-layout fix] If the post-reset read equals the
++      // pre-mutation read, this engine defers layout to paint time and the raw
++      // value is the parked/previous position, not the zero-anchored one.
++      // Recover: zero-anchored rect = pre-mutation rect minus the current
++      // inline offsets (both reads are paint-consistent with those offsets).
++      // Mathematically identical to the raw read when the engine is
++      // synchronous (raw != pre, gate below fails), so behavior is unchanged
++      // on older engines. Gated on non-zero pre geometry: jsdom returns
++      // all-zero rects where the original path must be kept (vitest).
++      var popupRect;
++      if ((item166PreRect.width > 0 || item166PreRect.height > 0) && Math.abs(popupRectRaw.x - item166PreRect.x) < 0.5 && Math.abs(popupRectRaw.y - item166PreRect.y) < 0.5) {
++        popupRect = {
++          x: item166PreRect.x - item166PreLeft,
++          y: item166PreRect.y - item166PreTop,
++          width: popupRectRaw.width,
++          height: popupRectRaw.height
++        };
++      } else {
++        popupRect = popupRectRaw;
++      }
+       var _win$getComputedStyle2 = win.getComputedStyle(popupElement),
+         height = _win$getComputedStyle2.height,
+         width = _win$getComputedStyle2.width;
+diff --git a/lib/hooks/useAlign.js b/lib/hooks/useAlign.js
+index 3b1a5c79c5529a71761f9215334b5105b5df426f..557abd71337022e5e6f1014fedea3dca9ca16e4e 100644
+--- a/lib/hooks/useAlign.js
++++ b/lib/hooks/useAlign.js
+@@ -125,6 +125,20 @@ function useAlign(open, popupEle, target, placement, builtinPlacements, popupAli
+       var originRight = popupElement.style.right;
+       var originBottom = popupElement.style.bottom;
+       var originOverflow = popupElement.style.overflow;
++      // [item166 stale-layout fix] Pre-mutation geometry read. See note at the
++      // popupRect recovery below.
++      var item166PreRect = popupElement.getBoundingClientRect();
++      var item166ParseInline = function (v) {
++        if (!v) return 0;
++        var m = /^(-?[\d.]+)(px|vw|vh)?$/.exec(String(v).trim());
++        if (!m) return 0;
++        var num = parseFloat(m[1]);
++        if (m[2] === 'vw') return (num / 100) * (win.innerWidth || doc.documentElement.clientWidth || 0);
++        if (m[2] === 'vh') return (num / 100) * (win.innerHeight || doc.documentElement.clientHeight || 0);
++        return num;
++      };
++      var item166PreLeft = item166ParseInline(originLeft);
++      var item166PreTop = item166ParseInline(originTop);
+ 
+       // Placement
+       var placementInfo = (0, _objectSpread2.default)((0, _objectSpread2.default)({}, builtinPlacements[placement]), popupAlign);
+@@ -166,7 +180,27 @@ function useAlign(open, popupEle, target, placement, builtinPlacements, popupAli
+           height: rect.height
+         };
+       }
+-      var popupRect = popupElement.getBoundingClientRect();
++      var popupRectRaw = popupElement.getBoundingClientRect();
++      // [item166 stale-layout fix] If the post-reset read equals the
++      // pre-mutation read, this engine defers layout to paint time and the raw
++      // value is the parked/previous position, not the zero-anchored one.
++      // Recover: zero-anchored rect = pre-mutation rect minus the current
++      // inline offsets (both reads are paint-consistent with those offsets).
++      // Mathematically identical to the raw read when the engine is
++      // synchronous (raw != pre, gate below fails), so behavior is unchanged
++      // on older engines. Gated on non-zero pre geometry: jsdom returns
++      // all-zero rects where the original path must be kept (vitest).
++      var popupRect;
++      if ((item166PreRect.width > 0 || item166PreRect.height > 0) && Math.abs(popupRectRaw.x - item166PreRect.x) < 0.5 && Math.abs(popupRectRaw.y - item166PreRect.y) < 0.5) {
++        popupRect = {
++          x: item166PreRect.x - item166PreLeft,
++          y: item166PreRect.y - item166PreTop,
++          width: popupRectRaw.width,
++          height: popupRectRaw.height
++        };
++      } else {
++        popupRect = popupRectRaw;
++      }
+       var _win$getComputedStyle2 = win.getComputedStyle(popupElement),
+         height = _win$getComputedStyle2.height,
+         width = _win$getComputedStyle2.width;
