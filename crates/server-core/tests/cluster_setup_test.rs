@@ -341,7 +341,7 @@ async fn goal_unattended_run_does_not_acquire_session_lease() {
         ..Default::default()
     })
     .unwrap_or_else(|e| panic!("对象存储构造失败：{e}"));
-    let sessions = Arc::new(session_store::DbSessionService::new(
+    let sessions = Arc::new(session::DbSessionService::new(
         db.clone(),
         transcript::TranscriptStore::new(db.clone(), objects),
     ));

@@ -77,7 +77,7 @@ struct Rig {
     /// 业务库门面（raw SQL 注入出口：记账故障注入用，L2-1 测试）。
     db: db_core::Database,
     runs: Arc<SqliteRunStore>,
-    sessions: Arc<session_store::DbSessionService>,
+    sessions: Arc<session::DbSessionService>,
     llm: Arc<ScriptedLlm>,
     goals: Arc<GoalStore>,
     lifecycle: Arc<GoalLifecycle>,
@@ -128,7 +128,7 @@ impl Rig {
             Err(e) => panic!("对象存储构造失败：{e}"),
         };
         let transcript = transcript::TranscriptStore::new(db.clone(), objects);
-        let sessions = Arc::new(session_store::DbSessionService::new(db.clone(), transcript));
+        let sessions = Arc::new(session::DbSessionService::new(db.clone(), transcript));
         // run store：独立 SQLite 文件（双池裁决，Task 5）
         let file =
             std::env::temp_dir().join(format!("goal-lc-runs-{}.db", Uuid::now_v7().simple()));

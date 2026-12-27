@@ -273,7 +273,7 @@ async fn h2_repeated_approve_after_consumption_leaves_no_row_and_next_call_still
 }
 
 fn build_gov(
-    sessions: Arc<session_store::DbSessionService>,
+    sessions: Arc<session::DbSessionService>,
     tenant: Uuid,
     model: Arc<dyn Llm>,
     toolset: Arc<dyn adk_core::Toolset>,

@@ -161,7 +161,7 @@ impl Rig {
             Ok(s) => s,
             Err(e) => panic!("对象存储构造失败：{e}"),
         };
-        let sessions = Arc::new(session_store::DbSessionService::new(
+        let sessions = Arc::new(session::DbSessionService::new(
             db.clone(),
             transcript::TranscriptStore::new(db.clone(), objects),
         ));

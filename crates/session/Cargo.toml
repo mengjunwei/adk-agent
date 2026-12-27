@@ -15,6 +15,8 @@ default = ["sqlite"]
 sqlite = ["db-core/sqlite", "db-entities/sqlite"]
 mysql = ["db-core/mysql", "db-entities/mysql"]
 postgres = ["db-core/postgres", "db-entities/postgres"]
+# 测试支撑（原 session-store feature，item 170 期 1 并入随迁）：Database::test_sqlite 夹具
+test-support = ["db-core/test-support"]
 
 [dependencies]
 util.workspace = true
@@ -28,9 +30,15 @@ sea-orm.workspace = true
 chrono.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+# store 模块（原 session-store crate，item 170 期 1 并入）新增依赖面
+adk-core.workspace = true           # codec：Event/Part/FinishReason 等框架类型具名
+adk-session.workspace = true        # DbSessionService 实现 adk_session::SessionService trait + 内存视图
+async-trait.workspace = true        # store service 的 async_trait impl
+serde.workspace = true              # store codec RowMeta derive
 
 [dev-dependencies]
 db-entities = { workspace = true, features = ["test-support"] } # 集成测试夹具（db_entities::fixtures）
 config.workspace = true
-db-migration.workspace = true
+db-migration = { workspace = true, features = ["sqlite", "test-support"] } # store 集成测试真迁移（原 session-store dev 口径）
+db-core = { workspace = true, features = ["test-support"] } # Database::test_sqlite（原 session-store dev 口径）
 tokio.workspace = true

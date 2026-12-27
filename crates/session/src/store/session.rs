@@ -3,7 +3,7 @@ use adk_core::Event;
 use adk_session::{Events, Session, State};
 use chrono::{DateTime, Utc};
 
-use crate::state::MemState;
+use crate::store::state::MemState;
 
 pub struct MemEvents {
     events: Vec<Event>,

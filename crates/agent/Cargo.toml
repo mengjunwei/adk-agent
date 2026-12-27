@@ -23,7 +23,7 @@ postgres = ["adk-session/postgres"]
 [dependencies]
 wire.workspace = true
 llm.workspace = true
-session-store.workspace = true
+session.workspace = true
 tools.workspace = true
 attachments.workspace = true
 transcript.workspace = true

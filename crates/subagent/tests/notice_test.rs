@@ -15,7 +15,7 @@ use adk_session::{CreateRequest, SessionService as _};
 use goal::{RunActivityHook as _, RunOutcomeSink};
 use sea_orm::{ActiveModelTrait, ColumnTrait as _, EntityTrait as _, QueryFilter as _, Set};
 use serde_json::json;
-use session_store::DbSessionService;
+use session::DbSessionService;
 use subagent::SubagentActivityHook;
 use subagent::host::{SessionSteerer, SteerAttempt, SubagentEventSink};
 use subagent::notice::SubagentOutcomeSink;

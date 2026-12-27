@@ -149,8 +149,12 @@ adk-agent/
 │  │  ├─ agent          运行服务薄适配：adk-runner Runner 装配（run/steer/interrupt）
 │  │  │                 + adk-core Event → wire SSE 事件翻译 + 经 transcript 持久化
 │  │  │                 + 会话互斥（进程内存视图；事实在 session_assignments 表 + 租约）
-│  │  ├─ session-store  adk-session SessionService trait 的三库实现（SQLite/MySQL/PG，
-│  │  │                 后端为 transcript/session_events；MySQL 无内置后端属自研适配点）
+│  │  ├─ session        会话域（item 170 期 1 起原 session-store crate 并入为内含 store
+│  │  │                 模块，合并件定层 L2——agent→session 同层横向先例 agent→tools/llm；
+│  │  │                 上游 adk-session「service + stores 同 crate」同形）：
+│  │  │                 业务面——配置合并 / 历史回放 / fork 语义 / 级联删除（FK 化）；
+│  │  │                 存储面（store 模块）——adk_session SessionService trait 的三库实现
+│  │  │                 （SQLite/MySQL/PG，后端为 transcript/session_events；MySQL 无内置后端属自研适配点）
 │  │  ├─ tools          工具装配薄适配：adk-core::Tool/Toolset 注册、并发策略、输出治理
 │  │  │                 三段管线（压缩→截断→脱敏）/ 审批回调桥（ApprovalStore 注入）
 │  │  │                 + builtin 模块（原 builtin-tools crate，item 160 期 3 并入，与上游
@@ -180,7 +184,6 @@ adk-agent/
 │  │  │                 + refresh 轮换（无黑名单，消除 fail-closed）
 │  │  │                 authz——组织树 / 角色 / 授权簿 grants / 祖孙闭包继承 / 六步判定
 │  │  │                 + 短 TTL 缓存（kv-core 随并入带入）
-│  │  ├─ session        会话服务：配置合并 / 历史回放 / fork 语义 / 级联删除（FK 化）
 │  │  ├─ mcp            MCP 域服务：L2 装配薄适配（配置映射/命名空间/探活）+ admin 模块
 │  │  │                 管理面（原 mcp-admin crate，item 160 期 4 并入，feature "admin"
 │  │  │                 门控）：mcp_servers 配置 CRUD/加密/失效广播；配置消费走
@@ -206,7 +209,7 @@ adk-agent/
 |---|---|---|
 | 基础设施 | L0 | 不依赖任何上层；层内允许 util←config/telemetry 等单向细依赖 |
 | 数据与持久化、缓存/集群协调 | L1（基础设施上层） | transcript→storage（item 160 期 2 起为内含模块）、transcript→lease 允许（同层内单向）；不依赖内核/域 |
-| Agent 内核 | L2 | 依赖 L0/L1；内核 crate 间单向（agent→tools/llm；session-store→transcript） |
+| Agent 内核 | L2 | 依赖 L0/L1；内核 crate 间单向（agent→tools/llm/session；session→transcript） |
 | 业务域 | L3 | 依赖 L0-L2；**域间禁止横向依赖**（共享抽内核或基础设施） |
 | 装配 | L4 | 只被 bins/apps 依赖；依赖全部下层 |
 
@@ -225,7 +228,7 @@ adk-agent/
 
 | feature（bins/server 上） | 拉入的 crate | 关闭影响 |
 |---|---|---|
-| `agent`（不可关） | agent/llm/tools（含 builtin 模块）/session-store/wire/session/transcript + adk-rust 框架依赖（adk-core/adk-model/adk-runner/adk-agent/adk-tool/adk-session，含 McpToolset 与压缩配置） | 对话核心（含会话服务与 MCP 客户端挂载），恒开 |
+| `agent`（不可关） | agent/llm/tools（含 builtin 模块）/session（含 store 模块）/wire/transcript + adk-rust 框架依赖（adk-core/adk-model/adk-runner/adk-agent/adk-tool/adk-session，含 McpToolset 与压缩配置） | 对话核心（含会话服务与 MCP 客户端挂载），恒开 |
 | `auth`（不可关） | auth（authn/authz 模块）/db-* | 认证与租户隔离基座，恒开 |
 | `mcp` | mcp（含 admin 管理面模块） | 无 MCP 管理 API/探测；agent 的 MCP 工具挂载仍在（adk-tool McpToolset 随 `agent` 恒开）；skill 域（已落地）依赖此管理面为**运行时工具供给**（mcp 动态工具不进 allowed-tools 快照，Permissive 兜底）而非 crate feature——adk-skill/adk-plugin 3.0.0 均无 mcp feature（mcp 在 adk-tool），原"feature 图声明 `= ["mcp"]`"表述与锁定源码不符，2026-12-06 偏差留痕更正 |
 | `attachments` | attachments（含 artifact 模块） | 无图片/文档归一化与出站产物服务；>64KB 事件外置路径仍在（storage 属基座） |

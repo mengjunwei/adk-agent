@@ -633,7 +633,7 @@ pub(crate) async fn build_domain_services(
             db.as_ref().clone(),
             storage.clone(),
         )),
-        sessions: Arc::new(session_store::DbSessionService::new(
+        sessions: Arc::new(session::DbSessionService::new(
             db.as_ref().clone(),
             transcript::TranscriptStore::new(db.as_ref().clone(), storage.clone()),
         )),
@@ -1486,7 +1486,7 @@ pub struct SubagentAssemblyInput<'a> {
     /// 事件旁路总线（BusSubagentSink 消费——父会话频道 fire-and-forget）。
     pub bus: bus::EventBus,
     /// 子会话 get-or-create + 标注通道（DbSessionService 具体类型——标注钩子消费）。
-    pub sessions: Arc<session_store::DbSessionService>,
+    pub sessions: Arc<session::DbSessionService>,
     /// 对象存储（fork 复制臂 transcript 构造源——TranscriptStore 不可 Clone，
     /// host 持独立实例，与 sessions 内部实例分离）。
     pub storage: transcript::storage::ObjectStorage,
@@ -1751,7 +1751,7 @@ pub async fn assemble_goal(
         None => worker_cfg,
     };
     let store = Arc::new(goal::GoalStore::new(input.db.as_ref().clone()));
-    let sessions = Arc::new(session_store::DbSessionService::new(
+    let sessions = Arc::new(session::DbSessionService::new(
         input.db.as_ref().clone(),
         transcript::TranscriptStore::new(input.db.as_ref().clone(), input.storage.clone()),
     ));
@@ -1958,7 +1958,7 @@ struct TeamRunnerProvider {
     ledger: Arc<dyn adk_core::ActionLedger>,
     approval_gate: Arc<dyn adk_core::ApprovalStore>,
     window_slot: agent::SharedWindowSlot,
-    sessions: Arc<session_store::DbSessionService>,
+    sessions: Arc<session::DbSessionService>,
     /// 统一提示词框架预组装成品（装配期 compose 一次——含 env 探测 await）
     goal_base_instruction: String,
     approval_hint: Option<&'static str>,
@@ -2111,7 +2111,7 @@ pub(crate) async fn assemble_subagent_for_serve(
     if !cfg.subagent.enabled {
         return Ok(None);
     }
-    let sessions = Arc::new(session_store::DbSessionService::new(
+    let sessions = Arc::new(session::DbSessionService::new(
         db.as_ref().clone(),
         transcript::TranscriptStore::new(db.as_ref().clone(), ds.storage.clone()),
     ));
@@ -2178,7 +2178,7 @@ pub(crate) async fn assemble_goal_for_serve(
     }
     let approval_service = ds.approval_gate.approval_service();
     // 会话持久路径（worker ensure_session 与 lifecycle start_goal 共用同一实例）
-    let sessions = Arc::new(session_store::DbSessionService::new(
+    let sessions = Arc::new(session::DbSessionService::new(
         db.as_ref().clone(),
         transcript::TranscriptStore::new(db.as_ref().clone(), ds.storage.clone()),
     ));

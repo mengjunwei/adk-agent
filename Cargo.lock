@@ -449,7 +449,6 @@ dependencies = [
  "serde",
  "serde_json",
  "session",
- "session-store",
  "sha2 0.10.9",
  "sqlx",
  "tokio",
@@ -2979,7 +2978,7 @@ dependencies = [
  "futures",
  "sea-orm",
  "serde_json",
- "session-store",
+ "session",
  "tokio",
  "tokio-util",
  "tools",
@@ -3233,7 +3232,6 @@ dependencies = [
  "serde",
  "serde_json",
  "session",
- "session-store",
  "sha2 0.10.9",
  "skill",
  "subagent",
@@ -6432,7 +6430,6 @@ dependencies = [
  "serde",
  "serde_json",
  "session",
- "session-store",
  "sha2 0.10.9",
  "skill",
  "subagent",
@@ -6462,26 +6459,6 @@ dependencies = [
 name = "session"
 version = "0.1.0"
 dependencies = [
- "chrono",
- "config",
- "db-core",
- "db-entities",
- "db-migration",
- "llm",
- "sea-orm",
- "serde_json",
- "tokio",
- "tracing",
- "transcript",
- "util",
- "uuid",
- "wire",
-]
-
-[[package]]
-name = "session-store"
-version = "0.1.0"
-dependencies = [
  "adk-core",
  "adk-session",
  "async-trait",
@@ -6490,6 +6467,7 @@ dependencies = [
  "db-core",
  "db-entities",
  "db-migration",
+ "llm",
  "sea-orm",
  "serde",
  "serde_json",
@@ -6498,6 +6476,7 @@ dependencies = [
  "transcript",
  "util",
  "uuid",
+ "wire",
 ]
 
 [[package]]
@@ -7013,7 +6992,7 @@ dependencies = [
  "goal",
  "sea-orm",
  "serde_json",
- "session-store",
+ "session",
  "tokio",
  "tokio-util",
  "tracing",

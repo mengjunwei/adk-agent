@@ -6,11 +6,7 @@ use adk_session::{CreateRequest, SessionService};
 use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 
 /// 组装 (svc, db, session_id)：seed FK 父行 → create 会话（append 的存在性前提）。
-async fn setup_with_session() -> (
-    session_store::DbSessionService,
-    db_core::Database,
-    uuid::Uuid,
-) {
+async fn setup_with_session() -> (session::DbSessionService, db_core::Database, uuid::Uuid) {
     let db = db_core::Database::test_sqlite()
         .await
         .unwrap_or_else(|e| panic!("前置步骤失败: {e:?}"));
@@ -27,7 +23,7 @@ async fn setup_with_session() -> (
     })
     .unwrap_or_else(|e| panic!("前置步骤失败: {e}"));
     let transcript = transcript::TranscriptStore::new(db.clone(), store);
-    let svc = session_store::DbSessionService::new(db.clone(), transcript);
+    let svc = session::DbSessionService::new(db.clone(), transcript);
 
     // seed FK 父行（tenants/users——sessions 外键依赖）
     let tenant = uuid::Uuid::now_v7();

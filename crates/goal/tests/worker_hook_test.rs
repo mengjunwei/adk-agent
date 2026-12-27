@@ -91,7 +91,7 @@ async fn sqlite_runs() -> Arc<SqliteRunStore> {
 }
 
 /// 会话服务夹具（DbSessionService + test_sqlite 业务库）。
-async fn sessions_fixture() -> Arc<session_store::DbSessionService> {
+async fn sessions_fixture() -> Arc<session::DbSessionService> {
     let db = db_core::Database::test_sqlite()
         .await
         .unwrap_or_else(|e| panic!("test_sqlite 失败：{e:?}"));
@@ -109,13 +109,13 @@ async fn sessions_fixture() -> Arc<session_store::DbSessionService> {
     .unwrap_or_else(|e| panic!("对象存储构造失败：{e}"));
     let transcript = transcript::TranscriptStore::new(db.clone(), store);
     seed_identity(&db).await;
-    Arc::new(session_store::DbSessionService::new(db, transcript))
+    Arc::new(session::DbSessionService::new(db, transcript))
 }
 
 /// worker 夹具：工厂（工具集可变）+ cfg（activity_hook 注入）。
 fn make_worker(
     runs: &Arc<SqliteRunStore>,
-    sessions: &Arc<session_store::DbSessionService>,
+    sessions: &Arc<session::DbSessionService>,
     llm: &Arc<ScriptedLlm>,
     tools: Vec<Arc<dyn Tool>>,
     hook: Arc<RecordingHook>,

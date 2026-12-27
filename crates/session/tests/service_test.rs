@@ -36,13 +36,13 @@ fn user_event(text: &str) -> Event {
 /// 组装 (db, transcript, svc)：先 seed FK 依赖行再装配服务。
 /// sessions.owner_user_id → users.id（fk_sessions_owner）、users.tenant_id → tenants.id
 /// 须先行存在——旧测试吞错假绿掩盖了缺 seed 的 insert 失败，显形后补齐。
-async fn setup_svc(tenant: uuid::Uuid, owner: uuid::Uuid) -> session_store::DbSessionService {
+async fn setup_svc(tenant: uuid::Uuid, owner: uuid::Uuid) -> session::DbSessionService {
     let (db, store) = setup()
         .await
         .unwrap_or_else(|e| panic!("前置步骤失败: {e}"));
     seed_tenant_user(&db, tenant, owner).await;
     let transcript = transcript::TranscriptStore::new(db.clone(), store);
-    session_store::DbSessionService::new(db, transcript)
+    session::DbSessionService::new(db, transcript)
 }
 
 /// seed 租户与用户行（create 的 sessions 行外键依赖）。
@@ -124,7 +124,7 @@ fn identity_of(tenant: &uuid::Uuid, owner: &uuid::Uuid, sid: &str) -> adk_core::
 }
 
 async fn get(
-    svc: &session_store::DbSessionService,
+    svc: &session::DbSessionService,
     tenant: &uuid::Uuid,
     owner: &uuid::Uuid,
     sid: &str,

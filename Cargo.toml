@@ -27,7 +27,6 @@ kv-core = { path = "crates/kv-core" }
 # 内部 crate（L2 内核层，计划 3 —— D8 后形态）
 wire = { path = "crates/wire" }
 llm = { path = "crates/llm" }
-session-store = { path = "crates/session-store" }
 tools = { path = "crates/tools" }
 mcp = { path = "crates/mcp" }
 attachments = { path = "crates/attachments" }

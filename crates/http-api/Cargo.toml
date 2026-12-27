@@ -46,7 +46,6 @@ auth.workspace = true                  # 认证+组织权限（原 authn/authz�
 session.workspace = true
 agent.workspace = true            # 契约 A/B（AgentService/RunInput/EventSink/SessionLease，Task 11 装配）
 llm = { workspace = true, features = ["test-support"] } # 契约 E（ModelResolver；test-support 供 MockLlm，Task 11）
-session-store.workspace = true    # 契约 G（DbSessionService——AgentDeps.sessions 装配，Task 11）
 attachments = { workspace = true, features = ["artifact"] } # AttachmentInput/Normalizer + 出站产物管理面（原 artifact crate，期 6 并入 attachments/artifact）
 adk-core.workspace = true         # Arc<dyn Toolset> 等 adk 类型具名（AgentDeps 字段，Task 11）
 async-trait.workspace = true      # BusSink impl agent::EventSink（Task 11）

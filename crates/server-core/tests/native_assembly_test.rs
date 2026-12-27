@@ -29,7 +29,7 @@ async fn test_deps(db: db_core::Database, dir: &std::path::Path) -> Arc<AgentDep
     Arc::new(AgentDeps {
         db: db.clone(),
         transcript: Arc::new(transcript::TranscriptStore::new(db.clone(), s1)),
-        sessions: Arc::new(session_store::DbSessionService::new(
+        sessions: Arc::new(session::DbSessionService::new(
             db.clone(),
             transcript::TranscriptStore::new(db.clone(), s2),
         )),
@@ -143,7 +143,7 @@ async fn native_kernel_assembly_runs_worker_and_stops_on_shutdown_token() {
     .unwrap_or_else(|e| panic!("model: {e}"));
     let session = Uuid::now_v7();
     adk_session::SessionService::create(
-        &session_store::DbSessionService::new(
+        &session::DbSessionService::new(
             db.clone(),
             transcript::TranscriptStore::new(
                 db.clone(),

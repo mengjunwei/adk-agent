@@ -300,7 +300,7 @@ struct RunBook {
 pub struct GoalLifecycle {
     store: std::sync::Arc<GoalStore>,
     runs: std::sync::Arc<dyn DurableRunStore>,
-    sessions: std::sync::Arc<session_store::DbSessionService>,
+    sessions: std::sync::Arc<session::DbSessionService>,
     sink: std::sync::Arc<dyn GoalEventSink>,
     cfg: GoalWorkerConfig,
     /// per-run 轮簿（on_started 重置 + 终态条目清扫 / on_usage 暂存 /
@@ -316,7 +316,7 @@ impl GoalLifecycle {
     pub fn new(
         store: std::sync::Arc<GoalStore>,
         runs: std::sync::Arc<dyn DurableRunStore>,
-        sessions: std::sync::Arc<session_store::DbSessionService>,
+        sessions: std::sync::Arc<session::DbSessionService>,
         sink: std::sync::Arc<dyn GoalEventSink>,
         cfg: GoalWorkerConfig,
     ) -> Self {

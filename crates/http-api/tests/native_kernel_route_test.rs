@@ -97,7 +97,7 @@ fn deps_for(
     let source = llm::DbModelSource::new(db.clone(), Arc::new(KProvider));
     Arc::new(AgentDeps {
         transcript: Arc::new(transcript::TranscriptStore::new(db.clone(), s1)),
-        sessions: Arc::new(session_store::DbSessionService::new(
+        sessions: Arc::new(session::DbSessionService::new(
             db.clone(),
             transcript::TranscriptStore::new(db.clone(), s2),
         )),

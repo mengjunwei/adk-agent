@@ -182,7 +182,7 @@ impl RunOutcomeSink for NoopSink {
 struct Rig {
     db: db_core::Database,
     runs: Arc<SqliteRunStore>,
-    sessions: Arc<session_store::DbSessionService>,
+    sessions: Arc<session::DbSessionService>,
     launches: Arc<LaunchStore>,
     host: Arc<PlatformSubagentHost>,
     spy: Arc<SinkSpy>,
@@ -219,7 +219,7 @@ impl Rig {
         // TranscriptStore 不可 Clone（装配惯例：各消费方独立构造）——sessions 内部
         // 实例与 host fork 复制实例分离，同一 db 句柄 + 同 root 后端数据互见
         let transcript = transcript::TranscriptStore::new(db.clone(), objects.clone());
-        let sessions = Arc::new(session_store::DbSessionService::new(db.clone(), transcript));
+        let sessions = Arc::new(session::DbSessionService::new(db.clone(), transcript));
         // run store：独立 SQLite 文件（双池裁决）
         let file =
             std::env::temp_dir().join(format!("subagent-e2e-runs-{}.db", Uuid::now_v7().simple()));

@@ -151,7 +151,7 @@ async fn runs_store() -> Arc<dyn DurableRunStore> {
 }
 
 /// 持久会话路径（DbSessionService + local 对象存储——goal 装配同款）。
-async fn sessions_of(db: &db_core::Database) -> Arc<session_store::DbSessionService> {
+async fn sessions_of(db: &db_core::Database) -> Arc<session::DbSessionService> {
     let root = std::env::temp_dir().join(format!("sa-asm-obj-{}", Uuid::now_v7().simple()));
     std::fs::create_dir_all(&root).ok();
     let objects = transcript::storage::ObjectStorage::new(&config::StorageSection {
@@ -161,7 +161,7 @@ async fn sessions_of(db: &db_core::Database) -> Arc<session_store::DbSessionServ
         ..Default::default()
     })
     .unwrap_or_else(|e| panic!("对象存储构造失败：{e}"));
-    Arc::new(session_store::DbSessionService::new(
+    Arc::new(session::DbSessionService::new(
         db.clone(),
         transcript::TranscriptStore::new(db.clone(), objects),
     ))
@@ -181,7 +181,7 @@ async fn assembly_input<'a>(
     db: &db_core::Database,
     runs: Arc<dyn DurableRunStore>,
     bus: &bus::EventBus,
-    sessions: Arc<session_store::DbSessionService>,
+    sessions: Arc<session::DbSessionService>,
     registry: Arc<SteerRegistry>,
 ) -> server_core::SubagentAssemblyInput<'a> {
     // fork 复制臂 transcript 源（TranscriptStore 不可 Clone 惯例——独立构造 local
@@ -471,7 +471,7 @@ async fn sweeper_removes_orphan_launches() {
 fn scripted_provider(
     llm: Arc<ScriptedLlm>,
     runs: Arc<dyn DurableRunStore>,
-    sessions: Arc<session_store::DbSessionService>,
+    sessions: Arc<session::DbSessionService>,
     app_name: String,
 ) -> Arc<dyn goal::RunnerProvider> {
     let closure = move || {

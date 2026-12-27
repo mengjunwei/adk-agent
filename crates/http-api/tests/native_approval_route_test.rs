@@ -234,7 +234,7 @@ impl Rig {
                     .clone()
                     .unwrap_or_else(|| panic!("storage")),
             )),
-            sessions: Arc::new(session_store::DbSessionService::new(
+            sessions: Arc::new(session::DbSessionService::new(
                 db.clone(),
                 transcript::TranscriptStore::new(
                     db.clone(),
@@ -1063,7 +1063,7 @@ async fn cross_node_approve(rig: &Rig, session: Uuid, call_id: &str) -> bool {
                 .clone()
                 .unwrap_or_else(|| panic!("storage")),
         )),
-        sessions: Arc::new(session_store::DbSessionService::new(
+        sessions: Arc::new(session::DbSessionService::new(
             rig.state.db.clone(),
             transcript::TranscriptStore::new(
                 rig.state.db.clone(),

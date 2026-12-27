@@ -287,7 +287,7 @@ async fn goal_enabled_serve_reports_capability() {
 fn scripted_provider(
     llm: Arc<ScriptedLlm>,
     runs: Arc<dyn DurableRunStore>,
-    sessions: Arc<session_store::DbSessionService>,
+    sessions: Arc<session::DbSessionService>,
     app_name: String,
 ) -> Arc<dyn goal::RunnerProvider> {
     let closure = move || {
@@ -411,7 +411,7 @@ async fn goal_enabled_worker_drains_enqueued_run() {
         ..Default::default()
     })
     .unwrap_or_else(|e| panic!("对象存储构造失败：{e}"));
-    let sessions = Arc::new(session_store::DbSessionService::new(
+    let sessions = Arc::new(session::DbSessionService::new(
         db.clone(),
         transcript::TranscriptStore::new(db.clone(), objects),
     ));
@@ -715,7 +715,7 @@ async fn two_workers_claim_concurrently_single_winner() {
         ..Default::default()
     })
     .unwrap_or_else(|e| panic!("对象存储构造失败：{e}"));
-    let sessions = Arc::new(session_store::DbSessionService::new(
+    let sessions = Arc::new(session::DbSessionService::new(
         db.clone(),
         transcript::TranscriptStore::new(db.clone(), objects),
     ));
@@ -1039,7 +1039,7 @@ async fn goal_unattended_run_forwards_tool_events_to_bus() {
         ..Default::default()
     })
     .unwrap_or_else(|e| panic!("对象存储构造失败：{e}"));
-    let sessions = Arc::new(session_store::DbSessionService::new(
+    let sessions = Arc::new(session::DbSessionService::new(
         db.clone(),
         transcript::TranscriptStore::new(db.clone(), objects),
     ));

@@ -64,7 +64,7 @@ fn deps_with_board(
     Arc::new(agent::AgentDeps {
         db: fx.db.clone(),
         transcript: Arc::new(transcript::TranscriptStore::new(fx.db.clone(), s1)),
-        sessions: Arc::new(session_store::DbSessionService::new(
+        sessions: Arc::new(session::DbSessionService::new(
             fx.db.clone(),
             transcript::TranscriptStore::new(fx.db.clone(), s2),
         )),

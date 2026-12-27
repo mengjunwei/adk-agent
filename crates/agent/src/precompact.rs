@@ -18,7 +18,7 @@ use adk_core::intra_compaction::{
 use adk_core::{AdkIdentity, Llm, LlmEventSummarizer};
 use adk_runner::IntraInvocationCompactor;
 use adk_session::SessionService as _;
-use session_store::DbSessionService;
+use session::DbSessionService;
 
 use crate::window::USAGE_SEED_KEY;
 

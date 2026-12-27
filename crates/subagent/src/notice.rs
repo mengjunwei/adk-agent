@@ -40,7 +40,7 @@ use adk_core::subagent::subagent_notice;
 use adk_core::{Content, DurableRunStore, LlmResponse, RunFilter, SubagentRecord};
 use adk_session::{GetRequest, SessionService as _};
 use goal::{RunActivityHook, RunContext, RunEnd, RunOutcomeSink};
-use session_store::DbSessionService;
+use session::DbSessionService;
 
 use crate::host::{SessionSteerer, SteerAttempt, SubagentEventSink};
 use crate::store::{LaunchRow, LaunchStore, row_to_launch};
