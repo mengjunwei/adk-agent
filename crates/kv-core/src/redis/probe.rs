@@ -30,35 +30,35 @@ pub fn parse_server_kind(info: &str) -> String {
 
 /// 能力矩阵落地（运行期探测覆盖计划 2 的静态 detect 基线）：
 /// PING 通过即 Cache/PubSub 可用（RESP 家族共同子集）；STREAMS 实测决定 Queue/Streams。
-pub fn descriptor_from_probes(kind: &str, streams_ok: bool) -> kv_core::BackendDescriptor {
-    let mut capabilities = vec![kv_core::Capability::Cache, kv_core::Capability::PubSub]; // bus 只依赖 PubSub（§3.3）
+pub fn descriptor_from_probes(kind: &str, streams_ok: bool) -> crate::BackendDescriptor {
+    let mut capabilities = vec![crate::Capability::Cache, crate::Capability::PubSub]; // bus 只依赖 PubSub（§3.3）
     if streams_ok {
-        capabilities.push(kv_core::Capability::Queue);
-        capabilities.push(kv_core::Capability::Streams);
+        capabilities.push(crate::Capability::Queue);
+        capabilities.push(crate::Capability::Streams);
     }
-    kv_core::BackendDescriptor {
+    crate::BackendDescriptor {
         backend: kind.to_string(),
         capabilities,
     }
 }
 
 /// 启动探测：PING → INFO → XADD 试探（成功即支持 STREAMS）→ DEL 清理试探键。
-pub async fn probe_backend(client: &redis::Client) -> AppResult<kv_core::BackendDescriptor> {
+pub async fn probe_backend(client: &::redis::Client) -> AppResult<crate::BackendDescriptor> {
     let mut conn = client
         .get_multiplexed_async_connection()
         .await
         .map_err(|e| AppError::Upstream(format!("kv 后端连接失败：{e}")))?;
-    redis::cmd("PING")
+    ::redis::cmd("PING")
         .query_async::<String>(&mut conn)
         .await
         .map_err(|e| AppError::Upstream(format!("kv 后端 PING 失败：{e}")))?;
-    let info: String = redis::cmd("INFO")
+    let info: String = ::redis::cmd("INFO")
         .arg("server")
         .query_async(&mut conn)
         .await
         .unwrap_or_default();
     let probe_key = format!("adk:probe:{}", util::id::new_id());
-    let streams_ok = redis::cmd("XADD")
+    let streams_ok = ::redis::cmd("XADD")
         .arg(&probe_key)
         .arg("*")
         .arg("v")
@@ -66,7 +66,7 @@ pub async fn probe_backend(client: &redis::Client) -> AppResult<kv_core::Backend
         .query_async::<String>(&mut conn)
         .await
         .is_ok();
-    let _ = redis::cmd("DEL")
+    let _ = ::redis::cmd("DEL")
         .arg(&probe_key)
         .query_async::<()>(&mut conn)
         .await;

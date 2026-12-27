@@ -14,5 +14,5 @@ pub use probe::{descriptor_from_probes, parse_server_kind, probe_backend};
 /// 测试支撑再导出（feature "test-support"）。
 #[cfg(feature = "test-support")]
 pub mod test_support {
-    pub use crate::fallback::static_probe;
+    pub use super::fallback::static_probe;
 }

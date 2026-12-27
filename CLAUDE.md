@@ -16,10 +16,10 @@ cargo test --workspace
 
 - 裸 `cargo build` / `cargo test` 只覆盖 default-members（bins/server + 桌面壳及其依赖树），不是全量——全量验证必须带 `--workspace`。
 - 单 crate / 单测：`cargo test -p http-api`、`cargo test -p http-api skills_route_test`。集成测试在 `crates/*/tests/`，http-api 经 test_support 夹具（临时文件 SQLite + kv-core memory 后端）进程内起 router，无需网络端口。
-- cluster feature 不在默认集，其腐化不被上面三绿捕获；验证 cluster 面（CI cluster-feature job 同款；P5 起 consensus crate 已退役，五 crate 口径）：
+- cluster feature 不在默认集，其腐化不被上面三绿捕获；验证 cluster 面（CI cluster-feature job 同款；P5 起 consensus crate 已退役，item 160 期 5 起 kv-redis 并入 kv-core——五 crate 口径 + server-core/cluster 形态）：
 
 ```sh
-cargo clippy -p http-api -p server-core -p server -p cluster -p kv-redis --features server/cluster --all-targets -- -D warnings
+cargo clippy -p http-api -p server-core -p server -p cluster -p kv-core --features server-core/cluster --all-targets -- -D warnings
 cargo test -p http-api -p server-core --features cluster
 ```
 
@@ -56,7 +56,7 @@ cargo run -p wire --bin export_ts   # 直写 apps/web/src/api/types/（前端唯
 ## 架构大局
 
 - **模块化单体**（设计 D7）：一个进程装配全部域服务，域间是进程内 trait 调用而非 RPC；集群 = 多个同构无头节点 + 共享存储（kv-redis/chitchat/openraft，全部 cfg(feature = "cluster") 门控）。三端一源：桌面内嵌 server-core（本地 SQLite）、浏览器直连远程、无头节点 ServeDir 托管——全部消费同一 SPA dist 与同一 wire 协议（REST + SSE）。
-- **crate 分层**（依赖只能向下）：L0 基础设施（util 错误信封 / config / telemetry）→ L1 数据（db-core 连接与 TenantScope 网关 / db-entities / db-migration / transcript（含 storage 对象存储模块）/ kv-core（trait + memory 后端））→ L2 内核（wire / llm / tools / agent 等，建在 adk-rust 3.0 框架上）→ L2.5 域（board / goal（含 scheduler 模块）/ subagent / skill / plugin）→ L3 服务端（bus / authn / authz / session / approval（含 sandbox 模块）/ audit / http-api / server-core）→ bins 只组合不写业务。完整树见设计文档 §1.2。
+- **crate 分层**（依赖只能向下）：L0 基础设施（util 错误信封 / config / telemetry）→ L1 数据（db-core 连接与 TenantScope 网关 / db-entities / db-migration / transcript（含 storage 对象存储模块）/ kv-core（trait + memory 后端；redis 后端随 cluster 门控））→ L2 内核（wire / llm / tools / agent 等，建在 adk-rust 3.0 框架上）→ L2.5 域（board / goal（含 scheduler 模块）/ subagent / skill / plugin）→ L3 服务端（bus / authn / authz / session / approval（含 sandbox 模块）/ audit / http-api / server-core）→ bins 只组合不写业务。完整树见设计文档 §1.2。
 - **bins**：`server` 无头节点（main 只透传配置，装配与生命周期在 `server_core::serve`——启动时自动执行迁移）；`admin-cli` 运维面（bootstrap 引导 / 迁移 / 用户与 MCP 管理 / 密钥轮换 / 集群诊断）。
 - **crates/http-api**（axum 唯一入口）：`build_router` 组装全部路由（routes/ 一域一文件）与中间件链（CORS → Origin 白名单 → audit_mw 审计）。响应统一信封 `{code,message,data}`；错误码分段唯一出口在 `util::ErrorCode`（0 成功 / 1000 参数 / 2000 认证 / 3000 权限 / 4000 业务——子段含 4301 模型、4701-4705 组织保护规则 / 5000 数据库 / 6000 上游 / 9000 内部）——新增错误码先在分段表登记。
 - **组织权限层（authn/authz/tenant_team）**：权限码 `域:动作` 分菜单类/资源类，三作用域（平台/租户/团队），字面源 `authz::perms::CATALOG`；判定经 GrantsBook（用户+作用域 30s 缓存、epoch 即时失效；实例级 grants viewer/editor 不缓存，撤销即时生效）。**成员行是权限唯一入口，平台管理员对租户/团队资源无隐式旁路**。组织写面在 `authz::tenant_team::TenantTeamService`（默认租户/团队/项目播种、保护规则 4701-4705）。db-core TenantScope 统一注入 tenant_id 与软删过滤——查询勿绕过它手写租户条件。

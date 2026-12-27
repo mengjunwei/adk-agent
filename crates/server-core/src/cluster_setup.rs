@@ -97,7 +97,7 @@ pub async fn serve_cluster(
         .kv
         .clone()
         .ok_or_else(|| AppError::Invalid("cluster 必须配置 [kv]".into()))?;
-    let kv = Arc::new(kv_redis::KvRedis::connect(&kv_cfg.addrs).await?);
+    let kv = Arc::new(kv_core::redis::KvRedis::connect(&kv_cfg.addrs).await?);
     tracing::info!(descriptor = ?kv.descriptor(), "kv 后端能力探测完成");
 
     // 3) 成员注册（P5）：节点自注册心跳（共享 DB nodes 表）取代 gossip 发现与
@@ -157,7 +157,7 @@ pub async fn serve_cluster(
         // subscribe_session 不再被 Redis 抖动打死成 6001），发布远端优先、失败
         // 降级进程内枢纽（跨节点直播降级 transcript 回放兜底，恢复自动回归）。
         // Cache 面 fail-open（CacheWithFallback）的 PubSub 同族语义。
-        Arc::new(kv_redis::PubSubWithFallback::new(
+        Arc::new(kv_core::redis::PubSubWithFallback::new(
             Arc::new(kv.pubsub()),
             Arc::new(kv_core::memory::MemoryPubSub::new(256)),
         )),
@@ -403,7 +403,7 @@ fn node_id_or_zero() -> u64 {
 /// 值域 Cache<String, String> 的装配层适配 shim（契约差异登记：brief 假设 KvRedis
 /// 派生 cache 可直接填 Inner.cache——实际两处值域泛型不同，此处薄转发对齐）。
 struct RedisCacheStringAdapter {
-    inner: kv_redis::RedisCache,
+    inner: kv_core::redis::RedisCache,
 }
 
 #[async_trait::async_trait]

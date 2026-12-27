@@ -132,7 +132,9 @@ adk-agent/
 │  │  │                  Queue 为二期 scheduler 域预留，V1 无消费者）
 │  │  │                 + memory 后端模块（原 kv-memory crate，item 160 期 2 并入）：
 │  │  │                 moka 内存后端（solo / 测试），feature "memory" 默认开
-│  │  ├─ kv-redis       RESP 家族（Redis/Valkey/Dragonfly 共用 redis-rs）
+│  │  │                 + redis 后端模块（原 kv-redis crate，item 160 期 5 并入）：
+│  │  │                 RESP 家族（Redis/Valkey/Dragonfly 共用 redis-rs）+ 降级回退，
+│  │  │                 feature "redis" 不进 default（cluster 装配链开启，solo 面零变化）
 │  │  ├─ lease          通用分布式租约：DB CAS + 单调 generation（fencing token）+ 心跳回收
 │  │  │                 （solo 下落 SQLite 同样成立；全系统互斥的唯一出口）
 │  │  ├─ cluster        节点自注册心跳（P5：共享 DB nodes 表 upsert + 失联清理；
@@ -212,7 +214,7 @@ adk-agent/
 | profile | 数据库 | 对象存储 | 缓存/PubSub | 集群 |
 |---|---|---|---|---|
 | **solo**（默认） | SQLite（WAL、写池=1、busy_timeout、读写分离） | LocalFileSystem（`with_fsync(true)`，见 §3.4） | kv-core（memory 后端） | 无（cluster/consensus 不编译） |
-| **cluster** | MySQL 8+ / PG 14+（读写分离可选） | S3 后端（RustFS/MinIO/AWS） | kv-redis | chitchat + consensus |
+| **cluster** | MySQL 8+ / PG 14+（读写分离可选） | S3 后端（RustFS/MinIO/AWS） | kv-core（redis 后端） | chitchat + consensus |
 
 **（二）能力域 feature 组装**（参照 adk-rust 框架的 feature 组织方式）：`bins/server`、`apps/desktop` 与 `server-core` 暴露**每个能力域一个同名 feature**，default = V1 全量；关一个域 = 少编译一组 crate（依赖按 feature 声明，不进依赖图）。域服务经 trait 扩展点注册（inventory 链接期收集，zed 模式），feature 关闭时注册代码不参与编译，主装配零 `cfg` 散布：
 

@@ -12,7 +12,7 @@ use futures::StreamExt;
 use util::{AppError, AppResult};
 
 /// 统一的 kv 后端错误出口（6000 段上游网络错误）。
-fn kv_err(e: redis::RedisError) -> AppError {
+fn kv_err(e: ::redis::RedisError) -> AppError {
     AppError::Upstream(format!("kv 后端错误：{e}"))
 }
 
@@ -24,40 +24,41 @@ pub fn stream_key(topic: &str) -> String {
 /// XREADGROUP 响应解析：[[stream-key, [[entry-id, [[field, value], ...]], ...]]] → 取字段 "d" 的载荷。
 /// 协议事实（Redis XREADGROUP 响应文档）：entry 的字段段为**扁平交替数组**
 /// [f1, v1, f2, v2, ...]——非嵌套对结构（brief 旧稿假设嵌套，按真实协议修正）。
-pub fn parse_xread_group(value: redis::Value) -> Vec<Vec<u8>> {
+pub fn parse_xread_group(value: ::redis::Value) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
-    let redis::Value::Array(streams) = value else {
+    let ::redis::Value::Array(streams) = value else {
         return out;
     };
     for stream in streams {
-        let redis::Value::Array(parts) = stream else {
+        let ::redis::Value::Array(parts) = stream else {
             continue;
         };
         if parts.len() < 2 {
             continue;
         }
-        let redis::Value::Array(entries) = &parts[1] else {
+        let ::redis::Value::Array(entries) = &parts[1] else {
             continue;
         };
         for entry in entries {
             // entry = [entry-id, fields]——fields 即扁平交替字段数组
-            let redis::Value::Array(entry_parts) = entry else {
+            let ::redis::Value::Array(entry_parts) = entry else {
                 continue;
             };
             if entry_parts.len() < 2 {
                 continue;
             }
-            let redis::Value::Array(fields) = &entry_parts[1] else {
+            let ::redis::Value::Array(fields) = &entry_parts[1] else {
                 continue;
             };
             for pair in fields.chunks(2) {
                 if pair.len() < 2 {
                     continue;
                 }
-                let field = redis::from_redis_value::<Vec<u8>>(pair[0].clone()).unwrap_or_default();
+                let field =
+                    ::redis::from_redis_value::<Vec<u8>>(pair[0].clone()).unwrap_or_default();
                 if field == b"d" {
                     let payload =
-                        redis::from_redis_value::<Vec<u8>>(pair[1].clone()).unwrap_or_default();
+                        ::redis::from_redis_value::<Vec<u8>>(pair[1].clone()).unwrap_or_default();
                     out.push(payload);
                 }
             }
@@ -68,9 +69,9 @@ pub fn parse_xread_group(value: redis::Value) -> Vec<Vec<u8>> {
 
 /// 组合装配体：一次连接探测产出一套三 trait 实现（均从同一 Client 派生）。
 pub struct KvRedis {
-    client: redis::Client,
-    descriptor: kv_core::BackendDescriptor,
-    manager: tokio::sync::OnceCell<redis::aio::ConnectionManager>,
+    client: ::redis::Client,
+    descriptor: crate::BackendDescriptor,
+    manager: tokio::sync::OnceCell<::redis::aio::ConnectionManager>,
 }
 
 impl KvRedis {
@@ -79,7 +80,7 @@ impl KvRedis {
         let addr = addrs
             .first()
             .ok_or_else(|| AppError::Invalid("kv.addrs 不能为空".into()))?;
-        let client = redis::Client::open(format!("redis://{addr}"))
+        let client = ::redis::Client::open(format!("redis://{addr}"))
             .map_err(|e| AppError::Invalid(format!("kv 地址非法 {addr}：{e}")))?;
         let descriptor = super::probe::probe_backend(&client).await?;
         Ok(Self {
@@ -89,7 +90,7 @@ impl KvRedis {
         })
     }
 
-    pub fn descriptor(&self) -> &kv_core::BackendDescriptor {
+    pub fn descriptor(&self) -> &crate::BackendDescriptor {
         &self.descriptor
     }
 
@@ -119,12 +120,12 @@ impl KvRedis {
 
 /// 惰性 ConnectionManager 句柄：首次使用时建立，进程内复用、后台自动重连（降级恢复依赖）。
 pub struct LazyManager {
-    client: redis::Client,
-    cell: tokio::sync::OnceCell<redis::aio::ConnectionManager>,
+    client: ::redis::Client,
+    cell: tokio::sync::OnceCell<::redis::aio::ConnectionManager>,
 }
 
 impl LazyManager {
-    async fn get(&self) -> AppResult<redis::aio::ConnectionManager> {
+    async fn get(&self) -> AppResult<::redis::aio::ConnectionManager> {
         self.cell
             .get_or_try_init(|| self.client.get_connection_manager())
             .await
@@ -140,10 +141,10 @@ pub struct RedisCache {
 }
 
 #[async_trait::async_trait]
-impl kv_core::Cache<String, Vec<u8>> for RedisCache {
+impl crate::Cache<String, Vec<u8>> for RedisCache {
     async fn get(&self, key: &String) -> AppResult<Option<Vec<u8>>> {
         let mut conn = self.kv.get().await?;
-        redis::cmd("GET")
+        ::redis::cmd("GET")
             .arg(key.as_str())
             .query_async(&mut conn)
             .await
@@ -152,7 +153,7 @@ impl kv_core::Cache<String, Vec<u8>> for RedisCache {
 
     async fn set_with_ttl(&self, key: String, value: Vec<u8>, ttl: Duration) -> AppResult<()> {
         let mut conn = self.kv.get().await?;
-        redis::cmd("SET")
+        ::redis::cmd("SET")
             .arg(key.as_str())
             .arg(value)
             .arg("PX")
@@ -166,18 +167,18 @@ impl kv_core::Cache<String, Vec<u8>> for RedisCache {
 /// PubSub trait 实现：发布走普通连接，订阅走独占 PubSub 连接 → mpsc 桥接。
 #[derive(Clone)]
 pub struct RedisPubSub {
-    client: redis::Client,
+    client: ::redis::Client,
 }
 
 #[async_trait::async_trait]
-impl kv_core::PubSub for RedisPubSub {
+impl crate::PubSub for RedisPubSub {
     async fn publish(&self, channel: &str, payload: &[u8]) -> AppResult<()> {
         let mut conn = self
             .client
             .get_multiplexed_async_connection()
             .await
             .map_err(kv_err)?;
-        redis::cmd("PUBLISH")
+        ::redis::cmd("PUBLISH")
             .arg(channel)
             .arg(payload)
             .query_async::<i64>(&mut conn)
@@ -186,17 +187,17 @@ impl kv_core::PubSub for RedisPubSub {
             .map(|_| ())
     }
 
-    /// 订阅归一为 kv_core::Subscription（Stream<Message>）：独占 PubSub 连接 → mpsc → ReceiverStream。
-    async fn subscribe(&self, channel: &str) -> AppResult<kv_core::Subscription> {
+    /// 订阅归一为 crate::Subscription（Stream<Message>）：独占 PubSub 连接 → mpsc → ReceiverStream。
+    async fn subscribe(&self, channel: &str) -> AppResult<crate::Subscription> {
         let mut pubsub = self.client.get_async_pubsub().await.map_err(kv_err)?;
         pubsub.subscribe(channel).await.map_err(kv_err)?;
-        let (tx, rx) = tokio::sync::mpsc::channel::<kv_core::Message>(64);
+        let (tx, rx) = tokio::sync::mpsc::channel::<crate::Message>(64);
         let chan = channel.to_string();
         tokio::spawn(async move {
             // redis 1.8：into_on_message 消费连接返回自有流（借用版 on_message 需锚定 &mut self）
             let mut stream = pubsub.into_on_message();
             while let Some(msg) = stream.next().await {
-                let message = kv_core::Message {
+                let message = crate::Message {
                     channel: chan.clone(),
                     payload: bytes::Bytes::from(msg.get_payload_bytes().to_vec()),
                 };
@@ -217,18 +218,18 @@ const QUEUE_GROUP: &str = "adk";
 
 #[derive(Clone)]
 pub struct RedisQueue {
-    client: redis::Client,
+    client: ::redis::Client,
 }
 
 #[async_trait::async_trait]
-impl kv_core::Queue<Vec<u8>> for RedisQueue {
+impl crate::Queue<Vec<u8>> for RedisQueue {
     async fn enqueue(&self, topic: &str, value: Vec<u8>) -> AppResult<()> {
         let mut conn = self
             .client
             .get_multiplexed_async_connection()
             .await
             .map_err(kv_err)?;
-        redis::cmd("XADD")
+        ::redis::cmd("XADD")
             .arg(stream_key(topic))
             .arg("*")
             .arg("d")
@@ -246,7 +247,7 @@ impl kv_core::Queue<Vec<u8>> for RedisQueue {
             .await
             .map_err(kv_err)?;
         // 消费组幂等创建（BUSYGROUP 视为已存在）
-        let _ = redis::cmd("XGROUP")
+        let _ = ::redis::cmd("XGROUP")
             .arg("CREATE")
             .arg(stream_key(topic))
             .arg(QUEUE_GROUP)
@@ -255,7 +256,7 @@ impl kv_core::Queue<Vec<u8>> for RedisQueue {
             .query_async::<()>(&mut conn)
             .await;
         // 消费者名用本组固定名（预留期单组消费；未来若有消费者启用时再扩展 per-consumer）
-        let raw = redis::cmd("XREADGROUP")
+        let raw = ::redis::cmd("XREADGROUP")
             .arg("GROUP")
             .arg(QUEUE_GROUP)
             .arg("adk-consumer")
@@ -264,7 +265,7 @@ impl kv_core::Queue<Vec<u8>> for RedisQueue {
             .arg("STREAMS")
             .arg(stream_key(topic))
             .arg(">")
-            .query_async::<redis::Value>(&mut conn)
+            .query_async::<::redis::Value>(&mut conn)
             .await
             .map_err(kv_err)?;
         // 预留期不 XACK：消息停留在 PEL（消费者 PEL 中可重投），V1 零消费者无实际影响；

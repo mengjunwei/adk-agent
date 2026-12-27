@@ -33,7 +33,7 @@ oidc = ["authn/oidc", "http-api/oidc"]
 # `cargo run -p server --features cluster` 编译的节点启动必败（数据库后端 postgres
 # 不可用 / 存储后端 s3 未编译入本二进制）。三透传收进本 feature（validate 的
 # cluster 组合语义 = PG+S3 是强制前提，feature 链与配置校验对齐）。
-cluster = ["dep:kv-redis", "dep:cluster", "http-api/cluster", "goal/postgres",
+cluster = ["kv-core/redis", "dep:cluster", "http-api/cluster", "goal/postgres",
     "adk-session/postgres", # postgres 透传：框架 PostgresLeaseStore（集群租约落共享库）
     "db-core/postgres", "db-migration/postgres", "transcript/s3"]
 # approval 依赖为非可选（等待表被 http-api approve/ask-answer 端点恒依赖，设计 §1.3
@@ -80,7 +80,6 @@ adk-artifact = { workspace = true, optional = true }  # 框架产物 trait 出�
 audit = { workspace = true, optional = true }  # Inner.audit 直填（ledger ⑤；crate 名即 audit）
 skill = { workspace = true, optional = true }      # skill 管理面/工具集装配（feature "skill"，Task 5）
 plugin.workspace = true                        # 插件域（上传安装/启停联动/卸载级联）
-kv-redis = { workspace = true, optional = true }  # cluster profile kv 后端（CacheWithFallback 数据面）
 cluster = { workspace = true, optional = true }   # 自注册心跳 NodeSync（cluster 装配）
 serde.workspace = true
 serde_json.workspace = true

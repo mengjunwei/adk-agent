@@ -1,5 +1,7 @@
+#![cfg(feature = "redis")]
+
 use kv_core::Capability;
-use kv_redis::{descriptor_from_probes, parse_server_kind};
+use kv_core::redis::{descriptor_from_probes, parse_server_kind};
 
 #[test]
 fn parse_server_kind_recognizes_redis() {

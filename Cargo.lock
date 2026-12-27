@@ -3994,26 +3994,15 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
- "moka",
- "tokio",
- "tokio-stream",
- "util",
-]
-
-[[package]]
-name = "kv-redis"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
  "futures",
- "kv-core",
+ "moka",
  "redis",
  "serde",
  "tokio",
  "tokio-stream",
  "tracing",
  "util",
+ "uuid",
 ]
 
 [[package]]
@@ -6483,7 +6472,6 @@ dependencies = [
  "goal",
  "http-api",
  "kv-core",
- "kv-redis",
  "llm",
  "mcp",
  "moka",

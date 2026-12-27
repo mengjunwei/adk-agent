@@ -55,14 +55,14 @@ impl KvHealthProbe {
 /// 与 KvHealthProbe 共享同一健康标志（true=健康 / false=降级）：周期探测按探测结果覆盖，
 /// 命令级错误即时写 false 进入降级——恢复由下一个探测周期翻回 true 自动回缓存路径。
 pub struct CacheWithFallback {
-    cache: Arc<dyn kv_core::Cache<String, Vec<u8>>>,
+    cache: Arc<dyn crate::Cache<String, Vec<u8>>>,
     loader: LoadFn,
     healthy: Arc<AtomicBool>,
 }
 
 impl CacheWithFallback {
     pub fn new(
-        cache: Arc<dyn kv_core::Cache<String, Vec<u8>>>,
+        cache: Arc<dyn crate::Cache<String, Vec<u8>>>,
         loader: LoadFn,
         probe: Arc<KvHealthProbe>,
     ) -> Self {
@@ -135,14 +135,14 @@ const PUBSUB_RECONNECT_MAX: std::time::Duration = std::time::Duration::from_secs
 /// 远端优先、故障降级进程内的 PubSub 装饰器（CacheWithFallback 的 PubSub 面）。
 /// `local` 为进程内枢纽（kv-memory::MemoryPubSub——solo 同源实现），装配处传入。
 pub struct PubSubWithFallback {
-    remote: Arc<dyn kv_core::PubSub>,
-    local: Arc<dyn kv_core::PubSub>,
+    remote: Arc<dyn crate::PubSub>,
+    local: Arc<dyn crate::PubSub>,
     /// 降级标志（近端语义：true = 远端最近一次发布失败——告警与恢复回执的翻转锚）
     degraded: AtomicBool,
 }
 
 impl PubSubWithFallback {
-    pub fn new(remote: Arc<dyn kv_core::PubSub>, local: Arc<dyn kv_core::PubSub>) -> Self {
+    pub fn new(remote: Arc<dyn crate::PubSub>, local: Arc<dyn crate::PubSub>) -> Self {
         Self {
             remote,
             local,
@@ -157,12 +157,12 @@ impl PubSubWithFallback {
 }
 
 #[async_trait::async_trait]
-impl kv_core::PubSub for PubSubWithFallback {
+impl crate::PubSub for PubSubWithFallback {
     /// 订阅：本地枢纽直通 + 远端监督重连汇流——**永不失败**（执行面前置订阅
     /// 的可用性锚；远端缺席只降级跨节点转发，不升级为调用方错误）。
-    async fn subscribe(&self, channel: &str) -> AppResult<kv_core::Subscription> {
+    async fn subscribe(&self, channel: &str) -> AppResult<crate::Subscription> {
         let local_rx = self.local.subscribe(channel).await?;
-        let (tx, rx) = tokio::sync::mpsc::channel::<kv_core::Message>(256);
+        let (tx, rx) = tokio::sync::mpsc::channel::<crate::Message>(256);
         // 本地枢纽转发（降级窗投递路径）：rx 关闭即退（closed() 竞争安全）
         let tx_local = tx.clone();
         tokio::spawn(async move {
@@ -256,9 +256,9 @@ impl kv_core::PubSub for PubSubWithFallback {
 #[cfg(test)]
 mod fallback_pubsub_tests {
     use super::*;
+    use crate::PubSub as _;
+    use crate::memory::MemoryPubSub;
     use futures::StreamExt;
-    use kv_core::PubSub as _;
-    use kv_core::memory::MemoryPubSub;
     use std::sync::Mutex;
     use util::AppError;
 
@@ -270,7 +270,7 @@ mod fallback_pubsub_tests {
     }
 
     #[async_trait::async_trait]
-    impl kv_core::PubSub for SwitchableRemote {
+    impl crate::PubSub for SwitchableRemote {
         async fn publish(&self, channel: &str, _payload: &[u8]) -> AppResult<()> {
             if self.healthy.load(Ordering::Relaxed) {
                 if let Ok(mut g) = self.published.lock() {
@@ -282,7 +282,7 @@ mod fallback_pubsub_tests {
             }
         }
 
-        async fn subscribe(&self, _channel: &str) -> AppResult<kv_core::Subscription> {
+        async fn subscribe(&self, _channel: &str) -> AppResult<crate::Subscription> {
             Err(AppError::Upstream("redis down（桩）".into()))
         }
     }
@@ -300,7 +300,7 @@ mod fallback_pubsub_tests {
     async fn subscribe_never_fails_and_local_fallback_delivers() {
         let r = remote(false);
         let ps = PubSubWithFallback::new(
-            r.clone() as Arc<dyn kv_core::PubSub>,
+            r.clone() as Arc<dyn crate::PubSub>,
             Arc::new(MemoryPubSub::new(64)),
         );
         let mut sub = ps
@@ -331,7 +331,7 @@ mod fallback_pubsub_tests {
     async fn publish_routes_back_to_remote_after_recovery() {
         let r = remote(false);
         let ps = PubSubWithFallback::new(
-            r.clone() as Arc<dyn kv_core::PubSub>,
+            r.clone() as Arc<dyn crate::PubSub>,
             Arc::new(MemoryPubSub::new(64)),
         );
         let mut sub = ps
@@ -376,13 +376,13 @@ mod fallback_pubsub_tests {
         // 健康远端桩：subscribe 返回一条固定消息的流
         struct HealthyRemote;
         #[async_trait::async_trait]
-        impl kv_core::PubSub for HealthyRemote {
+        impl crate::PubSub for HealthyRemote {
             async fn publish(&self, _c: &str, _p: &[u8]) -> AppResult<()> {
                 Err(AppError::Upstream("unreachable".into()))
             }
-            async fn subscribe(&self, channel: &str) -> AppResult<kv_core::Subscription> {
+            async fn subscribe(&self, channel: &str) -> AppResult<crate::Subscription> {
                 let (tx, rx) = tokio::sync::mpsc::channel(4);
-                let msg = kv_core::Message {
+                let msg = crate::Message {
                     channel: channel.to_string(),
                     payload: bytes::Bytes::from_static(b"from-remote"),
                 };

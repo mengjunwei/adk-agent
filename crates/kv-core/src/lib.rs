@@ -15,6 +15,12 @@ use util::AppResult;
 #[cfg(feature = "memory")]
 pub mod memory;
 
+/// redis 后端模块（原 kv-redis crate，item 160 期 5 并入）：RESP 家族
+/// （Redis/Valkey/Dragonfly 共用 redis-rs）+ 降级回退；feature "redis" 不进
+/// default——cluster 装配链经 server-core/cluster → kv-core/redis 开启。
+#[cfg(feature = "redis")]
+pub mod redis;
+
 /// 后端能力枚举（设计 §3.3 矩阵列）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Capability {
@@ -27,7 +33,7 @@ pub enum Capability {
 }
 
 /// 后端能力描述：启动探测后写入节点 capabilities（cluster gossip 载荷）。
-/// 本实现的 `detect` 是静态基线矩阵；kv-redis 的运行期版本探测覆盖之
+/// 本实现的 `detect` 是静态基线矩阵；redis 后端模块的运行期版本探测覆盖之
 /// （如 Dragonfly STREAMS 版本验证）。
 #[derive(Debug, Clone)]
 pub struct BackendDescriptor {

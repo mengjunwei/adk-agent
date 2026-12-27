@@ -1,3 +1,5 @@
+#![cfg(feature = "redis")]
+
 //! 降级矩阵测试（设计 §5.6 fail-open）：mock 故障注入 + 内存后端语义对齐，
 //! 离线恒跑（Global Constraints：测试禁真实 Redis）。
 use std::sync::Arc;
@@ -7,7 +9,7 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use util::AppResult;
 
-use kv_redis::{CacheWithFallback, HealthCheck, KvHealthProbe, LoadFn};
+use kv_core::redis::{CacheWithFallback, HealthCheck, KvHealthProbe, LoadFn};
 
 /// 恒失败的缓存后端（模拟 kv-redis 断连）。
 struct FailingCache;

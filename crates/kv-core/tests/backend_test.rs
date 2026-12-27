@@ -1,8 +1,10 @@
+#![cfg(feature = "redis")]
+
 //! backend 三 trait 实现测试：离线部分（键规范 / XREADGROUP 解析）恒跑；
 //! 需要真实后端的部分读环境变量 `ADK_TEST_REDIS`（CI cluster 矩阵设置），
 //! 未设置时静默跳过（Global Constraints：测试禁真实 Redis）。
+use kv_core::redis::{parse_xread_group, stream_key};
 use kv_core::{Cache, PubSub, Queue}; // trait 方法调用要求 trait 在作用域内
-use kv_redis::{parse_xread_group, stream_key};
 use redis::Value;
 
 fn redis_addr() -> Option<String> {
@@ -42,7 +44,7 @@ fn parse_xread_group_extracts_payload_field() {
 async fn cache_roundtrip_with_ttl() {
     // 未提供真实后端时跳过（CI cluster 矩阵设置 ADK_TEST_REDIS）
     let Some(addr) = redis_addr() else { return };
-    let kv = kv_redis::KvRedis::connect(&[addr]).await.ok();
+    let kv = kv_core::redis::KvRedis::connect(&[addr]).await.ok();
     let Some(kv) = kv else { return };
     assert!(kv.descriptor().has(kv_core::Capability::Cache));
     let cache = kv.cache();
@@ -75,7 +77,7 @@ async fn cache_roundtrip_with_ttl() {
 #[tokio::test]
 async fn pubsub_and_queue_roundtrip() {
     let Some(addr) = redis_addr() else { return };
-    let kv = kv_redis::KvRedis::connect(&[addr]).await.ok();
+    let kv = kv_core::redis::KvRedis::connect(&[addr]).await.ok();
     let Some(kv) = kv else { return };
     let topic = format!("t-{}", util::id::new_id());
     // PubSub：RESP 家族共同能力（消费经 kv_core::Subscription Stream）
