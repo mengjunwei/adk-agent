@@ -32,13 +32,12 @@ serde_json.workspace = true       # 冗余 JSON 列 tags/allowed_tools/refs 编�
 wire.workspace = true             # SkillDto 协议投影（Task 4：to_dto 映射落本 crate——wire 纯协议 crate）
 tempfile.workspace = true         # 物化写穿原子落盘（tmp+rename：NamedTempFile::persist，终审 T2 M-2）
 bus.workspace = true              # 写操作后的团队工具集失效广播（组织基座 Task 3.2）
-archive-install.workspace = true # zip/tar.gz 安全解压与原子目录换入共享层
 futures.workspace = true          # publish_invalidation 的 block_on（旁路面，免侵入五件套签名）
+tar.workspace = true              # archive_install 模块（原 archive-install crate，item 170 期 2）tar.gz 解包
+flate2.workspace = true           # archive_install 模块 gzip 解码
+zip.workspace = true              # archive_install 模块 zip 解包（workspace 裁剪版）
 
 [dev-dependencies]
-zip.workspace = true
-flate2.workspace = true
-tar.workspace = true
 db-entities = { workspace = true, features = ["test-support"] } # 集成测试夹具（db_entities::fixtures）
 async-trait.workspace = true      # 测试假 ctx（ReadonlyContext/ToolContext）trait impl 宏
 config.workspace = true           # 测试夹具 DatabaseSection 构造

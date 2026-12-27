@@ -631,19 +631,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "archive-install"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "tar",
- "tempfile",
- "tokio",
- "tracing",
- "util",
- "zip",
-]
-
-[[package]]
 name = "arcstr"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5113,7 +5100,6 @@ version = "0.1.0"
 dependencies = [
  "adk-core",
  "adk-skill",
- "archive-install",
  "async-trait",
  "bus",
  "chrono",
@@ -6589,7 +6575,6 @@ version = "0.1.0"
 dependencies = [
  "adk-core",
  "adk-skill",
- "archive-install",
  "async-trait",
  "bus",
  "chrono",

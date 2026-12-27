@@ -95,7 +95,7 @@ pub fn find_plugin_manifest(plugin_root: &Path) -> Option<(PathBuf, PluginFormat
 }
 
 fn resolve_rel_dir(plugin_root: &Path, raw: &str) -> Result<Option<PathBuf>, String> {
-    let rel = archive_install::safe_relative_path(raw)
+    let rel = skill::archive_install::safe_relative_path(raw)
         .map_err(|e| format!("manifest 路径 {raw} 不安全：{e}"))?;
     let Some(rel) = rel else {
         return Ok(None);

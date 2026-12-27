@@ -2,7 +2,7 @@
 
 本文件为 Claude Code 在本仓库工作提供指引。
 
-多端智能体平台：Rust 模块化单体 workspace（30 crates——item 160 归并 + item 170 期 1 后：27 lib + 3 bin）+ React 19 SPA，三端（桌面 Tauri 壳 / 浏览器 / Linux 无头节点）同源同协议。架构权威源：`docs/superpowers/specs/2026-11-22-adk-agent-design.md`（总体设计，含 crate 全树与逐 crate 职责）；分期任务清单在 `docs/superpowers/plans/`；本地启动/部署细节与启动失败排查在 `docs/local-dev-deploy.md`。
+多端智能体平台：Rust 模块化单体 workspace（29 crates——item 160 归并 + item 170 期 1/2 后：26 lib + 3 bin）+ React 19 SPA，三端（桌面 Tauri 壳 / 浏览器 / Linux 无头节点）同源同协议。架构权威源：`docs/superpowers/specs/2026-11-22-adk-agent-design.md`（总体设计，含 crate 全树与逐 crate 职责）；分期任务清单在 `docs/superpowers/plans/`；本地启动/部署细节与启动失败排查在 `docs/local-dev-deploy.md`。
 
 ## 常用命令
 
