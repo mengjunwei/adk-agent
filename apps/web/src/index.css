@@ -745,16 +745,13 @@ html[data-theme='dark'] ::-webkit-scrollbar-thumb:hover {
   opacity: 1;
 }
 
-/* ════════════ 无障碍：跟随系统的「减少动态效果」偏好（全局兜底） ════════════ */
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-  }
-}
+/* ════════════ 无障碍：跟随系统的「减少动态效果」偏好 ════════════ */
+/* 全局 * 兜底（animation/transition 一律 0.01ms !important）已摘除（item 166
+   终判根因）：本机 Windows「减少动态效果」开启（prefers-reduced-motion: reduce）
+   时该规则全局杀掉 antd rc-motion 的过渡+动画，弹层对齐（rc-trigger 复位→测量）
+   在 Chrome 159 下被此组合破坏——下拉泊在 -1000vw/-1000vh 停车位不可见。
+   各自家重动画已在上方四处 @media scoped 规则降级（.msg-enter 等），antd 弹层
+   回归默认 motion（社区标准做法：不动全局 motion，见 cortex 参照）。 */
 
 /* ════════════ 登录页（数值同源参考实现） ════════════ */
 .login-page {

@@ -1,4 +1,2 @@
 packages:
   - "apps/*"
-patchedDependencies:
-  "@rc-component/trigger@2.3.1": patches/@rc-component__trigger@2.3.1.patch

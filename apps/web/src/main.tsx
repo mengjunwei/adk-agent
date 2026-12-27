@@ -57,23 +57,13 @@ async function boot(): Promise<void> {
 
 /** antd 上下文根：locale + 主题（跟 data-theme 切换算法）+ App（message 桥宿主）。
  * 替代原 ToastHost 挂载（toast 三套归一见 @/feedback）。
- * getPopupContainer：弹层就地渲染到触发元素父节点（item 166）——Windows 高 DPR
- * （150% 缩放）+ 多显示器环境下 rc-trigger 的 body 级全局定位在停车位
- * （-1000vw/-1000vh）与触发器坐标混合计算，内联 left/top 飞出视口（实测
- * left:19609px / rect -18900,-12900），全部下拉不可用；父容器局部坐标绕开该
- * 路径。副作用面：Modal 的 getContainer 缺省取本配置（antd es/modal/Modal.js
- * L157），而 @rc-component/portal 以无参形式调用该函数——node 须按 undefined
- * 防御回退 body（否则打开任一 Modal 即 TypeError 崩树）；message 走 App 宿主
- * 不受影响；本应用无 Tooltip/Popconfirm/Dropdown。 */
+ * 容器策略回归 antd 社区标准（item 166 终判）：默认 body 容器零定制——全局
+ * getPopupContainer=parentElement 属社区独一份偏离且 Modal 会继承该配置作
+ * getContainer（portal 无参调用），已摘除；需要时按组件局部设置。 */
 function ThemedProviders({ children }: { children: ReactNode }) {
   const t = useHtmlTheme();
   return (
-    <ConfigProvider
-      locale={zhCN}
-      theme={antdTheme(t)}
-      autoInsertSpaceInButton={false}
-      getPopupContainer={(node) => node?.parentElement ?? document.body}
-    >
+    <ConfigProvider locale={zhCN} theme={antdTheme(t)} autoInsertSpaceInButton={false}>
       <AntdApp>
         <FeedbackBinder />
         {children}
