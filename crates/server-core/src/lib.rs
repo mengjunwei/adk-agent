@@ -308,7 +308,7 @@ pub(crate) struct DomainServices {
     #[cfg(feature = "audit")]
     pub audit_trail: adk_core::audit_log::AuditTrail,
     #[cfg(feature = "mcp")]
-    pub mcp_svc: Option<Arc<mcp_admin::McpAdminService>>,
+    pub mcp_svc: Option<Arc<mcp::admin::McpAdminService>>,
     #[cfg(feature = "attachments")]
     pub artifacts: Option<Arc<artifact::ArtifactService>>,
     /// 框架标准件出口（item 150）：`adk_artifact::ArtifactService` 适配桥——委托
@@ -498,9 +498,9 @@ pub(crate) async fn build_domain_services(
     // 清缓存重装，见下方 team_toolsets 段）。
     #[cfg(feature = "mcp")]
     let mcp_svc = {
-        let svc = Arc::new(mcp_admin::McpAdminService::new(
+        let svc = Arc::new(mcp::admin::McpAdminService::new(
             db.as_ref().clone(),
-            Some(Arc::new(mcp_admin::KernelMcpRuntime)),
+            Some(Arc::new(mcp::admin::KernelMcpRuntime)),
             bus.clone(),
             key.clone(),
         ));
@@ -548,9 +548,9 @@ pub(crate) async fn build_domain_services(
     // (team_id, tenant_id) 解析）；bus 失效订阅（mcp_servers/skills 变更面）随
     // serve shutdown 取消、总线关闭即止。
     #[cfg(feature = "mcp")]
-    let team_mcp: Option<Arc<mcp_admin::McpAdminService>> = mcp_svc.clone();
+    let team_mcp: Option<Arc<mcp::admin::McpAdminService>> = mcp_svc.clone();
     #[cfg(not(feature = "mcp"))]
-    let team_mcp: Option<Arc<mcp_admin::McpAdminService>> = None;
+    let team_mcp: Option<Arc<mcp::admin::McpAdminService>> = None;
     #[cfg(feature = "skill")]
     let team_skill: Option<SkillTeamAssembly> = skill_assembly.map(|a| SkillTeamAssembly {
         admin: a.admin,
@@ -1860,10 +1860,10 @@ fn spawn_scheduler_driver(
         tracing::warn!("scheduler driver 未 spawn：goal runs 缺席（goal 未启用或装配降级）");
         return;
     };
-    let driver = scheduler::SchedulerDriver::new(
+    let driver = goal::scheduler::SchedulerDriver::new(
         schedules,
         runs,
-        scheduler::SchedulerDriverConfig::new(
+        goal::scheduler::SchedulerDriverConfig::new(
             cfg.scheduler.queue.clone(),
             std::time::Duration::from_millis(cfg.scheduler.poll_interval_ms),
             cfg.scheduler.catch_up_limit,
@@ -2377,7 +2377,7 @@ pub struct TeamToolsetSource {
     global: Arc<dyn adk_core::Toolset>,
     /// MCP 管理域（按团队 load_enabled_configs → 内核 build_toolset）；None =
     /// mcp feature 未装配（该层缺席）。
-    mcp: Option<Arc<mcp_admin::McpAdminService>>,
+    mcp: Option<Arc<mcp::admin::McpAdminService>>,
     /// skill 装配材料；None = skill 域关闭（该层缺席）。
     skill: Option<SkillTeamAssembly>,
     /// 已装配团队缓存：(tenant_id, team_id) → 产物（Arc 共享给失效订阅任务）。
@@ -2398,7 +2398,7 @@ type CacheHandle = std::sync::Arc<
 impl TeamToolsetSource {
     pub fn new(
         global: Arc<dyn adk_core::Toolset>,
-        mcp: Option<Arc<mcp_admin::McpAdminService>>,
+        mcp: Option<Arc<mcp::admin::McpAdminService>>,
         skill: Option<SkillTeamAssembly>,
         policy_gate: Arc<approval::ApprovalGateImpl>,
     ) -> Self {
@@ -2726,7 +2726,7 @@ fn build_builtin_toolset(
         // 沙箱 shell 执行器绑定同一工具工作区根：cwd=None 落工作区根，显式 cwd 必须
         // canonicalize 后在该根内（或声明允许根内），否则执行前 InvalidInput 拒绝
         shell: Some(Arc::new(
-            sandbox::SandboxShellExecutor::with_workspace_root(workspace_root),
+            approval::sandbox::SandboxShellExecutor::with_workspace_root(workspace_root),
         )),
         web_fetch,
         approvals: Some(approvals),
@@ -4089,14 +4089,16 @@ fn adk_input_error(message: &str) -> adk_core::AdkError {
 
 #[cfg(feature = "sandbox")]
 struct SandboxGateBridge {
-    exec: sandbox::SandboxShellExecutor,
+    exec: approval::sandbox::SandboxShellExecutor,
 }
 
 #[cfg(feature = "sandbox")]
 impl SandboxGateBridge {
     fn new() -> Self {
         Self {
-            exec: sandbox::SandboxShellExecutor::with_workspace_root(tool_workspace_root()),
+            exec: approval::sandbox::SandboxShellExecutor::with_workspace_root(
+                tool_workspace_root(),
+            ),
         }
     }
 }
@@ -6924,7 +6926,7 @@ mod sandbox_gate_cwd_tests {
             .unwrap_or_else(|e| panic!("{e}"));
         std::fs::create_dir_all(ws.join("sub")).unwrap_or_else(|e| panic!("{e}"));
         let bridge = SandboxGateBridge {
-            exec: sandbox::SandboxShellExecutor::with_workspace_root(ws.clone()),
+            exec: approval::sandbox::SandboxShellExecutor::with_workspace_root(ws.clone()),
         };
         let gate: &dyn approval::SandboxGate = &bridge;
         let base_direct = gate.can_sandbox("shell", "git status");

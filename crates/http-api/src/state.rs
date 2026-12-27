@@ -19,7 +19,7 @@ pub struct Inner {
     // `AgentService` 已退役——审批回填不再经 agent 挂点）。
     pub approval: Option<Arc<approval::ApprovalGateImpl>>,
     #[cfg(feature = "mcp")]
-    pub mcp: Option<Arc<mcp_admin::McpAdminService>>,
+    pub mcp: Option<Arc<mcp::admin::McpAdminService>>,
     /// skill 管理面挂点（二期 skill P2 Task 4：server-core 装配直填——装配接线
     /// 在 Task 5；None = 本节点未装配或 kill switch（cfg.skill.enabled=false）关，
     /// 端点统一 404 兜底（§1.3 连带行为矩阵）。enabled 且装配成功才上报

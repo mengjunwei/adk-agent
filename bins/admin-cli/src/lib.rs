@@ -282,7 +282,7 @@ pub async fn mcp_import(db: &db_core::Database, team_id: Uuid, path: &str) -> Ap
     let key: std::sync::Arc<dyn util::crypto::KeyProvider> =
         std::sync::Arc::new(util::crypto::EnvKeyProvider);
     let bus = bus::EventBus::new(std::sync::Arc::new(kv_core::memory::MemoryPubSub::new(64))); // CLI 场景广播无订阅者，仅满足构造
-    let svc = mcp_admin::McpAdminService::new(db.clone(), None, bus, key);
+    let svc = mcp::admin::McpAdminService::new(db.clone(), None, bus, key);
     // 归属租户的默认团队，属主取团队创建人（CLI 无操作人上下文；`--team` 随
     // 团队参数上线后由调用方指定）
     // team_id/owner 已由团队行反查（--team 参数化）
@@ -292,7 +292,7 @@ pub async fn mcp_import(db: &db_core::Database, team_id: Uuid, path: &str) -> Ap
             tenant_id,
             team_id,
             owner,
-            mcp_admin::McpServerInput {
+            mcp::admin::McpServerInput {
                 slug: item.slug.clone(),
                 // 导入 JSON 未带 display_name 时回退 slug（存量导出文件兼容）
                 display_name: {

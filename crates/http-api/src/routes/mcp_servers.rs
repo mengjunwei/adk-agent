@@ -15,7 +15,7 @@ use crate::routes::db_err;
 use crate::state::AppState;
 
 /// mcp feature 关闭时域服务类型不存在，恒 None（端点全量 404）。
-fn svc(state: &AppState) -> Option<std::sync::Arc<mcp_admin::McpAdminService>> {
+fn svc(state: &AppState) -> Option<std::sync::Arc<mcp::admin::McpAdminService>> {
     #[cfg(feature = "mcp")]
     {
         state.mcp.clone()
@@ -102,7 +102,7 @@ pub async fn list_aggregate(
             if !visible {
                 continue;
             }
-            items.push(mcp_admin::to_dto(m));
+            items.push(mcp::admin::to_dto(m));
             if let Some(cap) = q.limit
                 && items.len() >= cap as usize
             {
@@ -179,7 +179,7 @@ pub async fn create(
             &new_trace_id(),
         );
     }
-    let input = mcp_admin::McpServerInput {
+    let input = mcp::admin::McpServerInput {
         slug: body.slug,
         display_name,
         transport: body.transport,
@@ -240,7 +240,7 @@ pub async fn patch(
     let Some(svc) = svc(&state) else {
         return error_response(util::AppError::NotFound, &new_trace_id());
     };
-    let patch = mcp_admin::McpServerPatch {
+    let patch = mcp::admin::McpServerPatch {
         display_name: body.display_name,
         command: body.command,
         args: body.args,

@@ -6,7 +6,7 @@ use adk_core::run_store::{InMemoryRunStore, NewRun};
 use adk_core::{DurableRunStore, ScheduleStore};
 use adk_core::{MissedFirePolicy, ScheduleSpec};
 use chrono::Utc;
-use scheduler::{SchedulerDriver, SchedulerDriverConfig};
+use goal::scheduler::{SchedulerDriver, SchedulerDriverConfig};
 
 /// 夹具：临时文件 SqliteScheduleStore + InMemoryRunStore。
 async fn fixture() -> (Arc<dyn ScheduleStore>, Arc<dyn DurableRunStore>, String) {

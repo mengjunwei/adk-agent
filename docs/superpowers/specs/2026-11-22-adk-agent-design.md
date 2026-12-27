@@ -164,7 +164,8 @@ adk-agent/
 │  ├─ 安全域（平台 crate 按 target 裁剪）
 │  │  ├─ approval       三层管线：ShellRule 匹配 → 会话审批策略 → 沙箱调度
 │  │  │                 常驻审批规则（工具声明指纹失效、offered-only 复核）
-│  │  ├─ sandbox        策略接口 + cfg(target_os) 薄路由（业务代码零平台分支）
+│  │  ├─ approval 内 sandbox 模块（原 sandbox crate，item 160 期 4 并入，feature 门控）：
+│  │  │                 策略接口 + cfg(target_os) 薄路由（业务代码零平台分支）
 │  │  └─ sandbox-linux / sandbox-windows / sandbox-macos
 │  │     （bwrap/landlock+seccomp、凭证 mask、.git 保护 ｜ 受限令牌+per-root ACE+DACL ｜ seatbelt）
 │  ├─ 业务域层（经扩展点自注册，零中心清单）
@@ -172,9 +173,10 @@ adk-agent/
 │  │  │                 JWT 短时效 access + refresh 轮换（无黑名单，消除 fail-closed）
 │  │  ├─ authz          组织树 / 角色 / 授权簿 grants / 祖孙闭包继承 / 六步判定 + 短 TTL 缓存
 │  │  ├─ session        会话服务：配置合并 / 历史回放 / fork 语义 / 级联删除（FK 化）
-│  │  ├─ mcp            MCP 域服务（L3，仅管理面）：mcp_servers 配置 CRUD 服务与 REST、
-│  │  │                 probe 连通性探测、bus 变更失效广播；配置消费走 adk-tool McpToolset
-│  │  │                 （初始配置经 admin-cli 导入；前端管理页二期，范围见 D6）
+│  │  ├─ mcp            MCP 域服务：L2 装配薄适配（配置映射/命名空间/探活）+ admin 模块
+│  │  │                 管理面（原 mcp-admin crate，item 160 期 4 并入，feature "admin"
+│  │  │                 门控）：mcp_servers 配置 CRUD/加密/失效广播；配置消费走
+│  │  │                 adk-tool McpToolset（初始配置经 admin-cli 导入；前端管理页二期）
 │  │  ├─ artifact       出站产物：截图 / 生成文件归属校验、代理读、生命周期回收
 │  │  └─ audit          审计记录服务 + 分区归档（实现 AuditRecorder 接口——接口定义在
 │  │                    http-api 并经 inventory 注册挂载 tower layer；audit 自身不含
@@ -186,7 +188,7 @@ adk-agent/
 │     └─ bus            kv PubSub 封装：跨节点 SSE 事件转发（sticky 路由）+ 缓存失效广播
 │                       + trace context 注入/提取（bus 依赖 telemetry，W3C 编解码由其提供）
 └─ 二期扩展域（trait 扩展点已预留，按域成 crate 插入）：
-   multi-agent（子代理树，agent_path 列已预留）· board · goal · scheduler · plugin ·
+   multi-agent（子代理树，agent_path 列已预留）· board · goal（含 scheduler 模块，item 160 期 4 并入）· plugin ·
    memory · skill · project（共享工作区）· worktree · a2a · acp ·
    channel-core / channel-weixin · kb + vector-core / vector-qdrant / vector-pgvector
 ```
@@ -218,10 +220,10 @@ adk-agent/
 |---|---|---|
 | `agent`（不可关） | agent/llm/tools（含 builtin 模块）/session-store/wire/session/transcript + adk-rust 框架依赖（adk-core/adk-model/adk-runner/adk-agent/adk-tool/adk-session，含 McpToolset 与压缩配置） | 对话核心（含会话服务与 MCP 客户端挂载），恒开 |
 | `auth`（不可关） | authn/authz/db-* | 认证与租户隔离基座，恒开 |
-| `mcp` | mcp | 无 MCP 管理 API/探测；agent 的 MCP 工具挂载仍在（adk-tool McpToolset 随 `agent` 恒开）；skill 域（已落地）依赖此管理面为**运行时工具供给**（mcp 动态工具不进 allowed-tools 快照，Permissive 兜底）而非 crate feature——adk-skill/adk-plugin 3.0.0 均无 mcp feature（mcp 在 adk-tool），原"feature 图声明 `= ["mcp"]`"表述与锁定源码不符，2026-12-06 偏差留痕更正 |
+| `mcp` | mcp（含 admin 管理面模块） | 无 MCP 管理 API/探测；agent 的 MCP 工具挂载仍在（adk-tool McpToolset 随 `agent` 恒开）；skill 域（已落地）依赖此管理面为**运行时工具供给**（mcp 动态工具不进 allowed-tools 快照，Permissive 兜底）而非 crate feature——adk-skill/adk-plugin 3.0.0 均无 mcp feature（mcp 在 adk-tool），原"feature 图声明 `= ["mcp"]`"表述与锁定源码不符，2026-12-06 偏差留痕更正 |
 | `attachments` | attachments/artifact | 无图片/文档归一化与出站产物服务；>64KB 事件外置路径仍在（storage 属基座） |
 | `audit` | audit | 审计 tower layer 无注册者，自动 no-op |
-| `sandbox-*` | approval/sandbox-{linux,windows,macos} | 无沙箱时 shell 执行默认拒绝（Deny-all），需显式审批策略开启 |
+| `sandbox-*` | approval（含 sandbox 模块） | 无沙箱时 shell 执行默认拒绝（Deny-all），需显式审批策略开启 |
 | `oidc` | authn 的 SSO 模块 | 仅本地账号登录 |
 | 二期域（`scheduler`/`skill`/`plugin`/`board`/…） | 各自 crate | 落地时按同模式追加 feature |
 

@@ -25,8 +25,8 @@ impl ParsedPluginMcp {
         self.transport == 1
     }
 
-    pub fn to_input(&self, enabled: bool) -> mcp_admin::McpServerInput {
-        mcp_admin::McpServerInput {
+    pub fn to_input(&self, enabled: bool) -> ::mcp::admin::McpServerInput {
+        ::mcp::admin::McpServerInput {
             slug: self.slug.clone(),
             display_name: self.display_name.clone(),
             transport: self.transport,

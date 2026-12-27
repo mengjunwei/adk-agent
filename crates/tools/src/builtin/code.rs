@@ -399,8 +399,8 @@ truncated result means you should narrow the pattern or raise the limit.",
                         let full = glob_pattern(&root, pattern);
                         let canon_root = root.canonicalize().ok();
                         let mut hits = Vec::new();
-                        for entry in
-                            glob::glob(&full).map_err(|e| crate::builtin::err::input_err(e.to_string()))?
+                        for entry in glob::glob(&full)
+                            .map_err(|e| crate::builtin::err::input_err(e.to_string()))?
                         {
                             let Ok(p) = entry else { continue };
                             if !within_root(&root, &p, canon_root.as_deref()) {
@@ -455,8 +455,8 @@ assuming these are all matches. Prefer this over running grep in the shell.",
                         let mut hits = Vec::new();
                         let full = glob_pattern(&root, sub);
                         let canon_root = root.canonicalize().ok();
-                        for entry in
-                            glob::glob(&full).map_err(|e| crate::builtin::err::input_err(e.to_string()))?
+                        for entry in glob::glob(&full)
+                            .map_err(|e| crate::builtin::err::input_err(e.to_string()))?
                         {
                             let Ok(p) = entry else { continue };
                             if !p.is_file() {

@@ -48,9 +48,9 @@ fn canonical_existing_dirs(paths: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// 平台沙箱执行器：执行层委托 adk-sandbox，探测/直判复用 [`crate::SandboxExecutor`]。
+/// 平台沙箱执行器：执行层委托 adk-sandbox，探测/直判复用 [`super::SandboxExecutor`]。
 pub struct SandboxShellExecutor {
-    backend: crate::SandboxExecutor,
+    backend: super::SandboxExecutor,
     workspace_root: PathBuf,
     extra_writable_roots: Vec<PathBuf>,
     read_only_roots: Vec<PathBuf>,
@@ -66,7 +66,7 @@ impl SandboxShellExecutor {
 
     pub fn with_workspace_root(root: PathBuf) -> Self {
         Self {
-            backend: crate::SandboxExecutor::current(),
+            backend: super::SandboxExecutor::current(),
             workspace_root: root,
             extra_writable_roots: Vec::new(),
             read_only_roots: Vec::new(),

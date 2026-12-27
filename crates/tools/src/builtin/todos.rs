@@ -186,7 +186,9 @@ in the current list (create the list first with write_todos).",
                 }
                 let (items, revision) = read_list(_ctx.state());
                 if items.is_empty() {
-                    return Err(crate::builtin::err::input_err("当前没有清单——先用 write_todos 创建"));
+                    return Err(crate::builtin::err::input_err(
+                        "当前没有清单——先用 write_todos 创建",
+                    ));
                 }
                 let mut items = items;
                 let mut found = false;

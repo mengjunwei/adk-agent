@@ -58,7 +58,7 @@ fn md(name: &str, body: &str) -> String {
 struct Env {
     db: db_core::Database,
     skill_admin: Arc<SkillAdminService>,
-    mcp_admin: Arc<mcp_admin::McpAdminService>,
+    mcp_admin: Arc<::mcp::admin::McpAdminService>,
     plugin_svc: PluginService,
     _root: tempfile::TempDir,
     mat_root: std::path::PathBuf,
@@ -95,7 +95,7 @@ async fn setup() -> Env {
     ));
     let bus = bus::EventBus::new(Arc::new(kv_core::memory::MemoryPubSub::new(64)));
     let key: Arc<dyn util::crypto::KeyProvider> = Arc::new(FixedKey);
-    let mcp_admin = Arc::new(mcp_admin::McpAdminService::new(
+    let mcp_admin = Arc::new(::mcp::admin::McpAdminService::new(
         db.clone(),
         None,
         bus.clone(),

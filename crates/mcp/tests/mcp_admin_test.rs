@@ -2,7 +2,7 @@
 //! 测试全程离线（SQLite + 内存 bus + runtime=None，不起真 MCP 服务）；夹具用临时文件 SQLite——
 //! 内存库每连接独立，db-core 读写双池会拿到空库（镜像 session_test 夹具口径）。
 //! 风格约束：测试体内禁 unwrap()/expect()——错误一律 unwrap_or_else(|e| panic!("...: {e}")) 透出。
-use mcp_admin::{McpAdminService, McpServerInput, McpServerPatch};
+use mcp::admin::{McpAdminService, McpServerInput, McpServerPatch};
 use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;

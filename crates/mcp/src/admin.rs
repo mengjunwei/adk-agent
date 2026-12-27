@@ -1,6 +1,6 @@
 //! MCP 域服务（L3，仅管理面）：mcp_servers 配置 CRUD、probe 连通性探测、
 //! 变更经 bus 失效广播热生效（§5.5）。连通性探测与运行时挂载经内核
-//! `mcp::{build_toolset, probe}`（adk_tool::mcp::McpToolset，契约 F）。
+//! `crate::{build_toolset, probe}`（adk_tool::mcp::McpToolset，契约 F）。
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -85,15 +85,15 @@ pub struct McpAdminService {
     key: Arc<dyn util::crypto::KeyProvider>,
 }
 
-/// 内核 MCP 运行时入口（L2 `mcp::build_toolset` / `mcp::probe` 的封装；接口反转便于
+/// 内核 MCP 运行时入口（L2 `crate::build_toolset` / `crate::probe` 的封装；接口反转便于
 /// 测试注入 mock Toolset）。`None` = 本节点不做运行时探测（管理面只读写配置）。
 #[async_trait::async_trait]
 pub trait McpRuntime: Send + Sync {
     async fn build_toolset(
         &self,
-        cfg: &mcp::McpServerConfig,
+        cfg: &crate::McpServerConfig,
     ) -> AppResult<Arc<dyn adk_core::Toolset>>;
-    async fn probe(&self, toolset: &Arc<dyn adk_core::Toolset>) -> mcp::McpProbe;
+    async fn probe(&self, toolset: &Arc<dyn adk_core::Toolset>) -> crate::McpProbe;
 }
 
 /// 默认实现：直通内核 L2 mcp（ReadonlyContext 最小桩由其持有——必填方法
@@ -104,14 +104,14 @@ pub struct KernelMcpRuntime;
 impl McpRuntime for KernelMcpRuntime {
     async fn build_toolset(
         &self,
-        cfg: &mcp::McpServerConfig,
+        cfg: &crate::McpServerConfig,
     ) -> AppResult<Arc<dyn adk_core::Toolset>> {
-        mcp::build_toolset(cfg).await
+        crate::build_toolset(cfg).await
     }
-    async fn probe(&self, toolset: &Arc<dyn adk_core::Toolset>) -> mcp::McpProbe {
-        mcp::probe(toolset, Arc::new(ProbeCtx::new()))
+    async fn probe(&self, toolset: &Arc<dyn adk_core::Toolset>) -> crate::McpProbe {
+        crate::probe(toolset, Arc::new(ProbeCtx::new()))
             .await
-            .unwrap_or(mcp::McpProbe {
+            .unwrap_or(crate::McpProbe {
                 reachable: false,
                 tools: vec![],
                 error: Some("探活失败".into()),
@@ -181,13 +181,13 @@ impl McpAdminService {
         owner_user_id: Uuid,
         input: McpServerInput,
     ) -> AppResult<Uuid> {
-        // slug 写入侧对齐内核 `mcp::McpServerConfig::validate_slug`（[a-z0-9_-]{1,64} 且禁 `__`，
+        // slug 写入侧对齐内核 `crate::McpServerConfig::validate_slug`（[a-z0-9_-]{1,64} 且禁 `__`，
         // 与内核 mcp/src/config.rs 同一规则）：构造空壳配置复用内核实现防两处漂移。
         // 含大写或 `__` 的 slug 一旦入库，`mcp__{slug}__{tool}` 命名空间解析歧义、probe 永远失败，
         // 故入库前以 Invalid 拦截。patch 不提供 slug 修改路径（McpServerPatch 无 slug 字段）。
-        mcp::McpServerConfig {
+        crate::McpServerConfig {
             slug: input.slug.clone(),
-            transport: mcp::McpTransport::Stdio {
+            transport: crate::McpTransport::Stdio {
                 command: String::new(),
                 args: vec![],
                 env: vec![],
@@ -281,7 +281,7 @@ impl McpAdminService {
         Ok(rows.into_iter().map(to_dto).collect())
     }
 
-    /// 解密配置（`mcp::build_toolset` 装配输入 / probe 前置）。
+    /// 解密配置（`crate::build_toolset` 装配输入 / probe 前置）。
     pub async fn get_config(&self, tenant_id: Uuid, slug: &str) -> AppResult<ResolvedMcpConfig> {
         let m = db_entities::mcp_servers::Entity::find()
             .filter(db_entities::mcp_servers::Column::TenantId.eq(tenant_id))
@@ -451,7 +451,7 @@ impl McpAdminService {
     pub async fn load_enabled_configs(
         &self,
         team_id: Uuid,
-    ) -> AppResult<(Vec<mcp::McpServerConfig>, Vec<String>)> {
+    ) -> AppResult<(Vec<crate::McpServerConfig>, Vec<String>)> {
         // 组织基座 Task 3.2：配置装载按团队面（团队是资源归属域）；解密 AAD 仍绑
         // 行的租户身份（信封加密口径不变）。
         let rows = db_entities::mcp_servers::Entity::find()
@@ -476,13 +476,13 @@ impl McpAdminService {
 }
 
 impl ResolvedMcpConfig {
-    /// L3 解密配置 → L2 装配输入（`mcp::McpServerConfig`，契约 F）。
+    /// L3 解密配置 → L2 装配输入（`crate::McpServerConfig`，契约 F）。
     /// Authorization 头折叠为 Bearer（值在写入侧已剥前缀存裸 token）；其余头经
     /// ApiKey 通道带出。V1 仅支持单授权头语义：无 Authorization 时多备选头按
     /// 头名字典序取首（HashMap 遍历无序，不排序则选择不确定）。
-    pub fn to_kernel_config(&self) -> mcp::McpServerConfig {
+    pub fn to_kernel_config(&self) -> crate::McpServerConfig {
         let transport = if self.transport == TRANSPORT_STDIO {
-            mcp::McpTransport::Stdio {
+            crate::McpTransport::Stdio {
                 command: self.command.clone().unwrap_or_default(),
                 args: self.args.clone(),
                 env: self
@@ -493,21 +493,21 @@ impl ResolvedMcpConfig {
             }
         } else {
             let auth = match self.headers.get("Authorization") {
-                Some(t) => mcp::McpAuth::Bearer { token: t.clone() },
+                Some(t) => crate::McpAuth::Bearer { token: t.clone() },
                 None => self.headers.iter().min_by_key(|(h, _)| h.as_str()).map_or(
-                    mcp::McpAuth::None,
-                    |(h, v)| mcp::McpAuth::ApiKey {
+                    crate::McpAuth::None,
+                    |(h, v)| crate::McpAuth::ApiKey {
                         header: h.clone(),
                         value: v.clone(),
                     },
                 ),
             };
-            mcp::McpTransport::Http {
+            crate::McpTransport::Http {
                 endpoint: self.base_url.clone().unwrap_or_default(),
                 auth,
             }
         };
-        mcp::McpServerConfig {
+        crate::McpServerConfig {
             slug: self.slug.clone(),
             transport,
             tool_allowlist: vec![],
@@ -516,7 +516,7 @@ impl ResolvedMcpConfig {
     }
 }
 
-/// ReadonlyContext 最小桩（mcp::probe 只消费 `tools(ctx)`；必填 7 方法镜像
+/// ReadonlyContext 最小桩（crate::probe 只消费 `tools(ctx)`；必填 7 方法镜像
 /// `adk-core/src/tool.rs` 测试内 TestContext——身份与 user_content 全空，探活不读元数据）。
 struct ProbeCtx {
     content: adk_core::Content,

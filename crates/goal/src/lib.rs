@@ -19,6 +19,9 @@
 pub mod accounting;
 pub mod lifecycle;
 pub mod run_store_factory;
+/// scheduler 触发层（原 scheduler crate，item 160 期 4 并入）：ScheduleStore
+/// 驱动循环 due→plan→enqueue——消费侧本就归 goal 域 worker。
+pub mod scheduler;
 pub mod status;
 pub mod store;
 pub mod worker;

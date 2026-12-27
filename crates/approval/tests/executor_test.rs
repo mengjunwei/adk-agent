@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use sandbox::SandboxShellExecutor;
+use approval::sandbox::SandboxShellExecutor;
 use tools::builtin::ShellExecutor;
 
 struct DirGuard(PathBuf);

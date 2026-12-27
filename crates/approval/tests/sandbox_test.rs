@@ -1,4 +1,4 @@
-use sandbox::{SandboxExecutor, can_sandbox};
+use approval::sandbox::{SandboxExecutor, can_sandbox};
 
 #[test]
 fn can_sandbox_whitelist_and_denylist() {

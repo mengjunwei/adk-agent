@@ -12,7 +12,7 @@ workspace = true
 [features]
 # agent/auth/approval 恒开（设计 §1.3）：无开关即恒编译，不设 feature
 default = ["mcp", "attachments"]
-mcp = ["dep:mcp-admin"]
+mcp = ["dep:mcp", "mcp/admin", "mcp/sqlite"]
 attachments = []
 # skill 管理面（二期 skill P2 Task 4：五端点 + state.skill 挂点）。**不进 default**
 # ——server-core 消费 http-api default 时 Inner 无本字段（禁触面零改动可编译）；
@@ -36,6 +36,7 @@ config.workspace = true
 db-core.workspace = true
 db-entities.workspace = true
 db-migration = { workspace = true, optional = true }
+mcp = { workspace = true, optional = true }   # MCP 管理面（feature "mcp" 挂载，原 mcp-admin optional，期 4 并入 mcp）
 transcript.workspace = true
 kv-core.workspace = true
 bus.workspace = true
@@ -58,7 +59,6 @@ board.workspace = true            # envelope clip_preview（SubagentSnapshot 预
 tokio-stream.workspace = true     # ReceiverStream（bus 订阅 → SSE 帧流，Task 11）
 tracing.workspace = true          # run 后台任务失败告警（Task 11）
 artifact.workspace = true
-mcp-admin = { workspace = true, optional = true }
 skill = { workspace = true, optional = true } # skill 管理面（feature "skill"，Task 4）
 serde.workspace = true
 serde_json.workspace = true

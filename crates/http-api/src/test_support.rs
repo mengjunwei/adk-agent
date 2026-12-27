@@ -238,7 +238,7 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
     // perm_items 播种已由上方 ensure_tenant_roles 覆盖（内置角色 + 全量码）。
 
     #[cfg(feature = "mcp")]
-    let mcp_admin_svc = Arc::new(mcp_admin::McpAdminService::new(
+    let mcp_admin_svc = Arc::new(mcp::admin::McpAdminService::new(
         db_for_approval.clone(),
         None,
         bus_for_mcp.clone(),

@@ -20,7 +20,7 @@ uuid.workspace = true
 util.workspace = true
 wire.workspace = true
 skill.workspace = true
-mcp-admin.workspace = true
+mcp = { workspace = true, features = ["admin", "sqlite"] }
 archive-install.workspace = true
 adk-skill.workspace = true
 bus.workspace = true

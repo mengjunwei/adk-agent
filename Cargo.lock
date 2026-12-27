@@ -372,7 +372,7 @@ dependencies = [
  "db-migration",
  "hex",
  "kv-core",
- "mcp-admin",
+ "mcp",
  "reqwest 0.12.28",
  "sea-orm",
  "serde",
@@ -595,6 +595,7 @@ name = "approval"
 version = "0.1.0"
 dependencies = [
  "adk-core",
+ "adk-sandbox",
  "async-trait",
  "chrono",
  "config",
@@ -604,6 +605,7 @@ dependencies = [
  "sea-orm",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tools",
  "tracing",
@@ -3020,7 +3022,6 @@ dependencies = [
  "db-core",
  "db-migration",
  "futures",
- "scheduler",
  "sea-orm",
  "serde_json",
  "session-store",
@@ -3272,7 +3273,7 @@ dependencies = [
  "http-api",
  "kv-core",
  "llm",
- "mcp-admin",
+ "mcp",
  "plugin",
  "reqwest 0.12.28",
  "sea-orm",
@@ -4255,28 +4256,14 @@ dependencies = [
  "adk-core",
  "adk-tool",
  "async-trait",
- "dashmap",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "util",
-]
-
-[[package]]
-name = "mcp-admin"
-version = "0.1.0"
-dependencies = [
- "adk-core",
- "async-trait",
  "bus",
  "chrono",
  "config",
+ "dashmap",
  "db-core",
  "db-entities",
  "db-migration",
  "kv-core",
- "mcp",
  "sea-orm",
  "serde",
  "serde_json",
@@ -5196,7 +5183,7 @@ dependencies = [
  "db-migration",
  "flate2",
  "kv-core",
- "mcp-admin",
+ "mcp",
  "sea-orm",
  "serde",
  "serde_json",
@@ -5931,40 +5918,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "sandbox"
-version = "0.1.0"
-dependencies = [
- "adk-sandbox",
- "async-trait",
- "tempfile",
- "tokio",
- "tools",
- "util",
-]
-
-[[package]]
 name = "schannel"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9cb23c424d8ee841bb4d813677ca237e2a610067d594fec130f87d6093495ab5"
 dependencies = [
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "scheduler"
-version = "0.1.0"
-dependencies = [
- "adk-core",
- "adk-session",
- "chrono",
- "futures",
- "serde_json",
- "tokio",
- "tokio-util",
- "tracing",
- "util",
- "uuid",
 ]
 
 [[package]]
@@ -6527,13 +6486,10 @@ dependencies = [
  "kv-redis",
  "llm",
  "mcp",
- "mcp-admin",
  "moka",
  "plugin",
  "regex",
  "reqwest 0.12.28",
- "sandbox",
- "scheduler",
  "sea-orm",
  "serde",
  "serde_json",

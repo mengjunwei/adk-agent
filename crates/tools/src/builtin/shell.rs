@@ -18,7 +18,7 @@ pub struct ShellOutput {
     pub timed_out: bool,
 }
 
-/// 沙箱执行器（L3 `sandbox::PlatformSandbox` 实现；接口反转同 audit/审批）。
+/// 沙箱执行器（L3 `approval::sandbox` 实现；接口反转同 audit/审批）。
 #[async_trait::async_trait]
 pub trait ShellExecutor: Send + Sync {
     async fn exec(
@@ -88,7 +88,9 @@ inside the workspace root; paths outside it are rejected); times out after \
                     // tool.invalid_arguments + InvalidInput，模型可自纠重发；
                     // executor 侧同款守卫保留（防御纵深，非本错误码唯一承载点）
                     if command.trim().is_empty() {
-                        return Err(crate::builtin::err::input_err("shell 命令为空（模型侧参数缺失）"));
+                        return Err(crate::builtin::err::input_err(
+                            "shell 命令为空（模型侧参数缺失）",
+                        ));
                     }
                     let cwd = args
                         .get("cwd")
@@ -105,7 +107,9 @@ inside the workspace root; paths outside it are rejected); times out after \
                         .map_err(|e| match &e {
                             // cwd 越界 / 参数非法 → InvalidInput 友好回执（模型可自纠改
                             // cwd 重发），而非误报 Unavailable「服务不可用」
-                            util::AppError::Invalid(_) => crate::builtin::err::input_err(e.to_string()),
+                            util::AppError::Invalid(_) => {
+                                crate::builtin::err::input_err(e.to_string())
+                            }
                             _ => adk_core::AdkError::new(
                                 adk_core::ErrorComponent::Tool,
                                 adk_core::ErrorCategory::Unavailable,

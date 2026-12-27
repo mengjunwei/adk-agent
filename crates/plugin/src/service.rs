@@ -25,7 +25,7 @@ pub struct PluginService {
     /// 插件独占存储根目录：`{data}/plugins`（每个插件子目录 `{plugins_dir}/{plugin_id}`）。
     pub plugins_dir: PathBuf,
     skill_admin: Option<Arc<skill::SkillAdminService>>,
-    mcp_admin: Option<Arc<mcp_admin::McpAdminService>>,
+    mcp_admin: Option<Arc<::mcp::admin::McpAdminService>>,
     bus: Option<bus::EventBus>,
     limits: ArchiveLimits,
 }
@@ -63,7 +63,7 @@ pub struct PluginInstallOutcome {
 }
 
 struct McpPrevSnapshot {
-    old_input: mcp_admin::McpServerInput,
+    old_input: ::mcp::admin::McpServerInput,
     old_plugin_id: Option<Uuid>,
 }
 
@@ -105,7 +105,7 @@ impl PluginService {
         self
     }
 
-    pub fn with_mcp_admin(mut self, svc: Option<Arc<mcp_admin::McpAdminService>>) -> Self {
+    pub fn with_mcp_admin(mut self, svc: Option<Arc<::mcp::admin::McpAdminService>>) -> Self {
         self.mcp_admin = svc;
         self
     }
@@ -384,7 +384,7 @@ impl PluginService {
                     prev_mcp.insert(
                         row.id,
                         McpPrevSnapshot {
-                            old_input: mcp_admin::McpServerInput {
+                            old_input: ::mcp::admin::McpServerInput {
                                 slug: old.slug,
                                 display_name: spec.display_name.clone(),
                                 transport: old.transport,
