@@ -21,7 +21,7 @@
 //! 文件面（新建行失败直接清理刚建目录），保证「DB 写失败不留污染文件」。
 //! 禁用/删除方向：先动 DB 行后删目录，残留孤儿由 `reconcile` 按 DB 权威收敛。
 
-use archive_install::{
+use crate::archive_install::{
     ArchiveLimits, conflict_err, extract_archive, invalid_err, remove_dir_quiet, stage_dir_in,
     sweep_swap_root,
 };
@@ -343,7 +343,7 @@ impl SkillAdminService {
             .await?
             .is_some()
         {
-            return Err(archive_install::conflict_err(format!(
+            return Err(crate::archive_install::conflict_err(format!(
                 "slug {} 在本团队已存在（同名冲突）",
                 input.slug
             )));
@@ -698,14 +698,14 @@ impl SkillAdminService {
         // 暂存副本与旧备份全部放入 materialize_root/.staging（team_dir 之外），
         // 团队目录内只会在 commit rename 时原子出现 {skill_uuid}/ 最终目录
         let (pkg_st, mat_st) = tokio::task::spawn_blocking(move || -> AppResult<(
-            archive_install::StagedDir,
-            Option<archive_install::StagedDir>,
+            crate::archive_install::StagedDir,
+            Option<crate::archive_install::StagedDir>,
         )> {
             if had_pkg {
-                archive_install::copy_dir_all(&pkg_target, &old_pkg_bak_c)?;
+                crate::archive_install::copy_dir_all(&pkg_target, &old_pkg_bak_c)?;
             }
             if had_mat {
-                archive_install::copy_dir_all(&mat_target, &old_mat_bak_c)?;
+                crate::archive_install::copy_dir_all(&mat_target, &old_mat_bak_c)?;
             }
             std::fs::create_dir_all(&swap_root_c).map_err(io_err)?;
             let work = tempfile::Builder::new()
@@ -713,7 +713,7 @@ impl SkillAdminService {
                 .tempdir_in(&swap_root_c)
                 .map_err(io_err)?;
             let norm = work.path().join("skill");
-            archive_install::copy_dir_all(&root_dir, &norm)?;
+            crate::archive_install::copy_dir_all(&root_dir, &norm)?;
             if let Ok(rd) = std::fs::read_dir(&norm) {
                 for e in rd.filter_map(Result::ok) {
                     if e.file_name()

@@ -128,7 +128,7 @@ pub struct ClusterFixture {
     pub db: db_core::Database,
     pub broker: Arc<kv_core::memory::MemoryPubSub>,
     pub run_url: String,
-    pub sessions: Arc<session_store::DbSessionService>,
+    pub sessions: Arc<session::DbSessionService>,
     pub tools: Arc<dyn agent::ToolsetSource>,
     // Rust 结构体字段按声明顺序 drop：放末位确保连接句柄先 drop 再删临时目录。
     pub _dir_guard: TempDirGuard,
@@ -200,7 +200,7 @@ impl ClusterFixture {
         };
         let storage = transcript::storage::ObjectStorage::new(&storage_cfg)
             .unwrap_or_else(|e| panic!("对象存储失败：{e}"));
-        let sessions = Arc::new(session_store::DbSessionService::new(
+        let sessions = Arc::new(session::DbSessionService::new(
             db.clone(),
             transcript::TranscriptStore::new(db.clone(), storage),
         ));
@@ -283,7 +283,7 @@ impl ClusterFixture {
         Arc::new(AgentDeps {
             db: self.db.clone(),
             transcript: Arc::new(transcript::TranscriptStore::new(self.db.clone(), st1)),
-            sessions: Arc::new(session_store::DbSessionService::new(
+            sessions: Arc::new(session::DbSessionService::new(
                 self.db.clone(),
                 transcript::TranscriptStore::new(self.db.clone(), st2),
             )),

@@ -11,9 +11,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use archive_install::{ArchiveLimits, conflict_err, invalid_err, remove_dir_quiet};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set};
 use sha2::{Digest, Sha256};
+use skill::archive_install::{ArchiveLimits, conflict_err, invalid_err, remove_dir_quiet};
 use uuid::Uuid;
 
 use crate::discovery::{self, PluginFormat};
@@ -178,7 +178,7 @@ impl PluginService {
         let filename = input.filename.clone();
         let limits = self.limits;
         tokio::task::spawn_blocking(move || {
-            archive_install::extract_archive(&bytes, filename.as_deref(), &ex, &limits)
+            skill::archive_install::extract_archive(&bytes, filename.as_deref(), &ex, &limits)
         })
         .await
         .map_err(|e| util::AppError::Internal(format!("插件解压任务失败：{e}")))??;
@@ -434,7 +434,7 @@ impl PluginService {
                 let dst = pkg_backup_root.join(prev.id.to_string());
                 let dst_c = dst.clone();
                 tokio::task::spawn_blocking(move || {
-                    archive_install::copy_dir_all(&src_pkg, &dst_c)
+                    skill::archive_install::copy_dir_all(&src_pkg, &dst_c)
                 })
                 .await
                 .map_err(|e| util::AppError::Internal(format!("包备份任务失败：{e}")))??;
@@ -445,7 +445,7 @@ impl PluginService {
         if had_old_plugin_dir {
             let dst = old_plugin_dir_backup.clone();
             let src = plugin_dir_target.clone();
-            tokio::task::spawn_blocking(move || archive_install::copy_dir_all(&src, &dst))
+            tokio::task::spawn_blocking(move || skill::archive_install::copy_dir_all(&src, &dst))
                 .await
                 .map_err(|e| util::AppError::Internal(format!("旧插件目录备份失败：{e}")))??;
         }
@@ -454,7 +454,7 @@ impl PluginService {
         let plugin_root_c = plugin_root.clone();
         let plugin_dir_c = plugin_dir_target.clone();
         let plugin_stage_st = tokio::task::spawn_blocking(move || {
-            archive_install::stage_dir(&plugin_root_c, &plugin_dir_c)
+            skill::archive_install::stage_dir(&plugin_root_c, &plugin_dir_c)
         })
         .await
         .map_err(|e| util::AppError::Internal(format!("插件目录暂存失败：{e}")))??;
@@ -699,7 +699,7 @@ impl PluginService {
                 let bak = plan.pkg_backup_root.join(prev.id.to_string());
                 if bak.is_dir()
                     && let Err(e) =
-                        archive_install::stage_dir(&bak, &pkg_dir).and_then(|s| s.commit())
+                        skill::archive_install::stage_dir(&bak, &pkg_dir).and_then(|s| s.commit())
                 {
                     tracing::error!(skill_id = %prev.id, error = %e, "回滚恢复包缓存目录失败");
                 }
@@ -753,8 +753,9 @@ impl PluginService {
         if plan.plugin_dir_swapped {
             remove_dir_quiet(&plugin_dest);
             if plan.had_old_plugin_dir && plan.old_plugin_dir_backup.is_dir() {
-                let _ = archive_install::stage_dir(&plan.old_plugin_dir_backup, &plugin_dest)
-                    .and_then(|s| s.commit());
+                let _ =
+                    skill::archive_install::stage_dir(&plan.old_plugin_dir_backup, &plugin_dest)
+                        .and_then(|s| s.commit());
             }
         }
         self.publish_toolset_invalidation().await;

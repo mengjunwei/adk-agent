@@ -328,7 +328,7 @@ impl PlatformSubagentHost {
             Uuid::parse_str(&parent.session_id),
         ) {
             state.insert(
-                session_store::PARENT_SESSION_STATE_KEY.to_string(),
+                session::PARENT_SESSION_STATE_KEY.to_string(),
                 json!(parent_uuid.to_string()),
             );
             if let Some(provider_id) = self
@@ -338,7 +338,7 @@ impl PlatformSubagentHost {
                 .map_err(store_adk)?
             {
                 state.insert(
-                    session_store::PROVIDER_STATE_KEY.to_string(),
+                    session::PROVIDER_STATE_KEY.to_string(),
                     json!(provider_id.to_string()),
                 );
             }
@@ -352,7 +352,7 @@ impl PlatformSubagentHost {
             .await
             .map_err(store_adk)?
         {
-            state.insert(session_store::TEAM_STATE_KEY.to_string(), json!(team));
+            state.insert(session::TEAM_STATE_KEY.to_string(), json!(team));
         }
         match self
             .sessions

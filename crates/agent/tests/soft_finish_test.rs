@@ -41,7 +41,7 @@ async fn setup() -> AgentDeps {
     let store2 = transcript::storage::ObjectStorage::new(&storage_cfg)
         .unwrap_or_else(|e| panic!("对象存储失败：{e}"));
     let transcript = Arc::new(transcript::TranscriptStore::new(db.clone(), store1));
-    let sessions = Arc::new(session_store::DbSessionService::new(
+    let sessions = Arc::new(session::DbSessionService::new(
         db.clone(),
         transcript::TranscriptStore::new(db.clone(), store2),
     ));

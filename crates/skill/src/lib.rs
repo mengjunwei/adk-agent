@@ -61,6 +61,10 @@ mod registry;
 mod runtime;
 mod store;
 
+/// 压缩包安全解压与原子目录换入共享层（原 archive-install crate，item 170 期 2
+/// 整体并入——skill/plugin 上传安装共用；plugin 经既有横向边经本模块取用，零新边）。
+pub mod archive_install;
+
 /// skill 渐进披露指令块构造（容量面板 skills 桶测量面）：装配段以
 /// `SkillToolset::process_llm_request` 同参调用测得注入文本字符数，经
 /// AgentDeps.skill_prompt_chars 传入 agent 分解测量——agent crate 不依赖

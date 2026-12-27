@@ -161,7 +161,7 @@ impl RunOutcomeSink for NoopSink {
 
 struct Rig {
     runs: Arc<SqliteRunStore>,
-    sessions: Arc<session_store::DbSessionService>,
+    sessions: Arc<session::DbSessionService>,
     transcript: Arc<TranscriptStore>,
     launches: Arc<LaunchStore>,
     host: Arc<PlatformSubagentHost>,
@@ -205,7 +205,7 @@ impl Rig {
             db.clone(),
             objects.clone(),
         ));
-        let sessions = Arc::new(session_store::DbSessionService::new(
+        let sessions = Arc::new(session::DbSessionService::new(
             db.clone(),
             transcript::TranscriptStore::new(db.clone(), objects),
         ));

@@ -110,7 +110,7 @@ impl GoalEventSink for GoalRecorder {
 struct Rig {
     db: db_core::Database,
     runs: Arc<SqliteRunStore>,
-    sessions: Arc<session_store::DbSessionService>,
+    sessions: Arc<session::DbSessionService>,
     llm: Arc<ScriptedLlm>,
     goals: Arc<GoalStore>,
     lifecycle: Arc<GoalLifecycle>,
@@ -144,7 +144,7 @@ impl Rig {
             Err(e) => panic!("对象存储构造失败：{e}"),
         };
         let transcript = transcript::TranscriptStore::new(db.clone(), objects);
-        let sessions = Arc::new(session_store::DbSessionService::new(db.clone(), transcript));
+        let sessions = Arc::new(session::DbSessionService::new(db.clone(), transcript));
         let file =
             std::env::temp_dir().join(format!("goal-restart-runs-{}.db", Uuid::now_v7().simple()));
         let url = format!(

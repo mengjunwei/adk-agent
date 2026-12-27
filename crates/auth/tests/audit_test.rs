@@ -3,13 +3,13 @@
 //! 退役删除（2026-12-20 owner 裁定：删除一律硬删，无「已归档待清理」集合）。
 //! 夹具沿 artifact_test.rs 惯例：临时文件 SQLite DSN（db-core 读写双池 + WAL，
 //! 内存库不可用）、迁移建全表、FK 父行（users）预置。
-use audit::{AuditQuery, AuditRecorderImpl};
+use auth::audit::{AuditEntry, AuditRecorder};
+use auth::audit::{AuditQuery, AuditRecorderImpl};
 use chrono::Utc;
-use http_api::audit::{AuditEntry, AuditRecorder};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use uuid::Uuid;
 
-/// 生产形态 trace_id：32 位连续 hex（http-api error_map::new_trace_id 同源口径）。
+/// 生产形态 trace_id：32 位连续 hex（util::id::new_trace_id 同源口径）。
 /// 审查 C-1 夹具——若脱敏顺序回退（先并入后 redact），hexkey 规则会把它掩成首字符***。
 const TRACE_ID_HEX32: &str = "5f8a9b3c2d1e4f6a7b8c9d0e1f2a3b4c";
 
@@ -326,10 +326,10 @@ async fn query_returns_team_attribution() {
     assert_eq!(no_team.team_id, None, "无团队上下文行投影 None");
     // http-api 侧 AuditLogRow（端点直出形态，AuditQueryProvider 映射）——显式
     // trait 调用（固有 query 收 AuditQuery，与 filter 形态同名须消歧）
-    let provider_rows = http_api::audit::AuditQueryProvider::query(
+    let provider_rows = auth::audit::AuditQueryProvider::query(
         &rec,
         tenant,
-        http_api::audit::AuditQueryFilter {
+        auth::audit::AuditQueryFilter {
             user_id: None,
             operation: None,
             before: None,
@@ -391,7 +391,7 @@ async fn query_filters_by_operation_and_user() {
 // detail 三要素 / digest 口径）。
 // ---------------------------------------------------------------------------
 
-use audit::AdkAuditBridge;
+use auth::audit::AdkAuditBridge;
 // 框架 AuditRecorder trait（bridge.record）——与 http-api 同名 trait 区分，显式引入
 use adk_core::audit_log::AuditRecorder as _;
 

@@ -174,7 +174,7 @@ async fn goal_runtime(
 ) -> (GoalRuntime, std::sync::Arc<dyn adk_core::DurableRunStore>) {
     let storage = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("测试存储装配失败: {e}"));
-    let sessions = std::sync::Arc::new(session_store::DbSessionService::new(
+    let sessions = std::sync::Arc::new(session::DbSessionService::new(
         db.clone(),
         transcript::TranscriptStore::new(db.clone(), storage),
     ));

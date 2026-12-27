@@ -35,7 +35,7 @@ serde_json.workspace = true
 # RunOutcomeSink async 回调（Task 7 编排实现为持久化写，dyn 下 async_trait 承载）
 async-trait.workspace = true
 # 生命周期编排（Task 7）：真实持久会话路径（app_name/user_id = tenant/owner UUID）
-session-store.workspace = true
+session.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

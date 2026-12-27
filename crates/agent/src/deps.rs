@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use attachments::{AttachmentInput, AttachmentNormalizer};
 use llm::ModelResolver;
-use session_store::DbSessionService;
+use session::DbSessionService;
 use tools::{ApprovalStore, OutputGovernor};
 use transcript::TranscriptStore;
 use util::AppResult;

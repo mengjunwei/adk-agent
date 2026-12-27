@@ -449,7 +449,6 @@ dependencies = [
  "serde",
  "serde_json",
  "session",
- "session-store",
  "sha2 0.10.9",
  "sqlx",
  "tokio",
@@ -629,19 +628,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
 dependencies = [
  "rustversion",
-]
-
-[[package]]
-name = "archive-install"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "tar",
- "tempfile",
- "tokio",
- "tracing",
- "util",
- "zip",
 ]
 
 [[package]]
@@ -1018,34 +1004,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "audit"
+name = "auth"
 version = "0.1.0"
 dependencies = [
  "adk-core",
  "async-trait",
- "chrono",
- "config",
- "db-core",
- "db-entities",
- "db-migration",
- "futures",
- "http-api",
- "sea-orm",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "tracing",
- "transcript",
- "util",
- "uuid",
-]
-
-[[package]]
-name = "auth"
-version = "0.1.0"
-dependencies = [
- "async-trait",
+ "auth",
  "chrono",
  "config",
  "db-core",
@@ -2979,7 +2943,7 @@ dependencies = [
  "futures",
  "sea-orm",
  "serde_json",
- "session-store",
+ "session",
  "tokio",
  "tokio-util",
  "tools",
@@ -3233,7 +3197,6 @@ dependencies = [
  "serde",
  "serde_json",
  "session",
- "session-store",
  "sha2 0.10.9",
  "skill",
  "subagent",
@@ -5115,7 +5078,6 @@ version = "0.1.0"
 dependencies = [
  "adk-core",
  "adk-skill",
- "archive-install",
  "async-trait",
  "bus",
  "chrono",
@@ -6407,7 +6369,6 @@ dependencies = [
  "approval",
  "async-trait",
  "attachments",
- "audit",
  "auth",
  "axum",
  "base64 0.22.1",
@@ -6432,7 +6393,6 @@ dependencies = [
  "serde",
  "serde_json",
  "session",
- "session-store",
  "sha2 0.10.9",
  "skill",
  "subagent",
@@ -6462,26 +6422,6 @@ dependencies = [
 name = "session"
 version = "0.1.0"
 dependencies = [
- "chrono",
- "config",
- "db-core",
- "db-entities",
- "db-migration",
- "llm",
- "sea-orm",
- "serde_json",
- "tokio",
- "tracing",
- "transcript",
- "util",
- "uuid",
- "wire",
-]
-
-[[package]]
-name = "session-store"
-version = "0.1.0"
-dependencies = [
  "adk-core",
  "adk-session",
  "async-trait",
@@ -6490,6 +6430,7 @@ dependencies = [
  "db-core",
  "db-entities",
  "db-migration",
+ "llm",
  "sea-orm",
  "serde",
  "serde_json",
@@ -6498,6 +6439,7 @@ dependencies = [
  "transcript",
  "util",
  "uuid",
+ "wire",
 ]
 
 [[package]]
@@ -6610,7 +6552,6 @@ version = "0.1.0"
 dependencies = [
  "adk-core",
  "adk-skill",
- "archive-install",
  "async-trait",
  "bus",
  "chrono",
@@ -7013,7 +6954,7 @@ dependencies = [
  "goal",
  "sea-orm",
  "serde_json",
- "session-store",
+ "session",
  "tokio",
  "tokio-util",
  "tracing",
@@ -8112,6 +8053,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "ts-rs",
  "uuid",

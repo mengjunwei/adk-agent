@@ -1,6 +1,6 @@
 //! Event ↔ session_events 行的序列化往返测试（不落 DB）。
 use adk_core::{Content, Event, EventActions, FinishReason, LlmResponse, Part};
-use session_store::codec;
+use session::store::codec;
 
 fn text_event(id: &str, role: &str, text: &str) -> Event {
     let content = Content::new(role).with_text(text);

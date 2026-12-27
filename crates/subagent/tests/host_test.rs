@@ -172,7 +172,7 @@ struct Fixture {
     host: PlatformSubagentHost,
     runs: Arc<SqliteRunStore>,
     launches: Arc<LaunchStore>,
-    sessions: Arc<session_store::DbSessionService>,
+    sessions: Arc<session::DbSessionService>,
     /// fork 复制臂 transcript（host 同实例——子会话事件读取 / 父会话预置通道）。
     transcript: Arc<TranscriptStore>,
     /// 业务库句柄（fork 拒绝面直查 sessions 残行——LaunchStore 之外的裸 SQL 面）。
@@ -271,7 +271,7 @@ async fn fixture_with(cfg: SubagentSection) -> Fixture {
         db.clone(),
         objects.clone(),
     ));
-    let sessions = Arc::new(session_store::DbSessionService::new(
+    let sessions = Arc::new(session::DbSessionService::new(
         db.clone(),
         transcript::TranscriptStore::new(db.clone(), objects),
     ));
@@ -1136,7 +1136,7 @@ async fn steer_registry_register_and_steer_roundtrip() {
     };
     let transcript = transcript::TranscriptStore::new(db.clone(), objects);
     let sessions: Arc<dyn adk_session::SessionService> =
-        Arc::new(session_store::DbSessionService::new(db, transcript));
+        Arc::new(session::DbSessionService::new(db, transcript));
     let tenant = uid(TENANT);
     // 会话先建（runner.run 需要 session 存在；子会话形态 subagent-{uuid}——
     // session-store parse_session_key 宽容面，存储键 = 去前缀 UUID）
@@ -1310,7 +1310,7 @@ async fn start_fork_child_sees_parent_history_plus_task() {
     let copied = read_child(&fx, &record.session_id).await;
     let mut rebuilt = 0usize;
     for row in &copied {
-        match session_store::codec::row_to_event(row) {
+        match session::store::codec::row_to_event(row) {
             Ok(Some(_)) => rebuilt += 1,
             Ok(None) => panic!("复制行应可经 load 语义重建（codec 形态）"),
             Err(e) => panic!("重建失败：{e:?}"),

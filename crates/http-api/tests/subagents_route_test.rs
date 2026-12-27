@@ -169,7 +169,7 @@ async fn state_with_subagents() -> (
     let storage = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("测试存储构造失败: {e}"));
     // TranscriptStore 不可 Clone——sessions 内部实例与 host fork 复制实例独立构造
-    let sessions = Arc::new(session_store::DbSessionService::new(
+    let sessions = Arc::new(session::DbSessionService::new(
         state.db.clone(),
         transcript::TranscriptStore::new(state.db.clone(), storage.clone()),
     ));

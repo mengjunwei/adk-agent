@@ -121,7 +121,7 @@ async fn run_semantics(db: db_core::Database) -> AppResult<()> {
         ..Default::default()
     })?;
     let transcript = transcript::TranscriptStore::new(db.clone(), store);
-    let svc = session_store::DbSessionService::new(db.clone(), transcript);
+    let svc = session::DbSessionService::new(db.clone(), transcript);
     let tenant = uuid::Uuid::now_v7();
     let owner = uuid::Uuid::now_v7();
     seed_tenant_user(&db, tenant, owner).await;

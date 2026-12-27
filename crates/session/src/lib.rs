@@ -1,4 +1,18 @@
-//! 会话域：配置合并 / 删除（硬删——事件级联在应用层）/ fork 前缀零复制。
+//! 会话域（item 170 归并后定层 L2——原 session-store crate 整体并入为 [`store`]
+//! 模块，agent 等内核侧消费方同层横向先例 agent→tools/llm）：配置合并 / 删除
+//! （硬删——事件级联在应用层）/ fork 前缀零复制 / adk_session 服务 trait 的
+//! DB 存储适配。
+pub mod store;
+
+/// 兼容 re-export（原 session-store crate 根符号，item 170 期 1——消费方
+/// `use session_store::` → `use session::` 机械替换零逻辑改动）。
+pub use store::service::{
+    DbSessionService, INITIAL_STATE_KEY, PARENT_SESSION_STATE_KEY, PROVIDER_STATE_KEY,
+    TEAM_STATE_KEY,
+};
+pub use store::session::{DbSession, MemEvents};
+pub use store::state::MemState;
+
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, QueryFilter,
     QueryOrder, QuerySelect, Set, TransactionTrait,
@@ -314,7 +328,7 @@ impl SessionService {
             .filter(db_entities::sessions::Column::TenantId.eq(tenant_id))
             // 子代理子会话不出用户列表（spawn 内部会话泄漏——用户反馈）：spawn 链
             // create 时对 subagent- 前缀 session_id 注入 settings.ctx_origin 标记
-            // （session-store create 稳态落库），此处 json_extract 过滤。唯一消费方
+            // （session::store create 稳态落库），此处 json_extract 过滤。唯一消费方
             // 是本会话列表（goal/子代理按 id 直取不走 list）；存量行由一次性运维
             // UPDATE 补标。
             .filter(db_core::dialect::ctx_origin_not_subagent(

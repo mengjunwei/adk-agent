@@ -1,4 +1,5 @@
-//! 内核层组装点：以 adk-agent/adk-runner 为骨架，把 wire/llm/session-store/tools 等薄适配
+//! 内核层组装点：以 adk-agent/adk-runner 为骨架，把 wire/llm/session（含 store 模块——原
+//! session-store，item 170 期 1 并入）/tools 等薄适配
 //! 装配为可运行 Agent（设计 §1.2 内核层 agent）。主循环在 adk_runner::Runner，本 crate
 //! 只做装配、压缩配置、Event→SseEvent 翻译、transcript 落库与依赖注入面。
 //! P4 起 legacy attended 执行面（AgentService/SessionTable/EventSink/SessionLease/

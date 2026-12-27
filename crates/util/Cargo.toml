@@ -26,6 +26,8 @@ ts-rs.workspace = true
 uuid.workspace = true
 # util-redact 并入（redact 模块）：日志与工具输出的敏感信息掩码
 regex.workspace = true
+# id::new_trace_id（原 http-api error_map 产物，item 170 期 3 下沉）：sha256(uuidv7) 32 hex
+sha2.workspace = true
 # crypto feature 门控依赖（原 util-crypto；默认不编译）
 aes-gcm = { workspace = true, optional = true }
 argon2 = { workspace = true, optional = true }
