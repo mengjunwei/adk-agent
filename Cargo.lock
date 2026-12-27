@@ -6641,6 +6641,7 @@ dependencies = [
  "db-core",
  "db-entities",
  "db-migration",
+ "llm",
  "sea-orm",
  "serde_json",
  "storage",

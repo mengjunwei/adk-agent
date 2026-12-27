@@ -45,18 +45,62 @@ fn db_err(e: sea_orm::DbErr) -> AppError {
 }
 
 /// DTO 投影（providers bound-sessions 清单端点复用，QA-DEF-P2-09）。
+///
+/// 无模型感知变体（绑定模型行缺失时回显维持存储口径）；带模型行用
+/// [`to_dto_with_model`]（item 110 低项 1：thinking 回显与实际下发同源）。
 pub fn to_dto(m: db_entities::sessions::Model) -> wire::dto::SessionDto {
+    to_dto_with_model(m, None)
+}
+
+/// 绑定模型行 → 该模型能否接收 effort/thinking 控制参数（回显降级判定源，与
+/// `llm::factory::model_takes_effort` 运行时同源同判）：capabilities `thinking`
+/// 经 `llm::ThinkingCapability` 三态判读（显式 false / 缺键 Unknown 保守皆不可
+/// 下发），目录 `Unsupported` 姿态亦不可下发。
+fn model_takes_effort_for_echo(model: &db_entities::llm_models::Model) -> bool {
+    let thinking = model
+        .capabilities
+        .as_ref()
+        .and_then(|caps| caps.get("thinking"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    llm::factory::model_takes_effort(&model.model_key, thinking)
+}
+
+/// DTO 投影（模型感知变体，item 110 低项 1——回显与实际下发同源）：会话显式非默认
+/// 思考档在绑定模型不可下发 effort/thinking 时，运行时计划在
+/// `ProviderFactory::build_with_thinking_plan` 降级 `Default`（模型默认不带参），
+/// `effectiveThinkingLevel` 同源降级回显 `default`——修「设 medium 实际降级仍回显
+/// medium」的回显/执行分裂。模型行缺失（未绑定/悬挂 model_id/取行失败）不降级：
+/// 投影期无法定论（运行时走供应商默认锚），维持存储口径回显。
+pub fn to_dto_with_model(
+    m: db_entities::sessions::Model,
+    model: Option<&db_entities::llm_models::Model>,
+) -> wire::dto::SessionDto {
     // B 档解析回显（PM 契约：生效值与显式存储值分离——effective* 只读，不回写
     // settings）：经共享解析函数回显（存量非法值回默认，approvalPolicy 与运行时同源）。
     let settings: Option<wire::dto::SessionSettings> = m
         .settings
         .as_ref()
         .and_then(|v| serde_json::from_value(v.clone()).ok());
-    let effective_thinking = m
+    let explicit_thinking = m
         .settings
         .as_ref()
-        .map(wire::dto::resolve_thinking_level)
-        .unwrap_or_else(|| wire::dto::DEFAULT_THINKING_LEVEL.to_string());
+        .and_then(wire::dto::explicit_thinking_level_value);
+    let degraded_to_default = match model {
+        Some(mo) if !model_takes_effort_for_echo(mo) => {
+            explicit_thinking.is_some_and(|s| s != "default")
+        }
+        _ => false,
+    };
+    let effective_thinking = if degraded_to_default {
+        // 运行时真实下发 = Default（模型默认不带参），回显真实值
+        "default".to_string()
+    } else {
+        m.settings
+            .as_ref()
+            .map(wire::dto::resolve_thinking_level)
+            .unwrap_or_else(|| wire::dto::DEFAULT_THINKING_LEVEL.to_string())
+    };
     let effective_approval = m
         .settings
         .as_ref()
@@ -82,6 +126,48 @@ pub fn to_dto(m: db_entities::sessions::Model) -> wire::dto::SessionDto {
         my_relation: String::new(),
         project_id: m.project_id.to_string(),
     }
+}
+
+/// 会话绑定模型行按 id 批量解析（回显降级判定用）：悬挂 model_id（模型已删）→
+/// 不入映射，回显维持存储口径。取行失败不阻断读面（warn 降级，与
+/// `agent::thinking::session_thinking_plan_from_db` 读路径容错先例同口径）。
+/// 注：按主键直取，来源为已过租户/可见性授权的会话行；投影输出仅五值枚举回显
+/// 无敏感面，运行时绑定面（`llm::DbModelSource::binding`）仍全量校验租户。
+async fn load_models_by_ids(
+    db: &db_core::Database,
+    model_ids: Vec<Uuid>,
+) -> std::collections::HashMap<Uuid, db_entities::llm_models::Model> {
+    if model_ids.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    match db_entities::llm_models::Entity::find()
+        .filter(db_entities::llm_models::Column::Id.is_in(model_ids.clone()))
+        .all(db.conn())
+        .await
+    {
+        Ok(rows) => rows.into_iter().map(|m| (m.id, m)).collect(),
+        Err(e) => {
+            tracing::warn!(error = %e, "批量取会话绑定模型行失败，thinking 回显降级存储口径");
+            std::collections::HashMap::new()
+        }
+    }
+}
+
+/// 会话行批次 → DTO（模型感知 thinking 回显，item 110 低项 1）：绑定模型行单查询
+/// 批量解析后逐行投影（[`to_dto_with_model`]）。列表/聚合端点共用，替代
+/// `rows.map(to_dto)` 逐行无模型投影。
+pub async fn to_dtos_with_models(
+    db: &db_core::Database,
+    rows: Vec<db_entities::sessions::Model>,
+) -> Vec<wire::dto::SessionDto> {
+    let model_ids: Vec<Uuid> = rows.iter().filter_map(|r| r.model_id).collect();
+    let models = load_models_by_ids(db, model_ids).await;
+    rows.into_iter()
+        .map(|r| {
+            let bound = r.model_id.and_then(|mid| models.get(&mid));
+            to_dto_with_model(r, bound)
+        })
+        .collect()
 }
 
 impl SessionService {
@@ -161,7 +247,9 @@ impl SessionService {
             .await
             .map_err(db_err)?
             .ok_or(AppError::NotFound)?;
-        Ok(to_dto(m))
+        let models = load_models_by_ids(&self.db, m.model_id.into_iter().collect()).await;
+        let bound = m.model_id.and_then(|mid| models.get(&mid));
+        Ok(to_dto_with_model(m, bound))
     }
 
     /// 团队域列表（组织基座 Task 4.4）：按归属团队过滤；`owner` 带出时取
@@ -214,7 +302,7 @@ impl SessionService {
             .all(self.db.conn())
             .await
             .map_err(db_err)?;
-        Ok(rows.into_iter().map(to_dto).collect())
+        Ok(to_dtos_with_models(&self.db, rows).await)
     }
 
     /// 列表分页：覆盖索引扫描，零 events 访问（§2.3）；last_active_at < before 增量翻页。
@@ -251,7 +339,7 @@ impl SessionService {
         }
         // 只读路径走读池（db-core §2.4：列表/回放等只读路径）
         let rows = q.all(self.db.read_conn()).await.map_err(db_err)?;
-        Ok(rows.into_iter().map(to_dto).collect())
+        Ok(to_dtos_with_models(&self.db, rows).await)
     }
 
     /// 更新：title 全量替换；model_id 覆盖切换；settings JSON 合并（浅合并键级覆盖，§2.2 settings 仅会话级覆盖项）。
@@ -555,7 +643,7 @@ fn merge_settings(
 
 #[cfg(test)]
 mod policy_settings_tests {
-    use super::{merge_settings, to_dto};
+    use super::{merge_settings, to_dto, to_dto_with_model};
     use serde_json::json;
 
     #[test]
@@ -724,6 +812,124 @@ mod policy_settings_tests {
             project_id: uuid::Uuid::now_v7(),
             provider_id: uuid::Uuid::now_v7(),
         }
+    }
+
+    /// 绑定模型行夹具（item 110 低项 1 回显降级测试）。
+    fn llm_model(
+        model_key: &str,
+        capabilities: Option<serde_json::Value>,
+    ) -> db_entities::llm_models::Model {
+        db_entities::llm_models::Model {
+            id: uuid::Uuid::now_v7(),
+            tenant_id: uuid::Uuid::now_v7(),
+            provider_id: uuid::Uuid::now_v7(),
+            model_key: model_key.into(),
+            display_name: "m".into(),
+            capabilities,
+            default_chat_model_id: None,
+        }
+    }
+
+    #[test]
+    fn thinking_echo_degrades_to_default_when_model_cannot_take_effort() {
+        // QA 主体用例：medium + 目录 Unsupported 姿态（capabilities 显式 true 仍不可
+        // 下发 effort）→ 运行时降级 Default，回显真实值 "default"
+        let claude45 = llm_model(
+            "claude-sonnet-4-5-20250929",
+            Some(json!({"thinking": true})),
+        );
+        let dto = to_dto_with_model(
+            model_with_settings(json!({"thinkingLevel": "medium"})),
+            Some(&claude45),
+        );
+        assert_eq!(dto.effective_thinking_level, "default");
+
+        // snake 键同判
+        let dto_snake = to_dto_with_model(
+            model_with_settings(json!({"thinking_level": "medium"})),
+            Some(&claude45),
+        );
+        assert_eq!(dto_snake.effective_thinking_level, "default");
+
+        // capabilities.thinking 显式 false（非思考型号 gpt-4o）→ 降级
+        let gpt4o = llm_model("gpt-4o", Some(json!({"thinking": false})));
+        let dto_gpt = to_dto_with_model(
+            model_with_settings(json!({"thinkingLevel": "medium"})),
+            Some(&gpt4o),
+        );
+        assert_eq!(dto_gpt.effective_thinking_level, "default");
+
+        // 显式 off 降级后实际同样是 Default 不带参 → 回显 "default"
+        let dto_off = to_dto_with_model(
+            model_with_settings(json!({"thinkingLevel": "off"})),
+            Some(&gpt4o),
+        );
+        assert_eq!(dto_off.effective_thinking_level, "default");
+
+        // capabilities 缺 thinking 键（建档未标记）→ 保守不可下发 → 降级
+        let unmarked = llm_model("glm-4.6", Some(json!({"context_window": 128_000})));
+        let dto_unmarked = to_dto_with_model(
+            model_with_settings(json!({"thinkingLevel": "high"})),
+            Some(&unmarked),
+        );
+        assert_eq!(dto_unmarked.effective_thinking_level, "default");
+    }
+
+    #[test]
+    fn thinking_echo_keeps_explicit_level_when_model_takes_effort() {
+        // 目录 Unknown 姿态（glm-4.6）+ capabilities.thinking 显式 true → 正常下发，
+        // 回显维持显式档位
+        let glm = llm_model("glm-4.6", Some(json!({"thinking": true})));
+        let dto = to_dto_with_model(
+            model_with_settings(json!({"thinkingLevel": "medium"})),
+            Some(&glm),
+        );
+        assert_eq!(dto.effective_thinking_level, "medium");
+
+        // Adaptive 姿态 + 显式 true → 同上
+        let claude46 = llm_model("claude-sonnet-4-6", Some(json!({"thinking": true})));
+        let dto46 = to_dto_with_model(
+            model_with_settings(json!({"thinkingLevel": "high"})),
+            Some(&claude46),
+        );
+        assert_eq!(dto46.effective_thinking_level, "high");
+    }
+
+    #[test]
+    fn thinking_echo_unchanged_without_explicit_level_or_model() {
+        let gpt4o = llm_model("gpt-4o", Some(json!({"thinking": false})));
+
+        // 未设置思考档（缺省 medium 回显口径）不参与降级——产品缺省档显示口径不变
+        let dto_unset = to_dto_with_model(model_with_settings(json!({})), Some(&gpt4o));
+        assert_eq!(
+            dto_unset.effective_thinking_level,
+            wire::dto::DEFAULT_THINKING_LEVEL
+        );
+
+        // 显式 "default" 本就是模型默认不带参，回显不变
+        let dto_explicit_default = to_dto_with_model(
+            model_with_settings(json!({"thinkingLevel": "default"})),
+            Some(&gpt4o),
+        );
+        assert_eq!(dto_explicit_default.effective_thinking_level, "default");
+
+        // 存量非法值回默认（非显式档）不降级
+        let dto_garbage = to_dto_with_model(
+            model_with_settings(json!({"thinkingLevel": "turbo"})),
+            Some(&gpt4o),
+        );
+        assert_eq!(dto_garbage.effective_thinking_level, "medium");
+
+        // 模型行缺失（未绑定/悬挂 model_id）→ 投影期无法定论，维持存储口径
+        let dto_no_model = to_dto_with_model(
+            model_with_settings(json!({"thinkingLevel": "medium"})),
+            None,
+        );
+        assert_eq!(dto_no_model.effective_thinking_level, "medium");
+
+        // 无模型感知变体（to_dto）行为与存储口径完全一致（既有端点回归锁）
+        let dto_plain = to_dto(model_with_settings(json!({"thinkingLevel": "medium"})));
+        assert_eq!(dto_plain.effective_thinking_level, "medium");
     }
 
     #[test]
