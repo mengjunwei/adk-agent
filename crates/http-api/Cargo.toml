@@ -48,7 +48,7 @@ session.workspace = true
 agent.workspace = true            # 契约 A/B（AgentService/RunInput/EventSink/SessionLease，Task 11 装配）
 llm = { workspace = true, features = ["test-support"] } # 契约 E（ModelResolver；test-support 供 MockLlm，Task 11）
 session-store.workspace = true    # 契约 G（DbSessionService——AgentDeps.sessions 装配，Task 11）
-attachments.workspace = true      # AttachmentInput/Normalizer（RunInput.attachments，Task 11）
+attachments = { workspace = true, features = ["artifact"] } # AttachmentInput/Normalizer + 出站产物管理面（原 artifact crate，期 6 并入 attachments/artifact）
 adk-core.workspace = true         # Arc<dyn Toolset> 等 adk 类型具名（AgentDeps 字段，Task 11）
 async-trait.workspace = true      # BusSink impl agent::EventSink（Task 11）
 tools.workspace = true            # ApprovalDecision/ApprovalStore/ToolRegistry（AgentDeps.approvals，Task 11）
@@ -58,7 +58,6 @@ subagent.workspace = true         # 子代理 REST 回读（Task 5：LaunchStore
 board.workspace = true            # envelope clip_preview（SubagentSnapshot 预览截断——映射函数单一源）
 tokio-stream.workspace = true     # ReceiverStream（bus 订阅 → SSE 帧流，Task 11）
 tracing.workspace = true          # run 后台任务失败告警（Task 11）
-artifact.workspace = true
 skill = { workspace = true, optional = true } # skill 管理面（feature "skill"，Task 4）
 serde.workspace = true
 serde_json.workspace = true

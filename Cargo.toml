@@ -37,7 +37,6 @@ bus = { path = "crates/bus" }
 authn = { path = "crates/authn" }
 authz = { path = "crates/authz" }
 session = { path = "crates/session" }
-artifact = { path = "crates/artifact" }
 audit = { path = "crates/audit" }
 approval = { path = "crates/approval" }
 http-api = { path = "crates/http-api" }

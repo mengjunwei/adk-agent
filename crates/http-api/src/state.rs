@@ -30,7 +30,7 @@ pub struct Inner {
     /// 非 feature 门控（与 server-core `plugin` 恒依赖一致），内部经 skill_admin/mcp_admin 挂点联动。
     pub plugin: Option<Arc<plugin::PluginService>>,
     #[cfg(feature = "attachments")]
-    pub artifacts: Option<Arc<artifact::ArtifactService>>,
+    pub artifacts: Option<Arc<attachments::artifact::ArtifactService>>,
     /// 工具工作区根目录（后端联动批 4：产物抄送桥的读文件锚——write_file/
     /// edit_file 响应的 path 是工作区相对路径；server-core 装配经
     /// `tool_workspace_root()` 同源直填。None = 未装配产物桥抄送跳过）

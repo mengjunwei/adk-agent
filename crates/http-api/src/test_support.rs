@@ -307,7 +307,7 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
         // 影响 server-core 装配段，挂点表达"本节点是否已装配"与 mcp 同款）
         skill: Some(skill_admin_svc.clone()),
         #[cfg(feature = "attachments")]
-        artifacts: Some(Arc::new(artifact::ArtifactService::new(
+        artifacts: Some(Arc::new(attachments::artifact::ArtifactService::new(
             mk_storage(),
             db_for_approval.clone(),
         ))),

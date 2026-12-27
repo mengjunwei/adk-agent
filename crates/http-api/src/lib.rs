@@ -166,7 +166,7 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
             get(routes::run::list_session_approvals),
         )
         // 上传与归属校验代理读（放宽 axum 默认 2MB body limit 仅限本路由：
-        // artifact::MAX_UPLOAD_BYTES=20MB + multipart 封装头部余量，超限判定由
+        // attachments::artifact::MAX_UPLOAD_BYTES=20MB + multipart 封装头部余量，超限判定由
         // artifacts.store 落 4501 + 413 改判——axum 层截断会绕过统一信封）
         .route(
             "/api/teams/{team_id}/uploads",

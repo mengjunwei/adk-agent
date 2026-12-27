@@ -11,8 +11,8 @@ use adk_artifact::{
     LoadRequest, SaveRequest, USER_SCOPE_SESSION_ID, VersionsRequest,
 };
 use adk_core::{ErrorCategory, Part};
-use artifact::ArtifactService;
-use artifact::adk_adapter::AdkArtifactAdapter;
+use attachments::artifact::ArtifactService;
+use attachments::artifact::adk_adapter::AdkArtifactAdapter;
 use sea_orm::ActiveModelTrait;
 use uuid::Uuid;
 
@@ -503,7 +503,7 @@ async fn oversize_and_non_content_parts_rejected() {
     let (t, u, s) = (tenant.to_string(), owner.to_string(), session.to_string());
 
     // >20MB → InvalidInput（框架类别映射；码 adapter 专有）
-    let big = vec![0u8; artifact::MAX_UPLOAD_BYTES + 1];
+    let big = vec![0u8; attachments::artifact::MAX_UPLOAD_BYTES + 1];
     match adk
         .save(fs_req(&t, &u, &s, "big.bin", inline(big), None))
         .await

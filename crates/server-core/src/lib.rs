@@ -310,10 +310,10 @@ pub(crate) struct DomainServices {
     #[cfg(feature = "mcp")]
     pub mcp_svc: Option<Arc<mcp::admin::McpAdminService>>,
     #[cfg(feature = "attachments")]
-    pub artifacts: Option<Arc<artifact::ArtifactService>>,
+    pub artifacts: Option<Arc<attachments::artifact::ArtifactService>>,
     /// 框架标准件出口（item 150）：`adk_artifact::ArtifactService` 适配桥——委托
     /// 同一 [`DomainServices::artifacts`] 实例（同库同存储，键/版本/权限映射见
-    /// artifact::adk_adapter 模块文档与蓝图 §10）。纯库层注入点，无路由暴露，
+    /// attachments::artifact::adk_adapter 模块文档与蓝图 §10）。纯库层注入点，无路由暴露，
     /// 既有消费路径零改动；None = attachments 未装配。本批无生产消费方
     /// （消费面=框架侧调用与测试），dead_code 显式豁免。
     #[cfg(feature = "attachments")]
@@ -592,7 +592,7 @@ pub(crate) async fn build_domain_services(
     );
     team_toolsets.start_invalidation_subscription(bus.clone(), shutdown.clone());
     #[cfg(feature = "attachments")]
-    let artifacts = Some(Arc::new(artifact::ArtifactService::new(
+    let artifacts = Some(Arc::new(attachments::artifact::ArtifactService::new(
         storage.clone(),
         db.as_ref().clone(),
     )));
@@ -601,7 +601,7 @@ pub(crate) async fn build_domain_services(
     #[cfg(feature = "attachments")]
     let adk_artifacts: Option<Arc<dyn adk_artifact::ArtifactService>> =
         artifacts.as_ref().map(|svc| {
-            Arc::new(artifact::adk_adapter::AdkArtifactAdapter::new(
+            Arc::new(attachments::artifact::adk_adapter::AdkArtifactAdapter::new(
                 svc.clone(),
                 db.as_ref().clone(),
             )) as _
@@ -1099,7 +1099,7 @@ struct BusRunEventForwarder {
     /// 响应经 `bridge_tool_response` 抄送对象存储 → transcript 落 artifact 行 +
     /// `ArtifactCreated` 发布同通道（attended 链 BusSink 同款单一逻辑，同源防漂移）；
     /// None = 桥旁路（能力缺席不降级主事件流）。
-    artifacts: Option<Arc<artifact::ArtifactService>>,
+    artifacts: Option<Arc<attachments::artifact::ArtifactService>>,
     /// 产物落库行写入面（抄送成功后 transcript `artifact` 行——回放侧产物卡同源）。
     transcript: transcript::TranscriptStore,
     /// 工具工作区根（抄送读文件锚——与 attended 链装配同源 [`tool_workspace_root`]）。
@@ -1177,7 +1177,7 @@ impl goal::RunEventForwarder for BusRunEventForwarder {
                 let Ok(owner_user_id) = uuid::Uuid::parse_str(&ctx.user_id) else {
                     continue;
                 };
-                let tool_ctx = artifact::ToolArtifactCtx {
+                let tool_ctx = attachments::artifact::ToolArtifactCtx {
                     tenant_id,
                     owner_user_id,
                     session_id: Some(session_id),
@@ -1684,7 +1684,7 @@ pub struct GoalAssemblyInput<'a> {
     /// 成功响应抄送对象存储并下发 `ArtifactCreated`（与 attended 链 BusSink 同款
     /// `bridge_tool_response` 单一逻辑）；None = 桥旁路（既有行为——能力缺席不
     /// 降级主事件流）。
-    pub artifacts: Option<Arc<artifact::ArtifactService>>,
+    pub artifacts: Option<Arc<attachments::artifact::ArtifactService>>,
 }
 
 /// goal 装配（GoalSection.enabled 才启用；disabled 时全链零装配返回 None、
@@ -6140,8 +6140,10 @@ mod tests {
         }
         let storage = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
             .unwrap_or_else(|e| panic!("测试存储构造失败：{e}"));
-        let artifacts =
-            std::sync::Arc::new(artifact::ArtifactService::new(storage.clone(), db.clone()));
+        let artifacts = std::sync::Arc::new(attachments::artifact::ArtifactService::new(
+            storage.clone(),
+            db.clone(),
+        ));
         let transcript = transcript::TranscriptStore::new(db.clone(), storage);
         // 临时工作区 + 产物文件预置（抄送读文件锚——workspace_root.join(rel_path)）
         let workspace =

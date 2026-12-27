@@ -1,4 +1,4 @@
-//! 框架标准件适配桥（item 150）：把自建出站产物域（[`crate::ArtifactService`]——
+//! 框架标准件适配桥（item 150）：把自建出站产物域（[`crate::artifact::ArtifactService`]——
 //! 对象存储 + attachments 行）适配为框架 `adk_artifact::ArtifactService` trait。
 //! 纯库层——无 HTTP 路由暴露，既有出站域 API/行为零改动（本模块只做新增委托）。
 //!
@@ -9,7 +9,7 @@
 //!   `session_id = NULL`（用户级作用域——恰好复用出站域「会话归属解除」空档语义）；
 //! - `file_name` → 框架名校验（空/路径分隔/`..` 拒绝；`user:` 判定在完整名上做，
 //!   与 `InMemoryArtifactService` 同序）→ 取 `user:` 后裸名 →
-//!   [`crate::ArtifactService::sanitize_filename`] → ASCII 小写（与
+//!   [`crate::artifact::ArtifactService::sanitize_filename`] → ASCII 小写（与
 //!   `transcript::storage::normalize_key` 同形）→ 对象 key
 //!   `uploads/{tenant}/{user}/{attachmentId}/{名}` 末段即逻辑名身份。因此
 //!   `Report.TXT` 与 `report.txt` 在适配层是同一产物的两个版本（我方身份口径与
@@ -29,7 +29,7 @@
 //! ## 权限映射（框架 trait 无权限概念——适配层安全核心）
 //! 全部读/列/删的行查询恒以 (tenant_id = app_name, owner_user_id = user_id) 双过滤，
 //! 行集永不出寻址身份的作用域：跨用户/跨租户访问按 NotFound/空集收敛（与框架
-//! not_found 口径一致，不泄漏存在性）；load 复用 [`crate::ArtifactService::read`]
+//! not_found 口径一致，不泄漏存在性）；load 复用 [`crate::artifact::ArtifactService::read`]
 //! 的属主校验 + sha256 digest 兜底；`user:` 作用域 = session NULL 行。写面身份
 //! 存在性由 FK 兜底（owner_user_id FK→users、session_id FK→sessions——不存在的
 //! 会话 id 落库即败）。实例内保存互斥使「并发保存各得其一版」契约在单实例内成立
@@ -47,7 +47,7 @@
 //! 适配器与出站附件共用 attachments 表（schema 零改动）：HTTP 上传行会出现在
 //! 适配层 list/list_user 视图中，反之适配层落的行对出站域读路径可见——同一用户
 //! 产物库的两个入口，非隔离命名空间。
-use crate::ArtifactService;
+use crate::artifact::ArtifactService;
 use adk_artifact::{
     DeleteRequest, ListRequest, ListResponse, LoadRequest, LoadResponse, SaveRequest, SaveResponse,
     USER_SCOPE_SESSION_ID, UserArtifact, VersionsRequest, VersionsResponse,
@@ -361,7 +361,7 @@ impl adk_artifact::ArtifactService for AdkArtifactAdapter {
         let bytes = part_bytes(&req.file_name, &req.part)?;
         // 20MB 上限适配层前置判定（框架 ErrorCategory 映射——InvalidInput）；
         // store 自带的超限出口不会被触达，避免 ObjectStore 变体歧义。
-        if bytes.len() > crate::MAX_UPLOAD_BYTES {
+        if bytes.len() > crate::artifact::MAX_UPLOAD_BYTES {
             return Err(AdkError::new(
                 ErrorComponent::Artifact,
                 ErrorCategory::InvalidInput,
@@ -369,7 +369,7 @@ impl adk_artifact::ArtifactService for AdkArtifactAdapter {
                 format!(
                     "artifact '{}' exceeds the {} MiB payload limit",
                     req.file_name,
-                    crate::MAX_UPLOAD_BYTES / (1024 * 1024)
+                    crate::artifact::MAX_UPLOAD_BYTES / (1024 * 1024)
                 ),
             ));
         }

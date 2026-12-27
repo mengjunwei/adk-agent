@@ -163,6 +163,9 @@ adk-agent/
 │  │  │                 CompactionConfig 装配（server-core 注入，含 token 高水位策略）
 │  │  └─ attachments    入站多模态归一化：图片长边降采样、文档抽取转 Markdown，
 │  │                    输出映射到 adk-core Part 变体（后端 feature 门控）
+│  │                    + artifact 模块（原 artifact crate，item 160 期 6 并入，
+│  │                    feature "artifact" 门控）：出站产物上传/归属校验代理读/
+│  │                    生命周期回收 + adk-artifact 框架适配桥——附件域入站+出站完整形态
 │  ├─ 安全域（平台 crate 按 target 裁剪）
 │  │  ├─ approval       三层管线：ShellRule 匹配 → 会话审批策略 → 沙箱调度
 │  │  │                 常驻审批规则（工具声明指纹失效、offered-only 复核）
@@ -179,7 +182,6 @@ adk-agent/
 │  │  │                 管理面（原 mcp-admin crate，item 160 期 4 并入，feature "admin"
 │  │  │                 门控）：mcp_servers 配置 CRUD/加密/失效广播；配置消费走
 │  │  │                 adk-tool McpToolset（初始配置经 admin-cli 导入；前端管理页二期）
-│  │  ├─ artifact       出站产物：截图 / 生成文件归属校验、代理读、生命周期回收
 │  │  └─ audit          审计记录服务 + 分区归档（实现 AuditRecorder 接口——接口定义在
 │  │                    http-api 并经 inventory 注册挂载 tower layer；audit 自身不含
 │  │                    axum 代码；feature 关闭时 layer 无注册者自动 no-op）
@@ -223,7 +225,7 @@ adk-agent/
 | `agent`（不可关） | agent/llm/tools（含 builtin 模块）/session-store/wire/session/transcript + adk-rust 框架依赖（adk-core/adk-model/adk-runner/adk-agent/adk-tool/adk-session，含 McpToolset 与压缩配置） | 对话核心（含会话服务与 MCP 客户端挂载），恒开 |
 | `auth`（不可关） | authn/authz/db-* | 认证与租户隔离基座，恒开 |
 | `mcp` | mcp（含 admin 管理面模块） | 无 MCP 管理 API/探测；agent 的 MCP 工具挂载仍在（adk-tool McpToolset 随 `agent` 恒开）；skill 域（已落地）依赖此管理面为**运行时工具供给**（mcp 动态工具不进 allowed-tools 快照，Permissive 兜底）而非 crate feature——adk-skill/adk-plugin 3.0.0 均无 mcp feature（mcp 在 adk-tool），原"feature 图声明 `= ["mcp"]`"表述与锁定源码不符，2026-12-06 偏差留痕更正 |
-| `attachments` | attachments/artifact | 无图片/文档归一化与出站产物服务；>64KB 事件外置路径仍在（storage 属基座） |
+| `attachments` | attachments（含 artifact 模块） | 无图片/文档归一化与出站产物服务；>64KB 事件外置路径仍在（storage 属基座） |
 | `audit` | audit | 审计 tower layer 无注册者，自动 no-op |
 | `sandbox-*` | approval（含 sandbox 模块） | 无沙箱时 shell 执行默认拒绝（Deny-all），需显式审批策略开启 |
 | `oidc` | authn 的 SSO 模块 | 仅本地账号登录 |
@@ -718,7 +720,7 @@ telemetry：tracing + OTLP；bus 在 PubSub 载荷注入/提取 W3C trace contex
 | 多模型供应商（AES 密钥/探测） | llm 适配（adk-model OpenAI 兼容/Anthropic 等） | ✅ |
 | 认证 / 组织权限 / 多租户 | authn + authz | ✅ |
 | MCP 客户端集成 | mcp | ✅（核心集成+管理 API；前端管理页二期） |
-| 截图/上传/产物 | artifact + attachments + storage | ✅ |
+| 截图/上传/产物 | attachments（含 artifact 模块）+ transcript/storage | ✅ |
 | 审计 | audit + http-api 拦截 layer | ✅（面板二期） |
 | 任务编排四域：goal 无人值守（P1）/ scheduler 定时（P2）/ 多智能体树（P3）/ board（P4）——use_adk/self_build 边界见 §7 与 best-practices §12 | 二期 crate | 🔒 |
 | A2A / ACP / IM 通道 / 插件包 / KB / project+worktree / kv-disk / L4 分析卸载 / 管理面前端页 | 二期 crate（扩展点预留） | 🔒 |

@@ -4,7 +4,7 @@
 //! 夹具经 db_entities::fixtures 补插 FK 父行（attachments.owner_user_id 引用 users，
 //! sessions.team_id 引用 teams）。
 //! 风格约束：测试体内禁 unwrap()/expect()——错误一律 unwrap_or_else(|e| panic!("...: {e}")) 透出。
-use artifact::ArtifactService;
+use attachments::artifact::ArtifactService;
 use sea_orm::ActiveModelTrait;
 use uuid::Uuid;
 
@@ -100,7 +100,7 @@ async fn store_and_read_roundtrip_with_key_layout() {
 #[tokio::test]
 async fn oversize_upload_rejected() {
     let (svc, tenant, owner) = setup().await;
-    let big = vec![0u8; artifact::MAX_UPLOAD_BYTES + 1];
+    let big = vec![0u8; attachments::artifact::MAX_UPLOAD_BYTES + 1];
     assert!(
         svc.store(tenant, owner, None, "big.bin", big)
             .await
@@ -272,7 +272,7 @@ async fn bridge_tool_response_only_write_tools_success() {
     std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("夹具目录创建失败: {e}"));
     std::fs::write(root.join("out.txt"), "bridge-body")
         .unwrap_or_else(|e| panic!("夹具写入失败: {e}"));
-    let ctx = artifact::ToolArtifactCtx {
+    let ctx = attachments::artifact::ToolArtifactCtx {
         tenant_id: tenant,
         owner_user_id: owner,
         session_id: None,
