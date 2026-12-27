@@ -30,6 +30,7 @@ async fn setup() -> AppResult<(db_core::Database, storage::ObjectStorage)> {
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),
+        ..Default::default()
     })?;
     Ok((db, store))
 }

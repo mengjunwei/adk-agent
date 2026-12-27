@@ -53,6 +53,8 @@ cargo run -p admin-cli -- migrate
 | `ADK_TELEMETRY__LOG_LEVEL`（`[telemetry] log_level`） | `info` | 日志级别 |
 | `ADK_TELEMETRY__OTLP_ENDPOINT` | 空（不外发） | OTLP 端点，本地留空 |
 | `ADK_STORAGE__*`（`[storage] backend/endpoint/bucket`） | `local` + 空 | 对象存储；solo 默认本地盘 |
+| `ADK_STORAGE__ACCESS_KEY_ID` / `ADK_STORAGE__SECRET_ACCESS_KEY`（`[storage] access_key_id/secret_access_key`） | 空 | S3 静态凭据（item 156）：backend=s3 时**强烈建议配置**——缺失时 object_store 走 IMDS 探测 169.254.169.254，无该路由的环境每请求先 10 连超时后整体失败；真 AWS IAM 部署可留空保留 IMDS/环境凭据语义；敏感值建议走 env 不落 toml |
+| `ADK_STORAGE__REGION`（`[storage] region`） | `us-east-1` | S3 region 缺省；MinIO/RustFS 自建端点保持默认即可 |
 | `ADK_PROFILE` | `solo` | 也可 `--profile` 覆盖 |
 | `ADK_MEMORY__ENABLED`（`[memory] enabled`） | `false` | 长期记忆域总开关（kill switch 默认关） |
 | `ADK_MEMORY__BACKEND`（`[memory] backend`） | `sqlite` | 记忆后端：`sqlite`（单机）/ `postgres`（集群；**cluster 态禁止 sqlite**，启动即拒「集群态须 PG」） |

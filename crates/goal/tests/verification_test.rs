@@ -155,6 +155,7 @@ impl Rig {
                 .display()
                 .to_string(),
             bucket: String::new(),
+            ..Default::default()
         };
         let objects = match storage::ObjectStorage::new(&storage_cfg) {
             Ok(s) => s,

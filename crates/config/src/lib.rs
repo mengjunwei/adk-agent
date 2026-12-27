@@ -52,6 +52,18 @@ pub struct StorageSection {
     pub backend: String,
     pub endpoint: String,
     pub bucket: String,
+    /// S3 静态凭据（item 156）：显式透传 object_store，避免无凭据时走 IMDS
+    /// 探测（169.254.169.254 无路由的环境每次请求先 10 连超时后整体失败）。
+    /// Option + serde default 向后兼容——存量配置无键照常装载；真 AWS IAM
+    /// 部署留空保留 IMDS/环境凭据语义。env 覆盖：`ADK_STORAGE__ACCESS_KEY_ID`
+    /// 等同款（敏感值建议走 env 不落 toml）。
+    #[serde(default)]
+    pub access_key_id: Option<String>,
+    #[serde(default)]
+    pub secret_access_key: Option<String>,
+    /// S3 region：缺省 us-east-1（MinIO/RustFS 等自建端点签名的兼容安全默认）。
+    #[serde(default)]
+    pub region: Option<String>,
 }
 
 impl Default for StorageSection {
@@ -60,6 +72,9 @@ impl Default for StorageSection {
             backend: "local".into(),
             endpoint: String::new(),
             bucket: String::new(),
+            access_key_id: None,
+            secret_access_key: None,
+            region: None,
         }
     }
 }

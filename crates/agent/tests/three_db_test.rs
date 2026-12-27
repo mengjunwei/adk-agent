@@ -118,6 +118,7 @@ async fn run_semantics(db: db_core::Database) -> AppResult<()> {
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),
+        ..Default::default()
     })?;
     let transcript = transcript::TranscriptStore::new(db.clone(), store);
     let svc = session_store::DbSessionService::new(db.clone(), transcript);

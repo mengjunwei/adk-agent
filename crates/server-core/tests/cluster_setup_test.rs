@@ -36,6 +36,7 @@ fn missing_node_id_cfg() -> config::AppConfig {
             backend: "s3".into(),
             endpoint: "http://127.0.0.1:1".into(),
             bucket: "adk-test".into(),
+            ..Default::default()
         }),
         kv: Some(config::KvSection {
             backend: "redis".into(),
@@ -337,6 +338,7 @@ async fn goal_unattended_run_does_not_acquire_session_lease() {
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),
+        ..Default::default()
     })
     .unwrap_or_else(|e| panic!("对象存储构造失败：{e}"));
     let sessions = Arc::new(session_store::DbSessionService::new(

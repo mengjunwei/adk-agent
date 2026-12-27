@@ -23,6 +23,7 @@ async fn setup_with_session() -> (
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),
+        ..Default::default()
     })
     .unwrap_or_else(|e| panic!("前置步骤失败: {e}"));
     let transcript = transcript::TranscriptStore::new(db.clone(), store);

@@ -34,6 +34,7 @@ async fn setup() -> AgentDeps {
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),
+        ..Default::default()
     };
     let store1 =
         storage::ObjectStorage::new(&storage_cfg).unwrap_or_else(|e| panic!("对象存储失败：{e}"));

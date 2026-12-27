@@ -158,6 +158,7 @@ async fn sessions_of(db: &db_core::Database) -> Arc<session_store::DbSessionServ
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),
+        ..Default::default()
     })
     .unwrap_or_else(|e| panic!("对象存储构造失败：{e}"));
     Arc::new(session_store::DbSessionService::new(
@@ -191,6 +192,7 @@ async fn assembly_input<'a>(
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),
+        ..Default::default()
     })
     .unwrap_or_else(|e| panic!("host 对象存储构造失败：{e}"));
     server_core::SubagentAssemblyInput {

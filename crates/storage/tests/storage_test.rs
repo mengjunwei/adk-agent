@@ -8,6 +8,7 @@ fn local_cfg(root: &std::path::Path) -> config::StorageSection {
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),
+        ..Default::default()
     }
 }
 
@@ -65,6 +66,7 @@ async fn unknown_backend_is_rejected() {
         backend: "ftp".into(),
         endpoint: String::new(),
         bucket: String::new(),
+        ..Default::default()
     };
     assert!(ObjectStorage::new(&cfg).is_err());
 }
