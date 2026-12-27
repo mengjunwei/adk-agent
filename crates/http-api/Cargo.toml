@@ -23,7 +23,7 @@ skill = ["dep:skill"]
 # 审计协议面（trait）恒在本 crate；audit crate 实现由 server-core 装配直填
 # Inner.audit/audit_query（Task 13 ledger ⑤：inventory 注册链为死路，已移除）
 # OIDC 接口预留：联动 authn/oidc（OidcProvider trait 所在模块本身被门控）
-oidc = ["authn/oidc"]
+oidc = ["auth/oidc"]
 # 测试支撑（minimal_state 夹具）；db-migration 仅夹具需要，optional 挂载（kv 后端随 kv-core memory 默认面）
 test-support = ["dep:db-migration"]
 # 集群执行面会话门（routing.rs）编译门控；P5 起零外部依赖（cluster/consensus crate
@@ -42,8 +42,7 @@ kv-core.workspace = true
 bus.workspace = true
 wire.workspace = true
 plugin.workspace = true
-authn.workspace = true
-authz.workspace = true
+auth.workspace = true                  # 认证+组织权限（原 authn/authz，期 7 并入 auth::authn/authz）
 session.workspace = true
 agent.workspace = true            # 契约 A/B（AgentService/RunInput/EventSink/SessionLease，Task 11 装配）
 llm = { workspace = true, features = ["test-support"] } # 契约 E（ModelResolver；test-support 供 MockLlm，Task 11）

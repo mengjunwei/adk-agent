@@ -377,7 +377,7 @@ async fn hard_delete_policy_purges_legacy_soft_deleted_rows_with_derived_chain()
         .await;
     }
     // 授权关系：软删账号创建的 grant（存活租户内——硬清语义：创建者行随删、授权行
-    // 一并撤销，与 authn::delete_account 同口径）；存活账号创建的 grant 对照组
+    // 一并撤销，与 auth::authn::delete_account 同口径）；存活账号创建的 grant 对照组
     exec(
         &db,
         &format!(

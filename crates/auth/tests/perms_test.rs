@@ -2,7 +2,7 @@
 //! 可持有、team_member 预设精确、tenant_admin 覆盖全部非平台码、播种幂等，以及——
 //! **迁移种子与 Rust 目录全等**（db-migration 是 L1 不依赖 authz，两边各有一份字面量，
 //! 本测试是防漂移的那根线）。
-use authz::perms;
+use auth::authz::perms;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter,
 };
@@ -188,7 +188,7 @@ async fn migration_seed_equals_catalog_and_rust_seed_is_idempotent() {
     from_catalog.sort();
     assert_eq!(
         from_db, from_catalog,
-        "迁移播种的权限码与 kind 必须与 authz::perms::CATALOG 全等"
+        "迁移播种的权限码与 kind 必须与 auth::authz::perms::CATALOG 全等"
     );
 
     // Rust 侧播种：迁移已播全 → 无新增；幂等

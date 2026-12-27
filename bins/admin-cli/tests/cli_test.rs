@@ -53,21 +53,25 @@ async fn bootstrap_is_idempotent() {
         .all(db.conn())
         .await
         .unwrap_or_default();
-    assert_eq!(perms.len(), authz::perms::CATALOG.len(), "种子权限码全量");
+    assert_eq!(
+        perms.len(),
+        auth::authz::perms::CATALOG.len(),
+        "种子权限码全量"
+    );
     let roles = db_entities::roles::Entity::find()
         .all(db.conn())
         .await
         .unwrap_or_default();
     assert_eq!(
         roles.len(),
-        authz::perms::BUILTIN_ROLES.len(),
+        auth::authz::perms::BUILTIN_ROLES.len(),
         "四个内置角色就位"
     );
     let role_perms = db_entities::role_permissions::Entity::find()
         .all(db.conn())
         .await
         .unwrap_or_default();
-    let expected: usize = authz::perms::BUILTIN_ROLES
+    let expected: usize = auth::authz::perms::BUILTIN_ROLES
         .iter()
         .map(|r| r.perms.len())
         .sum();
@@ -292,7 +296,9 @@ async fn bootstrap_creates_platform_admin_with_memberships() {
     );
     // 默认项目行（P2 决策①必选语义：团队建成即带「默认项目」——会话永远有处可挂）
     let default_project = db_entities::projects::Entity::find()
-        .filter(db_entities::projects::Column::Name.eq(authz::tenant_team::DEFAULT_PROJECT_NAME))
+        .filter(
+            db_entities::projects::Column::Name.eq(auth::authz::tenant_team::DEFAULT_PROJECT_NAME),
+        )
         .all(db.conn())
         .await
         .unwrap_or_else(|e| panic!("查默认项目失败: {e}"));

@@ -101,7 +101,7 @@ pub async fn list_shell(
     ctx: TenantCtx,
     Query(q): Query<RuleListQuery>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::RULES_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::RULES_MANAGE) {
         return resp;
     }
     let team = match list_team_filter(&q) {
@@ -135,7 +135,7 @@ pub async fn create_shell(
     ctx: TenantCtx,
     axum::Json(body): axum::Json<ShellRuleBody>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::RULES_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::RULES_MANAGE) {
         return resp;
     }
     // 审查 M4：pattern 空串会匹配一切命令（glob 空模式语义），必须拒绝
@@ -169,7 +169,7 @@ pub async fn delete_shell(
     ctx: TenantCtx,
     Path((_tenant_id, id)): Path<(Uuid, Uuid)>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::RULES_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::RULES_MANAGE) {
         return resp;
     }
     match db_entities::shell_rules::Entity::delete_by_id(id)
@@ -206,7 +206,7 @@ pub async fn list_approval(
     ctx: TenantCtx,
     Query(q): Query<RuleListQuery>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::RULES_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::RULES_MANAGE) {
         return resp;
     }
     let team = match list_team_filter(&q) {
@@ -239,7 +239,7 @@ pub async fn create_approval(
     ctx: TenantCtx,
     axum::Json(body): axum::Json<ApprovalRuleBody>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::RULES_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::RULES_MANAGE) {
         return resp;
     }
     // 审查 M4：tool/prefix 双空的规则永不命中（匹配条件为空），只能制造脏数据
@@ -309,7 +309,7 @@ pub async fn delete_approval(
     ctx: TenantCtx,
     Path((_tenant_id, id)): Path<(Uuid, Uuid)>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::RULES_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::RULES_MANAGE) {
         return resp;
     }
     match db_entities::approval_rules::Entity::delete_by_id(id)

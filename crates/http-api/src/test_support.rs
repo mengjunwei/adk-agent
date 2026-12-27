@@ -181,16 +181,16 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
     // ObjectStorage/TranscriptStore 不可 Clone 的旧结论已失效（transcript::storage::ObjectStorage
     // derive(Clone)）：各消费方独立装配保留（local 后端同根目录，语义等价）
     let bus = bus::EventBus::new(Arc::new(kv_core::memory::MemoryPubSub::new(64)));
-    let auth = Arc::new(authn::AuthService::new(
+    let auth = Arc::new(auth::authn::AuthService::new(
         db.clone(),
         util::crypto::jwt::JwtIssuer::new(&[3u8; 32]),
     ));
-    let authz = Arc::new(authz::GrantsBook::new(
+    let authz = Arc::new(auth::authz::GrantsBook::new(
         db.clone(),
         Arc::new(kv_core::memory::MemoryCache::<String, String>::new(1024)),
     ));
     // 组织管理服务（过渡期路由解析默认团队、管理面写入经此）——夹具期即用。
-    let tenant_team = Arc::new(::authz::TenantTeamService::new(db.clone(), authz.clone()));
+    let tenant_team = Arc::new(::auth::authz::TenantTeamService::new(db.clone(), authz.clone()));
     // 内置角色 + perm_items 播种（ensure_tenant_roles 内含 seed_perm_items）。
     tenant_team
         .ensure_tenant_roles(tenant)

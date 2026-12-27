@@ -1,5 +1,5 @@
 [package]
-name = "authn"
+name = "auth"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -10,30 +10,38 @@ license.workspace = true
 workspace = true
 
 [features]
-# 后端门控透传（与 db-core 惯例一致：db-core.connect 按编译期 feature 选择后端）
+# 后端门控透传（原 authn/authz 同款惯例：db-core.connect 按编译期 feature 选择后端）
 default = ["sqlite"]
 sqlite = ["db-core/sqlite", "db-entities/sqlite"]
 mysql = ["db-core/mysql", "db-entities/mysql"]
 postgres = ["db-core/postgres", "db-entities/postgres"]
-# OIDC SSO 接口预留：仅定义 OidcProvider trait 与 ExternalIdentity，实现方由 L4 装配注入
+# OIDC SSO 接口预留（原 authn/oidc）：仅定义 OidcProvider trait 与 ExternalIdentity，
+# 实现方由 L4 装配注入；serde/serde_json/futures 仅 oidc 模块使用，随 feature 门控
 oidc = ["dep:futures", "dep:serde", "dep:serde_json"]
 
 [dependencies]
+# 加密面（argon2id/JWT/信封加密经 util::crypto——原 authn→util-crypto 边内化）
 util = { workspace = true, features = ["crypto"] }
 db-core.workspace = true
 db-entities.workspace = true
 wire.workspace = true
+# authz 判定缓存（GrantsBook 30s TTL——kv-core 随并入带入，提案 #12）
+kv-core.workspace = true
 uuid.workspace = true
 sha2.workspace = true
 sea-orm.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 chrono.workspace = true
-# serde/serde_json/futures 仅 oidc 模块使用，随 feature 门控
+# serde/serde_json/futures 仅 oidc 模块使用，随 feature 门控（原 authn 口径）
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 
 [dev-dependencies]
+# fixtures（seed_team/seed_project/seed_provider）：批删钩子测试需造含 native 会话的租户
+db-entities = { workspace = true, features = ["test-support"] }
+async-trait.workspace = true
 config.workspace = true
 db-migration.workspace = true
+tokio.workspace = true

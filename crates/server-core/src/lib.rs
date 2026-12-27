@@ -267,10 +267,10 @@ async fn serve_solo(
 /// capabilities/static_dir（⑧ 段前半）。暴露面只含 cluster 分支复用所需最小集。
 pub(crate) struct DomainServices {
     pub bus: bus::EventBus,
-    pub auth: Arc<authn::AuthService>,
-    pub authz: Arc<authz::GrantsBook>,
+    pub auth: Arc<auth::authn::AuthService>,
+    pub authz: Arc<auth::authz::GrantsBook>,
     /// 组织管理服务（租户 / 团队 / 成员 / 角色）：http-api 解析归属团队、管理面写入经此。
-    pub tenant_team: Arc<authz::TenantTeamService>,
+    pub tenant_team: Arc<auth::authz::TenantTeamService>,
     pub sessions: Arc<session::SessionService>,
     /// 依赖注入面（P4 起 `AgentService` 已随 legacy 执行面退役——board 装配等
     /// 消费方经此取 AgentDeps 字段）。
@@ -345,12 +345,15 @@ pub(crate) async fn build_domain_services(
 ) -> AppResult<DomainServices> {
     let key: Arc<dyn util::crypto::KeyProvider> = Arc::new(util::crypto::EnvKeyProvider);
     let bus = bus::EventBus::new(pubsub);
-    let auth = Arc::new(authn::AuthService::new(
+    let auth = Arc::new(auth::authn::AuthService::new(
         db.as_ref().clone(),
         util::crypto::jwt::JwtIssuer::new(&key.master_key()?),
     ));
-    let authz = Arc::new(authz::GrantsBook::new(db.as_ref().clone(), cache.clone()));
-    let tenant_team = Arc::new(authz::TenantTeamService::new(
+    let authz = Arc::new(auth::authz::GrantsBook::new(
+        db.as_ref().clone(),
+        cache.clone(),
+    ));
+    let tenant_team = Arc::new(auth::authz::TenantTeamService::new(
         db.as_ref().clone(),
         authz.clone(),
     ));

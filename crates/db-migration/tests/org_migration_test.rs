@@ -14,7 +14,7 @@ const ADMIN: &str = "10000000-0000-0000-0000-000000000002";
 const MEMBER: &str = "10000000-0000-0000-0000-000000000003";
 const TS: &str = "2026-12-01T00:00:00Z";
 
-/// 本迁移播种的权限目录字面量（与 `authz::perms::CATALOG` 一致；db-migration 不依赖
+/// 本迁移播种的权限目录字面量（与 `auth::authz::perms::CATALOG` 一致；db-migration 不依赖
 /// authz，一致性由 authz 侧测试比对）。kind：1 菜单 2 资源。
 const MENU_CODES: &[&str] = &[
     "menu:platform",

@@ -159,7 +159,7 @@ pub async fn me(
             .flatten();
         // 终态门（批③ QA 格②③ P1-A/P2-B）：停用/已删租户不出现在 me——me 是前端
         // 切租器/菜单唯一数据源，停用租户全上下文回显即 QA 格②缺陷形态。
-        let Some(tenant) = tenant.filter(authz::tenant_is_alive) else {
+        let Some(tenant) = tenant.filter(auth::authz::tenant_is_alive) else {
             continue;
         };
         let perms = state
@@ -214,7 +214,7 @@ pub async fn me(
             .await
             .ok()
             .flatten();
-        let Some(tenant_row) = tenant_row.filter(authz::tenant_is_alive) else {
+        let Some(tenant_row) = tenant_row.filter(auth::authz::tenant_is_alive) else {
             continue;
         };
         let access = state

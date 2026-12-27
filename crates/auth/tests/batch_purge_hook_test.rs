@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use authz::{GrantsBook, TenantTeamService};
+use auth::authz::{GrantsBook, TenantTeamService};
 use db_core::SessionBatchPurgeListener;
 use kv_core::memory::MemoryCache;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};

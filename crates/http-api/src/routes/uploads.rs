@@ -12,7 +12,7 @@ use crate::state::{AppState, Auth};
 /// 上传（组织基座 Task 4.4：路由 /api/teams/{team_id}/uploads）——归属租户自
 /// 路径团队反查；门控 `session:create`（附件属会话流程）。
 pub async fn upload(State(state): State<AppState>, ctx: TeamCtx, mut mp: Multipart) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::SESSION_CREATE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::SESSION_CREATE) {
         return resp;
     }
     let Some(artifacts) = state.artifacts.clone() else {

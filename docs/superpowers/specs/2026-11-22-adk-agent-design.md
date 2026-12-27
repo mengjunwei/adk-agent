@@ -174,9 +174,12 @@ adk-agent/
 │  │  └─ sandbox-linux / sandbox-windows / sandbox-macos
 │  │     （bwrap/landlock+seccomp、凭证 mask、.git 保护 ｜ 受限令牌+per-root ACE+DACL ｜ seatbelt）
 │  ├─ 业务域层（经扩展点自注册，零中心清单）
-│  │  ├─ authn          argon2id + OIDC(feature) + API Token
-│  │  │                 JWT 短时效 access + refresh 轮换（无黑名单，消除 fail-closed）
-│  │  ├─ authz          组织树 / 角色 / 授权簿 grants / 祖孙闭包继承 / 六步判定 + 短 TTL 缓存
+│  │  ├─ auth           认证 + 组织权限并列合并（原 authn/authz 双 crate，item 160 期 7
+│  │  │                 并入——对标上游 adk-auth 单 crate；authn/authz 双模块无相互依赖）：
+│  │  │                 authn——argon2id + OIDC(feature) + API Token + JWT 短时效 access
+│  │  │                 + refresh 轮换（无黑名单，消除 fail-closed）
+│  │  │                 authz——组织树 / 角色 / 授权簿 grants / 祖孙闭包继承 / 六步判定
+│  │  │                 + 短 TTL 缓存（kv-core 随并入带入）
 │  │  ├─ session        会话服务：配置合并 / 历史回放 / fork 语义 / 级联删除（FK 化）
 │  │  ├─ mcp            MCP 域服务：L2 装配薄适配（配置映射/命名空间/探活）+ admin 模块
 │  │  │                 管理面（原 mcp-admin crate，item 160 期 4 并入，feature "admin"
@@ -223,12 +226,12 @@ adk-agent/
 | feature（bins/server 上） | 拉入的 crate | 关闭影响 |
 |---|---|---|
 | `agent`（不可关） | agent/llm/tools（含 builtin 模块）/session-store/wire/session/transcript + adk-rust 框架依赖（adk-core/adk-model/adk-runner/adk-agent/adk-tool/adk-session，含 McpToolset 与压缩配置） | 对话核心（含会话服务与 MCP 客户端挂载），恒开 |
-| `auth`（不可关） | authn/authz/db-* | 认证与租户隔离基座，恒开 |
+| `auth`（不可关） | auth（authn/authz 模块）/db-* | 认证与租户隔离基座，恒开 |
 | `mcp` | mcp（含 admin 管理面模块） | 无 MCP 管理 API/探测；agent 的 MCP 工具挂载仍在（adk-tool McpToolset 随 `agent` 恒开）；skill 域（已落地）依赖此管理面为**运行时工具供给**（mcp 动态工具不进 allowed-tools 快照，Permissive 兜底）而非 crate feature——adk-skill/adk-plugin 3.0.0 均无 mcp feature（mcp 在 adk-tool），原"feature 图声明 `= ["mcp"]`"表述与锁定源码不符，2026-12-06 偏差留痕更正 |
 | `attachments` | attachments（含 artifact 模块） | 无图片/文档归一化与出站产物服务；>64KB 事件外置路径仍在（storage 属基座） |
 | `audit` | audit | 审计 tower layer 无注册者，自动 no-op |
 | `sandbox-*` | approval（含 sandbox 模块） | 无沙箱时 shell 执行默认拒绝（Deny-all），需显式审批策略开启 |
-| `oidc` | authn 的 SSO 模块 | 仅本地账号登录 |
+| `oidc` | auth/authn 的 SSO 模块 | 仅本地账号登录 |
 | 二期域（`scheduler`/`skill`/`plugin`/`board`/…） | 各自 crate | 落地时按同模式追加 feature |
 
 **恒开基座**（不参与能力域裁剪，随 profile 编译）：server-core/http-api/bus/lease/kv-core（含 memory 后端）/telemetry/config/util-*/transcript（含 storage 模块）——transcript 大块写入与 lease 租约互斥是 `agent` 恒开链的传递依赖，transcript 恒开故 storage 模块随之恒开（其 local/s3 后端选择由 profile 决定，与能力域正交）。`bins/admin-cli` 不参与能力域 feature（CLI 按全量编译）：其域相关子命令在目标服务端未编译对应域时给出明确错误指引。
@@ -718,7 +721,7 @@ telemetry：tracing + OTLP；bus 在 PubSub 载荷注入/提取 W3C trace contex
 | code 五件套 / shell / 输出治理 | tools（含 builtin 模块） | ✅ |
 | 三层命令安全 + 常驻审批 | approval + sandbox* | ✅ |
 | 多模型供应商（AES 密钥/探测） | llm 适配（adk-model OpenAI 兼容/Anthropic 等） | ✅ |
-| 认证 / 组织权限 / 多租户 | authn + authz | ✅ |
+| 认证 / 组织权限 / 多租户 | auth（authn/authz 模块） | ✅ |
 | MCP 客户端集成 | mcp | ✅（核心集成+管理 API；前端管理页二期） |
 | 截图/上传/产物 | attachments（含 artifact 模块）+ transcript/storage | ✅ |
 | 审计 | audit + http-api 拦截 layer | ✅（面板二期） |

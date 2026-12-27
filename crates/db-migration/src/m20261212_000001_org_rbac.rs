@@ -28,7 +28,7 @@ pub struct Migration;
 pub const DEFAULT_TEAM_NAME: &str = "默认团队";
 
 // ---------- 权限目录与内置角色字面量 ----------
-// db-migration 是 L1，不依赖 authz；与 `authz::perms::CATALOG` 的一致性由 authz 侧
+// db-migration 是 L1，不依赖 authz；与 `auth::authz::perms::CATALOG` 的一致性由 authz 侧
 // 测试比对。kind：1 菜单 2 资源；scope：1 租户级 2 团队级。
 
 const MENU_CODES: &[&str] = &[

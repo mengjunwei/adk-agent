@@ -42,7 +42,7 @@ async fn path_param(parts: &mut Parts, state: &AppState, name: &str) -> Uuid {
 }
 
 /// 平台管理员守卫（spec §5.1）：断言 `is_platform_admin`，不足 403。
-pub struct PlatformAdmin(pub authn::AuthPrincipal);
+pub struct PlatformAdmin(pub auth::authn::AuthPrincipal);
 
 impl FromRequestParts<AppState> for PlatformAdmin {
     type Rejection = Response;
@@ -66,7 +66,7 @@ impl FromRequestParts<AppState> for PlatformAdmin {
 /// 租户不存在或用户不是成员 → 404（平台管理员无隐式租户访问——显式成员关系
 /// 才给权限，platform_admin_has_no_implicit_team_access 语义）。
 pub struct TenantCtx {
-    pub principal: authn::AuthPrincipal,
+    pub principal: auth::authn::AuthPrincipal,
     pub tenant_id: Uuid,
     pub perms: Arc<HashSet<String>>,
 }
@@ -127,7 +127,7 @@ impl FromRequestParts<AppState> for TenantCtx {
 /// 团队上下文（spec §5.1）：路径 `team_id` + 租户归属（团队反查，不信任请求体）
 /// + 合并后的团队作用域权限集（团队角色码 ∪ 租户角色码）。
 pub struct TeamCtx {
-    pub principal: authn::AuthPrincipal,
+    pub principal: auth::authn::AuthPrincipal,
     pub team_id: Uuid,
     pub tenant_id: Uuid,
     pub perms: Arc<HashSet<String>>,
@@ -198,7 +198,7 @@ pub enum SessionRelation {
 /// 会话上下文：一次读会话行 → 团队权限集 → 属主 / 授权关系（spec §5.1）。
 pub struct SessionCtx {
     pub row: db_entities::sessions::Model,
-    pub principal: authn::AuthPrincipal,
+    pub principal: auth::authn::AuthPrincipal,
     pub tenant_id: Uuid,
     pub perms: Arc<HashSet<String>>,
     pub relation: SessionRelation,
@@ -213,7 +213,7 @@ impl SessionCtx {
                 | SessionRelation::Admin
                 | SessionRelation::Editor
                 | SessionRelation::Viewer
-        ) || self.perms.contains(authz::perms::SESSION_MANAGE_ANY)
+        ) || self.perms.contains(auth::authz::perms::SESSION_MANAGE_ANY)
     }
 
     /// 写 = 属主 / 租户管理员（admin）/ editor；另持 `session:manage_any` 的
@@ -222,7 +222,7 @@ impl SessionCtx {
         matches!(
             self.relation,
             SessionRelation::Owner | SessionRelation::Admin | SessionRelation::Editor
-        ) || self.perms.contains(authz::perms::SESSION_MANAGE_ANY)
+        ) || self.perms.contains(auth::authz::perms::SESSION_MANAGE_ANY)
     }
 
     /// 共享 / 改可见性（§4.2：属主 ∨ `session:manage_any`——editor/viewer 授权
@@ -232,7 +232,7 @@ impl SessionCtx {
         matches!(
             self.relation,
             SessionRelation::Owner | SessionRelation::Admin
-        ) || self.perms.contains(authz::perms::SESSION_MANAGE_ANY)
+        ) || self.perms.contains(auth::authz::perms::SESSION_MANAGE_ANY)
     }
 
     /// 删除（§4.2 删除/共享/改可见性同一放行集 = 属主 ∨ `session:manage_any`）。
@@ -280,7 +280,7 @@ impl SessionCtx {
 /// 会话不存在 → 404（防探测合并——不区分归属；删除即行级消失，硬删裁定后无归档态）。
 pub async fn load_session_ctx(
     state: &AppState,
-    principal: &authn::AuthPrincipal,
+    principal: &auth::authn::AuthPrincipal,
     session_id: Uuid,
 ) -> util::AppResult<SessionCtx> {
     let row = db_entities::sessions::Entity::find_by_id(session_id)
@@ -321,7 +321,7 @@ pub async fn load_session_ctx(
             Some("editor") => SessionRelation::Editor,
             Some("viewer") => SessionRelation::Viewer,
             _ => {
-                if perms.contains(authz::perms::SESSION_MANAGE_ANY) {
+                if perms.contains(auth::authz::perms::SESSION_MANAGE_ANY) {
                     SessionRelation::Admin
                 } else {
                     SessionRelation::None
@@ -469,19 +469,19 @@ impl ResourceType {
     fn codes(self) -> (&'static str, &'static str, &'static str) {
         match self {
             ResourceType::Provider => (
-                authz::perms::PROVIDER_READ,
-                authz::perms::PROVIDER_USE,
-                authz::perms::PROVIDER_MANAGE,
+                auth::authz::perms::PROVIDER_READ,
+                auth::authz::perms::PROVIDER_USE,
+                auth::authz::perms::PROVIDER_MANAGE,
             ),
             ResourceType::Skill => (
-                authz::perms::SKILL_READ,
-                authz::perms::SKILL_USE,
-                authz::perms::SKILL_MANAGE,
+                auth::authz::perms::SKILL_READ,
+                auth::authz::perms::SKILL_USE,
+                auth::authz::perms::SKILL_MANAGE,
             ),
             ResourceType::McpServer => (
-                authz::perms::MCP_READ,
-                authz::perms::MCP_USE,
-                authz::perms::MCP_MANAGE,
+                auth::authz::perms::MCP_READ,
+                auth::authz::perms::MCP_USE,
+                auth::authz::perms::MCP_MANAGE,
             ),
         }
     }
@@ -516,7 +516,7 @@ pub async fn member_and_manage_teams(
     Ok((member_teams, manage_teams))
 }
 
-/// 终态门（QA 补漏 D-1）：用户团队成员行 → 仅父租户存活（[`authz::tenant_is_alive`]
+/// 终态门（QA 补漏 D-1）：用户团队成员行 → 仅父租户存活（[`auth::authz::tenant_is_alive`]
 /// 单一事实源）的团队集。GLOBALVIEW 聚合列表（projects/providers/
 /// mcp_servers/skills/sessions）共用本门——死租户（status=0 停用；已删租户行级
 /// 消失，团队随清）团队不产生聚合可见臂（行消失 = 列表面防探测口径，无新码）。
@@ -544,7 +544,7 @@ pub async fn alive_member_teams(state: &AppState, user: Uuid) -> util::AppResult
         .map_err(|e| util::AppError::Database(e.to_string()))?;
     let alive: Vec<Uuid> = tenants
         .into_iter()
-        .filter(authz::tenant_is_alive)
+        .filter(auth::authz::tenant_is_alive)
         .map(|t| t.id)
         .collect();
     Ok(teams

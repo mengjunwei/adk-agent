@@ -1,7 +1,7 @@
 //! 认证域行为测试（组织基座 Task 4.1 用户全局化）：本地登录 / JWT 双令牌 /
 //! refresh 轮换 / 配对码一次性消费 / 停用即 401 / 账号管理接口。
 //! 测试全程离线（无 OIDC 网络）；夹具用内存 SQLite + 编译期迁移。
-use authn::{ACCESS_TTL_SECS, AccountPatch, AuthService};
+use auth::authn::{ACCESS_TTL_SECS, AccountPatch, AuthService};
 use db_core::Database;
 use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Statement};
 use util::crypto::jwt::JwtIssuer;
@@ -205,7 +205,11 @@ async fn pairing_code_single_use_and_binds_active_user() {
         .await
         .ok()
         .unwrap_or_else(|| panic!("取码失败"));
-    assert_eq!(code.expires_in_secs, authn::PAIRING_TTL_SECS, "5 分钟时效");
+    assert_eq!(
+        code.expires_in_secs,
+        auth::authn::PAIRING_TTL_SECS,
+        "5 分钟时效"
+    );
     assert!(code.code.len() >= 6, "配对码为可读短码");
     svc.consume_pairing_code(&code.code)
         .await

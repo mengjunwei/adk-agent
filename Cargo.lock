@@ -361,8 +361,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 name = "admin-cli"
 version = "0.1.0"
 dependencies = [
- "authn",
- "authz",
+ "auth",
  "bus",
  "chrono",
  "clap",
@@ -1043,15 +1042,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "authn"
+name = "auth"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "config",
  "db-core",
  "db-entities",
  "db-migration",
  "futures",
+ "kv-core",
  "sea-orm",
  "serde",
  "serde_json",
@@ -1061,24 +1062,6 @@ dependencies = [
  "util",
  "uuid",
  "wire",
-]
-
-[[package]]
-name = "authz"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "config",
- "db-core",
- "db-entities",
- "db-migration",
- "kv-core",
- "sea-orm",
- "tokio",
- "tracing",
- "util",
- "uuid",
 ]
 
 [[package]]
@@ -3244,8 +3227,7 @@ dependencies = [
  "approval",
  "async-trait",
  "attachments",
- "authn",
- "authz",
+ "auth",
  "axum",
  "board",
  "bus",
@@ -6442,8 +6424,7 @@ dependencies = [
  "async-trait",
  "attachments",
  "audit",
- "authn",
- "authz",
+ "auth",
  "axum",
  "base64 0.22.1",
  "board",

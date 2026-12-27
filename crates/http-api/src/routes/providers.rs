@@ -79,7 +79,7 @@ pub async fn list_providers_aggregate(
     let (member_teams, manage_teams) = match crate::context::member_and_manage_teams(
         &state,
         p.user_id,
-        authz::perms::PROVIDER_MANAGE,
+        auth::authz::perms::PROVIDER_MANAGE,
     )
     .await
     {
@@ -146,7 +146,7 @@ pub async fn list_providers_aggregate(
 }
 
 pub async fn list_providers(State(state): State<AppState>, ctx: TeamCtx) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::PROVIDER_READ) {
+    if let Err(resp) = ctx.require(auth::authz::perms::PROVIDER_READ) {
         return resp;
     }
     match db_entities::llm_providers::Entity::find()
@@ -199,7 +199,7 @@ pub async fn create_provider(
     ctx: TeamCtx,
     axum::Json(body): axum::Json<ProviderBody>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::PROVIDER_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::PROVIDER_MANAGE) {
         return resp;
     }
     // create 必填项校验（Body 字段为兼容 PATCH 部分更新语义而带 default）
@@ -379,7 +379,7 @@ pub async fn list_provider_bound_sessions(
     {
         return error_response(e, &new_trace_id());
     }
-    let manage_any = ctx.perms.contains(authz::perms::SESSION_MANAGE_ANY);
+    let manage_any = ctx.perms.contains(auth::authz::perms::SESSION_MANAGE_ANY);
     let (owner, grant_ids) = if manage_any {
         (None, Vec::new())
     } else {
@@ -433,7 +433,7 @@ pub async fn probe_provider(
     ctx: TeamCtx,
     Path((_team_id, id)): Path<(Uuid, Uuid)>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::PROVIDER_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::PROVIDER_MANAGE) {
         return resp;
     }
     let m = match db_entities::llm_providers::Entity::find_by_id(id)
@@ -660,7 +660,7 @@ fn caps_to_json(c: wire::dto::ModelCapabilities) -> serde_json::Value {
 }
 
 pub async fn list_models(State(state): State<AppState>, ctx: TeamCtx) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::PROVIDER_READ) {
+    if let Err(resp) = ctx.require(auth::authz::perms::PROVIDER_READ) {
         return resp;
     }
     match db_entities::llm_models::Entity::find()
@@ -730,7 +730,7 @@ pub async fn create_model(
     ctx: TeamCtx,
     axum::Json(body): axum::Json<ModelBody>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::PROVIDER_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::PROVIDER_MANAGE) {
         return resp;
     }
     // create 必填项校验（Body 字段为兼容 PATCH 部分更新语义而带 default）
@@ -827,7 +827,7 @@ pub async fn patch_model(
     Path((_team_id, id)): Path<(Uuid, Uuid)>,
     axum::Json(body): axum::Json<ModelBody>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::PROVIDER_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::PROVIDER_MANAGE) {
         return resp;
     }
     if let Err(e) = validate_model_tags(&body.capabilities) {
@@ -890,7 +890,7 @@ pub async fn delete_model(
     ctx: TeamCtx,
     Path((_team_id, id)): Path<(Uuid, Uuid)>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::PROVIDER_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::PROVIDER_MANAGE) {
         return resp;
     }
     match db_entities::llm_models::Entity::delete_by_id(id)

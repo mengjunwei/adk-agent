@@ -19,7 +19,7 @@ async fn new_gate() -> Option<(Arc<ClusterSessionGate>, Arc<db_core::Database>)>
         Arc::new(ClusterSessionGate {
             // 与 handler Auth 提取器同 issuer 密钥（sign_access_token 测试锚）——
             // 同密钥签发的 access token 可验
-            auth: Arc::new(authn::AuthService::new(
+            auth: Arc::new(auth::authn::AuthService::new(
                 db.as_ref().clone(),
                 util::crypto::jwt::JwtIssuer::new(&[3u8; 32]),
             )),

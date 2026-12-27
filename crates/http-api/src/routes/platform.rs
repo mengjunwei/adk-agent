@@ -287,7 +287,10 @@ pub async fn create_user(
                     .list_roles(first.id, None)
                     .await
                     .ok()
-                    .and_then(|rs| rs.into_iter().find(|r| r.code == authz::perms::TEAM_MEMBER))
+                    .and_then(|rs| {
+                        rs.into_iter()
+                            .find(|r| r.code == auth::authz::perms::TEAM_MEMBER)
+                    })
             {
                 let _ = state
                     .tenant_team
@@ -314,8 +317,8 @@ pub struct PatchUserBody {
 }
 
 impl PatchUserBody {
-    fn into_patch(self) -> authn::AccountPatch {
-        authn::AccountPatch {
+    fn into_patch(self) -> auth::authn::AccountPatch {
+        auth::authn::AccountPatch {
             display_name: self.display_name,
             password: self.password,
             platform_admin: self.platform_admin,
@@ -357,7 +360,7 @@ pub async fn patch_user(
     }
 }
 
-/// DELETE 账号（硬删：行级删除 + 派生数据级联清理——authn::delete_account）+ 清全部
+/// DELETE 账号（硬删：行级删除 + 派生数据级联清理——auth::authn::delete_account）+ 清全部
 /// 成员关系；最后平台管理员保护同 PATCH。
 pub async fn delete_user(
     State(state): State<AppState>,
@@ -417,9 +420,9 @@ pub async fn patch_tenant(
         Err(e) => return org_err(util::AppError::Database(e.to_string())),
     };
     // 内置租户边界（QA 格④ P1-E）：default 停用显式拒绝（4706）。恢复语义不受
-    // 影响（enabled:true 不在本拒面）。识别锚 = 内置租户名（authz::
+    // 影响（enabled:true 不在本拒面）。识别锚 = 内置租户名（auth::authz::
     // BUILTIN_TENANT_NAME，admin-cli bootstrap 播种名，改名校验维护全局唯一）。
-    if body.enabled == Some(false) && row.name == authz::tenant_team::BUILTIN_TENANT_NAME {
+    if body.enabled == Some(false) && row.name == auth::authz::tenant_team::BUILTIN_TENANT_NAME {
         return org_err(util::AppError::Org(
             util::error::ErrorCode::BUILTIN_TENANT_PROTECTED,
             "内置 default 租户不可停用".into(),
@@ -427,7 +430,7 @@ pub async fn patch_tenant(
     }
     // 内置租户边界（PM 裁定并入）：default 改名显式拒绝——名称即保护锚
     // （BUILTIN_TENANT_NAME），改名会移锚使停用/删除保护失效，故同列拒面。
-    if body.name.is_some() && row.name == authz::tenant_team::BUILTIN_TENANT_NAME {
+    if body.name.is_some() && row.name == auth::authz::tenant_team::BUILTIN_TENANT_NAME {
         return org_err(util::AppError::Org(
             util::error::ErrorCode::BUILTIN_TENANT_PROTECTED,
             "内置 default 租户不可改名".into(),
@@ -505,7 +508,7 @@ pub async fn delete_tenant(
         Err(e) => return org_err(util::AppError::Database(e.to_string())),
     };
     // 内置租户边界（QA 格④ P1-F）：default 删除显式拒绝（4706）。
-    if row.name == authz::tenant_team::BUILTIN_TENANT_NAME {
+    if row.name == auth::authz::tenant_team::BUILTIN_TENANT_NAME {
         return org_err(util::AppError::Org(
             util::error::ErrorCode::BUILTIN_TENANT_PROTECTED,
             "内置 default 租户不可删除".into(),

@@ -7,7 +7,7 @@
 //! 用户行 FK 级联收尾。
 //!
 //! 断言形态纪律：禁 unwrap()/expect()——错误一律 panic! 透出防假红/假绿。
-use authn::AuthService;
+use auth::authn::AuthService;
 use db_core::Database;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, NotSet, QueryFilter, Set,

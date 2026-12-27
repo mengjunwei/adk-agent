@@ -8,10 +8,10 @@ pub struct Inner {
     pub db: db_core::Database,
     pub cache: Arc<dyn kv_core::Cache<String, String>>,
     pub bus: bus::EventBus,
-    pub auth: Arc<authn::AuthService>,
-    pub authz: Arc<authz::GrantsBook>,
+    pub auth: Arc<auth::authn::AuthService>,
+    pub authz: Arc<auth::authz::GrantsBook>,
     /// 组织管理服务（租户 / 团队 / 成员 / 角色）：路由解析归属团队、管理面写入经此。
-    pub tenant_team: Arc<authz::TenantTeamService>,
+    pub tenant_team: Arc<auth::authz::TenantTeamService>,
     pub sessions: Arc<session::SessionService>,
     pub transcript: transcript::TranscriptStore,
     pub key: Arc<dyn util::crypto::KeyProvider>,
@@ -45,7 +45,7 @@ pub struct Inner {
     /// OIDC 实现方挂点（feature "oidc" 保字段编译；server-core 装配**恒 None**
     /// ——注入链未接线，挂点预留。None = 未配置，oidc_provider 恒 None 走未配置臂）
     #[cfg(feature = "oidc")]
-    pub oidc: Option<Arc<dyn authn::oidc::OidcProvider>>,
+    pub oidc: Option<Arc<dyn auth::authn::oidc::OidcProvider>>,
     /// 测试支撑夹具存储（Task 13 从 cfg 字段改恒有 Option：feature unification 下
     /// workspace --all-targets 会让 test-support 泄漏给所有 http-api 消费方——cfg
     /// 字段使 server-core 的 Inner 构造在无该 feature 时编译失败；生产装配恒 None）
@@ -129,7 +129,7 @@ impl AppState {
 
     /// OIDC 实现方读取（auth 端点回调判定"已配置/未配置"用；feature "oidc" 下存在）。
     #[cfg(feature = "oidc")]
-    pub fn oidc_provider(&self) -> Option<Arc<dyn authn::oidc::OidcProvider>> {
+    pub fn oidc_provider(&self) -> Option<Arc<dyn auth::authn::oidc::OidcProvider>> {
         self.oidc.clone()
     }
 
@@ -173,7 +173,7 @@ impl AppState {
 }
 
 /// Bearer 鉴权提取器：除 login/refresh/health 外全部端点使用（§4.1）。
-pub struct Auth(pub authn::AuthPrincipal);
+pub struct Auth(pub auth::authn::AuthPrincipal);
 
 impl FromRequestParts<AppState> for Auth {
     type Rejection = Response;

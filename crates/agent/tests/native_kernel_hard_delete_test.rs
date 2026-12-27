@@ -548,7 +548,7 @@ async fn h1_hard_delete_exhaust_failed_sweep_zero_repeated_db_writes() {
     fx.cleanup().await;
 }
 
-// ④ 级联/批量 raw SQL 删除路径（`TenantTeamService::delete_tenant` 与 `authn::delete_account`
+// ④ 级联/批量 raw SQL 删除路径（`TenantTeamService::delete_tenant` 与 `auth::authn::delete_account`
 // 直接 `DELETE FROM sessions WHERE tenant_id/owner_user_id=...` 不经 `purge`）：验证 defense-in-depth
 // 下在途 Running attempt 仍被 fence 拦停、绝不复活会话、终态 sweep 不写已删会话。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -24,7 +24,7 @@ pub async fn list(
     ctx: TenantCtx,
     Query(q): Query<AuditQueryParams>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::AUDIT_READ) {
+    if let Err(resp) = ctx.require(auth::authz::perms::AUDIT_READ) {
         return resp;
     }
     let Some(provider) = state.audit_query.clone() else {

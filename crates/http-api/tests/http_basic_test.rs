@@ -59,7 +59,7 @@ fn auth_parts(header: Option<String>) -> axum::http::request::Parts {
 async fn auth_check(
     st: &http_api::state::AppState,
     header: Option<String>,
-) -> Result<authn::AuthPrincipal, (StatusCode, serde_json::Value)> {
+) -> Result<auth::authn::AuthPrincipal, (StatusCode, serde_json::Value)> {
     let mut parts = auth_parts(header);
     match http_api::state::Auth::from_request_parts(&mut parts, st).await {
         Ok(http_api::state::Auth(p)) => Ok(p),

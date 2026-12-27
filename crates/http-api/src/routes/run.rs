@@ -444,7 +444,7 @@ fn native_async_stream_sse(
 /// 按 attachments 行取 mime、经 artifact 服务读回字节。
 async fn load_attachments(
     state: &AppState,
-    p: &authn::AuthPrincipal,
+    p: &auth::authn::AuthPrincipal,
     ids: Vec<String>,
 ) -> util::AppResult<Vec<attachments::AttachmentInput>> {
     let Some(artifacts) = state.artifacts.clone() else {
@@ -1306,7 +1306,7 @@ async fn approval_pending_exists(state: &AppState, approval_id: &str) -> bool {
 
 async fn resolve_pending(
     state: &AppState,
-    p: &authn::AuthPrincipal,
+    p: &auth::authn::AuthPrincipal,
     approval_id: &str,
 ) -> Option<PendingTarget> {
     if approval_id.is_empty() {

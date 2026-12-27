@@ -68,7 +68,7 @@ pub async fn list_aggregate(
     let (member_teams, manage_teams) = match crate::context::member_and_manage_teams(
         &state,
         p.user_id,
-        authz::perms::SKILL_MANAGE,
+        auth::authz::perms::SKILL_MANAGE,
     )
     .await
     {
@@ -113,7 +113,7 @@ pub async fn list_aggregate(
 }
 
 pub async fn list(State(state): State<AppState>, ctx: TeamCtx) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::SKILL_READ) {
+    if let Err(resp) = ctx.require(auth::authz::perms::SKILL_READ) {
         return resp;
     }
     let Some(svc) = svc(&state) else {
@@ -164,7 +164,7 @@ pub async fn create(
     ctx: TeamCtx,
     axum::Json(body): axum::Json<SkillBody>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::SKILL_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::SKILL_MANAGE) {
         return resp;
     }
     let Some(svc) = svc(&state) else {
@@ -278,7 +278,7 @@ pub async fn get_content(
     ctx: TeamCtx,
     Path((_team_id, id)): Path<(Uuid, Uuid)>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::SKILL_READ) {
+    if let Err(resp) = ctx.require(auth::authz::perms::SKILL_READ) {
         return resp;
     }
     let Some(svc) = svc(&state) else {
@@ -308,7 +308,7 @@ pub async fn upload_archive(
     axum::extract::Query(q): axum::extract::Query<SkillUploadQuery>,
     mut multipart: axum::extract::Multipart,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::SKILL_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::SKILL_MANAGE) {
         return resp;
     }
     let Some(svc) = svc(&state) else {

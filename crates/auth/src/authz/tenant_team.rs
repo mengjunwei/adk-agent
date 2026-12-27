@@ -6,8 +6,8 @@
 //! - 成员行是权限的唯一入口：分配的角色必须属于该租户，且层级（scope）与挂载位置一致。
 //! - 引用的租户 / 团队 / 角色 / 用户不存在或不在本租户 → `NotFound`（与越权同语义，防探测）；
 //!   违反保护规则 → `AppError::Org`（4701–4707）；入参不合法 → `AppError::Invalid`。
+use super::perms::{self, PermKind, RoleScope};
 use super::{GrantsBook, db_err};
-use crate::perms::{self, PermKind, RoleScope};
 use chrono::{DateTime, Utc};
 use db_entities::{role_permissions, roles, team_members};
 use sea_orm::{

@@ -7,7 +7,7 @@
 //! 资源面/组织结构面逐层清空 + 关联用户集返回。
 //!
 //! 断言形态纪律：禁 unwrap()/expect()——错误一律 panic! 透出防假红/假绿。
-use authz::{GrantsBook, TenantTeamService};
+use auth::authz::{GrantsBook, TenantTeamService};
 use kv_core::memory::MemoryCache;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, NotSet, QueryFilter, Set,

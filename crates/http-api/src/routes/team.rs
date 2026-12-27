@@ -16,7 +16,7 @@ fn org_err(e: util::AppError) -> Response {
 }
 
 pub async fn list_team_members(State(state): State<AppState>, ctx: TeamCtx) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::TEAM_MANAGE_MEMBERS) {
+    if let Err(resp) = ctx.require(auth::authz::perms::TEAM_MANAGE_MEMBERS) {
         return resp;
     }
     match state.tenant_team.list_team_members(ctx.team_id).await {
@@ -39,7 +39,7 @@ pub async fn add_team_member(
     ctx: TeamCtx,
     axum::Json(body): axum::Json<AddTeamMemberBody>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::TEAM_MANAGE_MEMBERS) {
+    if let Err(resp) = ctx.require(auth::authz::perms::TEAM_MANAGE_MEMBERS) {
         return resp;
     }
     let Ok(user_id) = Uuid::parse_str(&body.user_id) else {
@@ -70,7 +70,7 @@ pub async fn patch_team_member(
     Path((_team_id, user_id)): Path<(Uuid, Uuid)>,
     axum::Json(body): axum::Json<PatchTeamMemberBody>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::TEAM_MANAGE_MEMBERS) {
+    if let Err(resp) = ctx.require(auth::authz::perms::TEAM_MANAGE_MEMBERS) {
         return resp;
     }
     let Ok(role_id) = Uuid::parse_str(&body.role_id) else {
@@ -91,7 +91,7 @@ pub async fn remove_team_member(
     ctx: TeamCtx,
     Path((_team_id, user_id)): Path<(Uuid, Uuid)>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::TEAM_MANAGE_MEMBERS) {
+    if let Err(resp) = ctx.require(auth::authz::perms::TEAM_MANAGE_MEMBERS) {
         return resp;
     }
     match state
@@ -106,12 +106,12 @@ pub async fn remove_team_member(
 
 /// 团队可分配角色（spec §5.2）：本租户的团队级角色清单（scope=Team）。
 pub async fn list_team_roles(State(state): State<AppState>, ctx: TeamCtx) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::TEAM_MANAGE_MEMBERS) {
+    if let Err(resp) = ctx.require(auth::authz::perms::TEAM_MANAGE_MEMBERS) {
         return resp;
     }
     match state
         .tenant_team
-        .list_roles(ctx.tenant_id, Some(authz::perms::RoleScope::Team))
+        .list_roles(ctx.tenant_id, Some(auth::authz::perms::RoleScope::Team))
         .await
     {
         Ok(rows) => ok_json(rows.iter().map(role_json).collect::<Vec<_>>()),

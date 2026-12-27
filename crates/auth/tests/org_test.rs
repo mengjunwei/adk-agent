@@ -2,8 +2,8 @@
 //! 原子性与内置角色播种、成员层级与角色 scope 一致性、最后一个租户管理员保护、内置
 //! 角色拒改拒删、被引用角色拒删、移除租户成员连带清理团队、写操作后判定即时生效。
 //! 全程离线（内存 SQLite + 进程内 MemoryCache）。测试体内不用 unwrap()/expect()。
-use authz::perms::{self, RoleScope};
-use authz::{GrantsBook, Scope, TenantTeamService};
+use auth::authz::perms::{self, RoleScope};
+use auth::authz::{GrantsBook, Scope, TenantTeamService};
 use kv_core::memory::MemoryCache;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use std::sync::Arc;
@@ -109,7 +109,7 @@ impl Fixture {
         (tenant.id, admin)
     }
 
-    async fn role(&self, tenant: Uuid, code: &str) -> authz::tenant_team::RoleRow {
+    async fn role(&self, tenant: Uuid, code: &str) -> auth::authz::tenant_team::RoleRow {
         let roles = or_panic(self.svc.list_roles(tenant, None).await, "list_roles 失败");
         roles
             .into_iter()
@@ -1045,7 +1045,7 @@ impl Fixture {
         name: &str,
         scope: RoleScope,
         codes: &[&str],
-    ) -> authz::tenant_team::RoleRow {
+    ) -> auth::authz::tenant_team::RoleRow {
         self.create_role_anchored(tenant, code, name, scope, codes, None)
             .await
     }
@@ -1059,7 +1059,7 @@ impl Fixture {
         scope: RoleScope,
         codes: &[&str],
         team_id: Option<Uuid>,
-    ) -> authz::tenant_team::RoleRow {
+    ) -> auth::authz::tenant_team::RoleRow {
         let perms: Vec<String> = codes.iter().map(|c| c.to_string()).collect();
         or_panic(
             self.svc

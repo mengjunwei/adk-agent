@@ -32,11 +32,11 @@ pub struct BootstrapReport {
 }
 
 /// 组织管理服务（CLI 现场构造：判定缓存进程内即弃——CLI 无在线判定）。
-pub fn org_service(db: &db_core::Database) -> authz::TenantTeamService {
+pub fn org_service(db: &db_core::Database) -> auth::authz::TenantTeamService {
     let cache = std::sync::Arc::new(kv_core::memory::MemoryCache::<String, String>::new(1024));
-    authz::TenantTeamService::new(
+    auth::authz::TenantTeamService::new(
         db.clone(),
-        std::sync::Arc::new(authz::GrantsBook::new(db.clone(), cache)),
+        std::sync::Arc::new(auth::authz::GrantsBook::new(db.clone(), cache)),
     )
 }
 
@@ -69,7 +69,7 @@ pub async fn run_bootstrap(
         if let Some(tid) = tenant_id {
             org.ensure_tenant_roles(tid).await?;
         }
-        authz::perms::seed_perm_items(db.conn()).await?;
+        auth::authz::perms::seed_perm_items(db.conn()).await?;
         return Ok(BootstrapReport {
             tenant_id: tenant_id.unwrap_or_default(),
             admin_user_id: u.id,
@@ -77,12 +77,12 @@ pub async fn run_bootstrap(
         });
     }
     // ① perm_items 种子（幂等；事务外——全局目录与引导原子性解耦）
-    authz::perms::seed_perm_items(db.conn()).await?;
+    auth::authz::perms::seed_perm_items(db.conn()).await?;
     // ② 全新库单事务原子引导：create_account_on（平台管理员）+ init_tenant_on
     //    （default 租户 + 内置角色播种 + 默认团队 + 管理员双级成员，plan Task 4.5）
     let key: std::sync::Arc<dyn util::crypto::KeyProvider> =
         std::sync::Arc::new(util::crypto::EnvKeyProvider);
-    let auth = authn::AuthService::new(
+    let auth = auth::authn::AuthService::new(
         db.clone(),
         util::crypto::jwt::JwtIssuer::new(&key.master_key()?),
     );
@@ -148,7 +148,7 @@ pub async fn user_add(
         .list_roles(tenant_id, None)
         .await?
         .into_iter()
-        .find(|r| r.code == authz::perms::TEAM_MEMBER)
+        .find(|r| r.code == auth::authz::perms::TEAM_MEMBER)
         .unwrap_or_else(|| panic!("内置角色 team_member 应已播种"))
         .id;
     org_service(db).add_team_member(team, id, role, id).await?;

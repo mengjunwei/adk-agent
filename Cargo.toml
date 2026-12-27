@@ -34,8 +34,8 @@ attachments = { path = "crates/attachments" }
 agent = { path = "crates/agent" }
 # 内部 crate（L3 服务端域 + bins，计划 4 —— 集中声明，path 未引用前不解析）
 bus = { path = "crates/bus" }
-authn = { path = "crates/authn" }
-authz = { path = "crates/authz" }
+# authn/authz 已并列合并为 auth（authn/authz 双模块，item 160 期 7；auth 带 kv-core）
+auth = { path = "crates/auth" }
 session = { path = "crates/session" }
 audit = { path = "crates/audit" }
 approval = { path = "crates/approval" }

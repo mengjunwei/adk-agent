@@ -1,7 +1,7 @@
 //! 角色表：租户级角色库（内置 + 自定义）；UNIQUE(tenant_id, code) 租户内唯一（规范 13）
 //! 在迁移建。scope 说明角色能被分配在哪一级（组织与权限基座 spec §2.1 / §3.2）：
 //! 1 租户级（挂 tenant_members）/ 2 团队级（挂 team_members）。内置角色权限集是代码常量
-//! （authz::perms::BUILTIN_ROLES），builtin=true 拒改拒删。
+//! （auth::authz::perms::BUILTIN_ROLES），builtin=true 拒改拒删。
 use db_core::TenantScoped;
 use sea_orm::entity::prelude::*;
 

@@ -21,7 +21,7 @@ audit = ["dep:audit"]
 # Inner.skill 字段与路由面随 feature 编译）；运行时 kill switch 是 cfg.skill.enabled
 # （默认 false）——feature 控编译面，开关控装配面，双层自洽
 skill = ["dep:skill", "http-api/skill"]
-oidc = ["authn/oidc", "http-api/oidc"]
+oidc = ["auth/oidc", "http-api/oidc"]
 # 集群 kv 装配依赖 kv-redis；cluster 装配（cluster_setup.rs）依赖 cluster
 #（自注册心跳），并透传 http-api/cluster（routing 中间件与 build_router_with_cluster；
 # Task 11）。P5 起 consensus（openraft）已退役——成员/活性事实源 = 共享 DB nodes 表。
@@ -56,8 +56,8 @@ transcript.workspace = true
 kv-core.workspace = true
 bus.workspace = true
 wire.workspace = true
-authn.workspace = true
-authz.workspace = true
+auth.workspace = true                  # 认证+组织权限（原 authn/authz，期 7 并入）
+
 session.workspace = true
 session-store.workspace = true      # 契约 G（DbSessionService——AgentDeps.sessions）
 tools.workspace = true              # ToolRegistry/OutputGovernor/ApprovalStore（契约 C/F）

@@ -66,13 +66,16 @@ pub async fn list_aggregate(
     let Some(_svc) = svc(&state) else {
         return error_response(util::AppError::NotFound, &new_trace_id());
     };
-    let (member_teams, manage_teams) =
-        match crate::context::member_and_manage_teams(&state, p.user_id, authz::perms::MCP_MANAGE)
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => return error_response(e, &new_trace_id()),
-        };
+    let (member_teams, manage_teams) = match crate::context::member_and_manage_teams(
+        &state,
+        p.user_id,
+        auth::authz::perms::MCP_MANAGE,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
     let mut items = Vec::new();
     for team in member_teams {
         let tenant = db_entities::teams::Entity::find_by_id(team)
@@ -115,7 +118,7 @@ pub async fn list_aggregate(
 
 pub async fn list(State(state): State<AppState>, ctx: TeamCtx) -> Response {
     // §5.2：列表与单查 `*:read`（私有行再经 §4.1 行级面过滤）
-    if let Err(resp) = ctx.require(authz::perms::MCP_READ) {
+    if let Err(resp) = ctx.require(auth::authz::perms::MCP_READ) {
         return resp;
     }
     let Some(svc) = svc(&state) else {
@@ -165,7 +168,7 @@ pub async fn create(
     ctx: TeamCtx,
     axum::Json(body): axum::Json<McpBody>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::MCP_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::MCP_MANAGE) {
         return resp;
     }
     let Some(svc) = svc(&state) else {
@@ -288,7 +291,7 @@ pub async fn probe(
     ctx: TeamCtx,
     Path((_team_id, id)): Path<(Uuid, Uuid)>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::MCP_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::MCP_MANAGE) {
         return resp;
     }
     let Some(svc) = svc(&state) else {

@@ -15,7 +15,7 @@ fn org_err(e: util::AppError) -> Response {
     error_response(e, &new_trace_id())
 }
 
-pub(crate) fn member_json(m: &authz::tenant_team::MemberRow) -> serde_json::Value {
+pub(crate) fn member_json(m: &auth::authz::tenant_team::MemberRow) -> serde_json::Value {
     serde_json::json!({
         "userId": m.user_id.to_string(),
         "username": m.username,
@@ -27,7 +27,7 @@ pub(crate) fn member_json(m: &authz::tenant_team::MemberRow) -> serde_json::Valu
     })
 }
 
-pub(crate) fn role_json(r: &authz::tenant_team::RoleRow) -> serde_json::Value {
+pub(crate) fn role_json(r: &auth::authz::tenant_team::RoleRow) -> serde_json::Value {
     serde_json::json!({
         "id": r.id.to_string(),
         "code": r.code,
@@ -62,7 +62,7 @@ pub async fn list_teams(
     ctx: TenantCtx,
     axum::extract::Query(q): axum::extract::Query<ListTeamsQuery>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::TEAM_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::TEAM_MANAGE) {
         return resp;
     }
     let rows = if q.include_archived.unwrap_or(false) {
@@ -96,7 +96,7 @@ pub async fn create_team(
     ctx: TenantCtx,
     axum::Json(body): axum::Json<CreateTeamBody>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::TEAM_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::TEAM_MANAGE) {
         return resp;
     }
     match state
@@ -130,7 +130,7 @@ pub async fn patch_team(
     Path((_tenant_id, team_id)): Path<(Uuid, Uuid)>,
     axum::Json(body): axum::Json<PatchTeamBody>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::TEAM_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::TEAM_MANAGE) {
         return resp;
     }
     match state
@@ -147,7 +147,7 @@ pub async fn patch_team(
 // add/patch/remove 退役——成员管理统一归团队页 /api/teams/{id}/members）----
 
 pub async fn list_tenant_members(State(state): State<AppState>, ctx: TenantCtx) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::MEMBER_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::MEMBER_MANAGE) {
         return resp;
     }
     match state.tenant_team.list_tenant_members(ctx.tenant_id).await {
@@ -191,8 +191,8 @@ pub struct CreateRoleBody {
 
 pub async fn list_roles(State(state): State<AppState>, ctx: TenantCtx) -> Response {
     // spec §5.2：GET roles 为 member:manage 或 role:manage
-    if ctx.perms.contains(authz::perms::MEMBER_MANAGE)
-        || ctx.perms.contains(authz::perms::ROLE_MANAGE)
+    if ctx.perms.contains(auth::authz::perms::MEMBER_MANAGE)
+        || ctx.perms.contains(auth::authz::perms::ROLE_MANAGE)
     {
     } else {
         return error_response(util::AppError::Forbidden, &new_trace_id());
@@ -208,14 +208,14 @@ pub async fn create_role(
     ctx: TenantCtx,
     axum::Json(body): axum::Json<CreateRoleBody>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::ROLE_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::ROLE_MANAGE) {
         return resp;
     }
     // W-NEW-09 契约强化（PM 批准）：缺 scope 显式拒绝（原静默默认租户级=隐性
     // 行为漂移族——角色建错级别比报错更糟；前端弹窗份已改为必选 scope）
     let scope = match body.scope {
-        Some(1) => authz::perms::RoleScope::Tenant,
-        Some(2) => authz::perms::RoleScope::Team,
+        Some(1) => auth::authz::perms::RoleScope::Tenant,
+        Some(2) => auth::authz::perms::RoleScope::Team,
         _ => {
             return org_err(util::AppError::Invalid(
                 "scope 必填：仅 1（租户级）/2（团队级）".into(),
@@ -268,7 +268,7 @@ pub async fn patch_role(
     Path((_tenant_id, role_id)): Path<(Uuid, Uuid)>,
     axum::Json(body): axum::Json<PatchRoleBody>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::ROLE_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::ROLE_MANAGE) {
         return resp;
     }
     match state
@@ -292,7 +292,7 @@ pub async fn delete_role(
     ctx: TenantCtx,
     Path((_tenant_id, role_id)): Path<(Uuid, Uuid)>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::ROLE_MANAGE) {
+    if let Err(resp) = ctx.require(auth::authz::perms::ROLE_MANAGE) {
         return resp;
     }
     match state.tenant_team.delete_role(ctx.tenant_id, role_id).await {
@@ -316,7 +316,7 @@ pub async fn perm_tree(
                 .map(|m| {
                     // kind / scope 取目录定义；目录外历史码 scope 落 None（null，
                     // 升级库存量）——DTO 面单一事实源（Task 4.4 定稿，对齐前端树形）
-                    let def = authz::perms::def(&m.code);
+                    let def = auth::authz::perms::def(&m.code);
                     wire::dto::PermItemDto {
                         code: m.code,
                         parent_id: m.parent_id.map(|v| v.to_string()),
@@ -353,7 +353,7 @@ pub async fn search_users(
     ctx: TenantCtx,
     axum::extract::Query(q): axum::extract::Query<UserSearchQuery>,
 ) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::TEAM_MANAGE_MEMBERS) {
+    if let Err(resp) = ctx.require(auth::authz::perms::TEAM_MANAGE_MEMBERS) {
         return resp;
     }
     let limit = q.limit.unwrap_or(20).min(50);

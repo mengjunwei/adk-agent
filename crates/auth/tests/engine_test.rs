@@ -2,8 +2,8 @@
 //! 平台管理员、平台管理员对租户/团队无隐式旁路、租户/团队作用域的权限集来源、默认拒绝、
 //! 缓存即时失效、viewer/editor 授权。全程离线（内存 SQLite + 进程内 MemoryCache）；
 //! 夹具用最小 SQL 直插成员/角色行（不经 TenantTeamService）。测试体内不用 unwrap()/expect()。
-use authz::perms::{self, PermScope, RoleScope};
-use authz::{GrantsBook, Scope};
+use auth::authz::perms::{self, PermScope, RoleScope};
+use auth::authz::{GrantsBook, Scope};
 use kv_core::memory::MemoryCache;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
 use std::collections::HashSet;
@@ -62,7 +62,7 @@ impl World {
         let book = GrantsBook::new(db, Arc::new(MemoryCache::<String, String>::new(1024)));
         let (tenant, owner) = insert_tenant(book.conn()).await;
         let (other, _) = insert_tenant(book.conn()).await;
-        // 三个内置角色（与 authz::perms::BUILTIN_ROLES 同权限集；夹具直插）
+        // 三个内置角色（与 auth::authz::perms::BUILTIN_ROLES 同权限集；夹具直插）
         let mut roles = [Uuid::nil(); 3];
         for (slot, def) in roles.iter_mut().zip(perms::BUILTIN_ROLES) {
             *slot = insert_role(book.conn(), tenant, def.code, def.scope, def.perms).await;
