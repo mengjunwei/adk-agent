@@ -22,6 +22,7 @@ db-core.workspace = true
 db-entities.workspace = true
 transcript.workspace = true
 wire.workspace = true
+llm.workspace = true                # thinking 回显降级判定（model_takes_effort 与运行时同源，item 110）
 uuid.workspace = true
 sea-orm.workspace = true
 chrono.workspace = true

@@ -538,8 +538,30 @@ async fn b1_goal_runconfig_handler_none_holds_g1_g2_g3_and_attended_control() {
     assert_eq!(fired_att.load(Ordering::SeqCst), 0);
 }
 
-struct NoopSubHost;
+/// 审批 deny code 错误桩（镜像 server-core 包装器口径：`ErrorComponent::Tool` +
+/// `ErrorCategory::Unavailable` + 历史 deny code + operator reason 文案）——
+/// item 110 低项 3 真链机制锁：reason 只经 agent 级审批回调回灌。
+struct DenyErrTool;
 
+#[async_trait::async_trait]
+impl Tool for DenyErrTool {
+    fn name(&self) -> &str {
+        "shell"
+    }
+    fn description(&self) -> &str {
+        "deny stub"
+    }
+    async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> adk_core::Result<Value> {
+        Err(adk_core::AdkError::new(
+            adk_core::ErrorComponent::Tool,
+            ErrorCategory::Unavailable,
+            "tool.shell.denied",
+            "Shell command denied by operator: reviewer declined secret call".to_string(),
+        ))
+    }
+}
+
+struct NoopSubHost;
 #[async_trait::async_trait]
 impl adk_core::SubagentHost for NoopSubHost {
     async fn start(
@@ -1104,7 +1126,7 @@ async fn b2_operator_reject_function_response_reason_and_no_retry_http_capture()
         base_url: format!("{}/v1", http.base_url),
         api_key: "test-only-key".into(),
         context_window: 128_000,
-        thinking: false,
+        thinking: llm::ThinkingCapability::Disabled,
         vision: false,
         max_output: 1024,
     })
@@ -1294,6 +1316,130 @@ async fn b2_operator_reject_function_response_reason_and_no_retry_http_capture()
         );
     }
 
+    http.stop();
+}
+
+// ---------------------------------------------------------------------------
+// major-1 收敛（item 110 低项 3）：审批 deny code 的 reason 只经 agent 级
+// approval_tool_error_callback 回灌模型（`{"error": message, "code": code}`，
+// 机制锁含 code 字段）；PlatformHooks 让位后，无审批回调的装配不再回灌 reason
+// 原文（框架默认脱敏回填：Unavailable 非拒绝类只带 redacted component+code）。
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_deny_code_reason_reaches_model_only_via_agent_callback() {
+    const REASON: &str = "reviewer declined secret call";
+    let scripted = vec![
+        tool_call_http_body("shell", "{\"cmd\":\"echo hi\"}"),
+        text_http_body("ack with callback"),
+        tool_call_http_body("shell", "{\"cmd\":\"echo hi\"}"),
+        text_http_body("ack without callback"),
+    ];
+    let http = spawn_openai_http_capture(scripted).await;
+    let model: Arc<dyn adk_core::Llm> = llm::ProviderFactory::build(&llm::ResolvedModel {
+        model_id: Uuid::now_v7(),
+        model_key: "gpt-4o-mini".into(),
+        protocol: llm::ProviderProtocol::OpenAiCompatible,
+        base_url: format!("{}/v1", http.base_url),
+        api_key: "test-only-key".into(),
+        context_window: 128_000,
+        thinking: llm::ThinkingCapability::Disabled,
+        vision: false,
+        max_output: 1024,
+    })
+    .unwrap_or_else(|e| panic!("ProviderFactory 构造模型失败: {e}"));
+
+    let mut tool_contents: Vec<String> = Vec::new();
+    for with_approval_cb in [true, false] {
+        let tool: Arc<dyn Tool> = Arc::new(DenyErrTool);
+        let mut b = adk_agent::LlmAgentBuilder::new("root")
+            .model(model.clone())
+            .instruction("test")
+            .tool(tool);
+        if with_approval_cb {
+            b = b.on_tool_error(agent::hooks::approval_tool_error_callback());
+        }
+        let agent: Arc<dyn adk_core::Agent> = Arc::new(
+            b.build()
+                .unwrap_or_else(|e| panic!("LlmAgent 构造失败: {} {}", e.code, e.message)),
+        );
+        let (tenant, owner, session) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let sessions = mk_inmemory_sessions().await;
+        create_mem_session(&sessions, tenant, owner, session).await;
+        let run_config = RunConfig {
+            streaming_mode: StreamingMode::None,
+            invocation_hooks: vec![Arc::new(agent::PlatformHooks::new())],
+            ..RunConfig::default()
+        };
+        let runner = adk_runner::Runner::builder()
+            .app_name(tenant.to_string())
+            .agent(agent)
+            .session_service(sessions as Arc<dyn adk_session::SessionService>)
+            .run_config(run_config.clone())
+            .build()
+            .unwrap_or_else(|e| panic!("Runner 构造失败: {} {}", e.code, e.message));
+        let uid = UserId::try_from(owner.to_string()).unwrap_or_else(|e| panic!("uid: {e}"));
+        let sid = SessionId::try_from(session.to_string()).unwrap_or_else(|e| panic!("sid: {e}"));
+        let before = http.bodies_snapshot().len();
+        let evs = drain_events(
+            runner
+                .run_with_config(
+                    uid,
+                    sid,
+                    Content::new("user").with_text("go"),
+                    Some(run_config),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("run 失败: {} {}", e.code, e.message)),
+        )
+        .await;
+        let snap = http.bodies_snapshot();
+        assert_eq!(
+            snap.len() - before,
+            2,
+            "工具失败后应有第二次模型请求（组合 with_approval_cb={with_approval_cb}）"
+        );
+        tool_contents.push(tool_message_content(&snap[snap.len() - 1]));
+        // FunctionResponse part 应存在（工具失败以 function response 进上下文，不终止 run）
+        assert!(
+            evs.iter().any(|ev| {
+                ev.llm_response.content.as_ref().is_some_and(|c| {
+                    c.parts.iter().any(|p| {
+                        matches!(
+                            p,
+                            Part::FunctionResponse { function_response, .. }
+                                if function_response.name == "shell"
+                        )
+                    })
+                })
+            }),
+            "事件应含 shell FunctionResponse part"
+        );
+    }
+
+    // ① 有审批回调：deny reason 必达模型且带 code 字段（机制锁，评审 O1）
+    assert!(
+        tool_contents[0].contains(REASON),
+        "审批回调路径 deny reason 必达模型: {}",
+        tool_contents[0]
+    );
+    assert!(
+        tool_contents[0].contains("\"code\":\"tool.shell.denied\""),
+        "机制锁：回灌必须携带 code 字段: {}",
+        tool_contents[0]
+    );
+    // ② 仅 PlatformHooks（让位，无 agent 级回调）：框架默认脱敏回填——错误码保留、
+    // reason 原文不出（Unavailable 非拒绝类 message 不出）
+    assert!(
+        tool_contents[1].contains("tool.shell.denied"),
+        "脱敏回填保留错误码标注: {}",
+        tool_contents[1]
+    );
+    assert!(
+        !tool_contents[1].contains(REASON),
+        "收敛后无回调路径不得回灌 reason 原文: {}",
+        tool_contents[1]
+    );
     http.stop();
 }
 

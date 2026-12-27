@@ -242,6 +242,17 @@ impl ModelSource for DbModelSource {
         let api_key = String::from_utf8(plain)
             .map_err(|_| AppError::Invalid("api_key 解密后不是 UTF-8".into()))?;
         let caps = model.capabilities.clone().unwrap_or_default();
+        // item 110 低项 2：缺「thinking」键不再静默折叠为 false——三态显式记录
+        //（Unknown 保守语义不变：effort/thinking 计划仍降级 Default，但 warn 落日志，
+        // 「建档明确 false」与「建档没标」在解析面可区分，便于建档侧补标记）
+        let thinking = crate::source::ThinkingCapability::from_caps_json(Some(&caps));
+        if thinking == crate::source::ThinkingCapability::Unknown {
+            tracing::warn!(
+                model_id = %model.id,
+                model_key = %model.model_key,
+                "llm_models.capabilities 缺 thinking 键（建档未显式标记）：effort/thinking 保守按不可下发降级，请为该模型补 capabilities 标记"
+            );
+        }
         Ok(ResolvedModel {
             model_id: model.id,
             model_key: model.model_key,
@@ -252,10 +263,7 @@ impl ModelSource for DbModelSource {
                 .get("context_window")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0),
-            thinking: caps
-                .get("thinking")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
+            thinking,
             vision: caps
                 .get("vision")
                 .and_then(|v| v.as_bool())

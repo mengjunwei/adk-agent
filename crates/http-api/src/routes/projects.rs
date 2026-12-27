@@ -425,10 +425,11 @@ pub async fn list_project_bound_sessions(
         q = q.filter(cond);
     }
     match q.all(state.db.conn()).await {
-        Ok(rows) => ok_json(
-            serde_json::to_value(rows.into_iter().map(session::to_dto).collect::<Vec<_>>())
-                .unwrap_or_default(),
-        ),
+        Ok(rows) => {
+            // 模型感知 thinking 回显（item 110 低项 1：effective 值与实际下发同源）
+            let dtos = session::to_dtos_with_models(&state.db, rows).await;
+            ok_json(serde_json::to_value(dtos).unwrap_or_default())
+        }
         Err(e) => error_response(db_err(e), &new_trace_id()),
     }
 }

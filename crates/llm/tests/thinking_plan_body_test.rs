@@ -135,7 +135,11 @@ fn resolved_with_thinking(
         base_url: base_url.into(),
         api_key: "sk-loopback-test".into(),
         context_window: 128_000,
-        thinking,
+        thinking: if thinking {
+            llm::ThinkingCapability::Enabled
+        } else {
+            llm::ThinkingCapability::Disabled
+        },
         vision: false,
         max_output: 8192,
     }

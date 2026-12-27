@@ -130,7 +130,8 @@ pub async fn list_aggregate(
         Ok(rows) => rows,
         Err(e) => return error_response(db_err(e), &new_trace_id()),
     };
-    let items: Vec<wire::dto::SessionDto> = rows.into_iter().map(session::to_dto).collect();
+    // 模型感知 thinking 回显（item 110 低项 1：effective 值与实际下发同源）
+    let items: Vec<wire::dto::SessionDto> = session::to_dtos_with_models(&state.db, rows).await;
     let next_cursor = items.last().map(|d| d.last_active_at.clone());
     ok_json(wire::dto::Page { items, next_cursor })
 }
