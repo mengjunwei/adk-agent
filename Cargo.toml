@@ -145,6 +145,25 @@ subagent = { path = "crates/subagent" }
 # 不解析——path 未引用前不解析的既有纪律）
 skill = { path = "crates/skill" }
 
+# —— 开发档分层（item176 案A；逐项对齐 adk-rust-mirror 同 org 已定型基线，一处实测偏差）——
+# 只动 dev 面；release/生产档语义不动（CI/门禁用档保持 cargo 默认）。
+# 实测口径（本仓，item176 落地复测 2026-12-28）：target 磁盘 16G→约 4.9G（-69%），
+# 冷构建 141s→约 107s（-24%），test 编译内存墙（rustc-LLVM OOM / -j16 os error 1455
+# 毒缓存）随 debuginfo 缩量同步缓解；运行纪律与复测口径见 docs/local-dev-deploy.md §10。
+[profile.dev]
+debug = 1 # line tables only——保回栈行号，免全量变量 debuginfo（镜像同款 debug=1）
+split-debuginfo = "packed" # msvc 口径 PDB 归包（镜像同款）
+incremental = true # 迭代重编基石（默认即 true，显式登记防误关）
+opt-level = 0 # 工作区面零优化——最快编译（默认值，显式登记）
+
+# 镜像同款为 opt-level = 1 + debug = false；本仓实测（2026-12-28 落地复测）依赖面
+# opt1 的 LLVM 代码生成在 754 单元规模上吃掉 +38~45s 冷构建（141s 基线 → 142~146s，
+# 与调研 debug=false 锚点 96~104s 背离），冷构建目标（-13%）被整体抵消——故唯一
+# 偏差：不加 opt1，依赖面保持 opt0（与既有开发运行态完全一致，零运行时回归）。
+# 需要依赖面轻优化（dev 跑得更快）时改回 `opt-level = 1` 一行即可，代价见上。
+[profile.dev.package."*"]
+debug = false # 依赖面免 debuginfo——target 体积与 rustc/链接内存的主杠杆
+
 [workspace.lints.rust]
 unsafe_code = "warn"
 
