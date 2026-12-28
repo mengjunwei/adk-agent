@@ -7,10 +7,14 @@
 //! → 15 分钟缓存。
 //!
 //! 服务端进程直连出网（不进沙箱）；reqwest rustls 纯 Rust TLS——Windows
-//! 沙箱受限令牌的 Schannel 凭据缺陷与本路径无关。
+//! 沙箱受限令牌的 Schannel 凭据缺陷与本路径无关。出口 UA 默认描述性自报
+//!（adk-agent/<版本> (+repo)，[`default_user_agent`]）；UA 嗅探 WAF 部署经
+//! `[web_fetch] user_agent` 配置覆盖（[`BROWSER_USER_AGENT`]）。
 //!
 //! 错误分界（规格口径）：校验/SSRF 类 → Err（fail-closed）；HTTP 状态/跨域
-//! 重定向 → Ok 模型可读文案（模型可据此自纠重调）。
+//! 重定向 → Ok 模型可读文案（模型可据此自纠重调）。非 2xx 按 status 分面给
+//! 指引（429 限流 / 403 反爬 / 401 认证 / 5xx 服务端错误），Retry-After 头
+//! 如实透出等待秒数——不再笼统「抓取失败」。
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,10 +28,20 @@ use util::{AppError, AppResult};
 
 use tools::builtin::{RedirectHop, WebFetchOutput, WebFetcher};
 
-/// 出口 UA：浏览器形态（真机回归：UA 嗅探 WAF 对自报 UA 降级出空壳——百度对
-/// "adk-agent-WebFetch/0.1" 回 227 字节 JS 降级页，浏览器 UA 回完整 17KB 页面；
-/// 抓取工具普遍采用浏览器 UA 兼容此类站点，自报 UA 的诚实性让位于可用性）。
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+/// 仓库 URL（描述性 UA 注记用；远程 origin 的字面——Cargo.toml 无 repository 字段）。
+const REPO_URL: &str = "https://github.com/mengjunwei/adk-agent";
+
+/// 默认出口 UA：描述性自报（诚实身份——`adk-agent/<包版本> (+仓库)`，站点方可
+/// 据此识别/联系/放行）。注：真机回归曾发现 UA 嗅探 WAF 对自报 UA 降级出空壳
+///（百度对 "adk-agent-WebFetch/0.1" 回 227 字节 JS 降级页），此类部署不走默认，
+/// 经 `[web_fetch] user_agent` 配置覆盖为浏览器形态（[`BROWSER_USER_AGENT`]）。
+pub fn default_user_agent() -> String {
+    format!("adk-agent/{} (+{REPO_URL})", env!("CARGO_PKG_VERSION"))
+}
+
+/// 浏览器形态 UA（`[web_fetch] user_agent` 覆盖档推荐值——UA 嗅探 WAF 站点的
+/// 可用性退路；抓取工具普遍采用浏览器 UA 兼容此类站点）。
+pub const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 /// 单次抓取总超时（ZCode timeoutMs 6e4）。
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -72,6 +86,101 @@ fn error_chain(e: &reqwest::Error) -> String {
         src = err.source();
     }
     text
+}
+
+/// 单跳 GET（门检全过的 URL 才进来；UA/ACCEPT 随 client 恒带头——UA 由
+/// `WebFetchBridge` 构造面决定）。自由函数是测试缝：本地 mock 直驱（SSRF 门
+/// 按产品口径拒环回，不设测试旁路）。
+async fn send_get(client: &reqwest::Client, url: &Url) -> AppResult<reqwest::Response> {
+    client
+        .get(url.clone())
+        .header(ACCEPT, "text/markdown, text/html, */*")
+        .send()
+        .await
+        .map_err(|e| {
+            fetch_err(
+                "webfetch_fetch_failed",
+                format!("{} 请求失败：{}", url.as_str(), error_chain(&e)),
+            )
+        })
+}
+
+/// Retry-After 头透出（如实语义）：纯数字 = 秒数直读；HTTP-date（RFC 7231
+/// IMF-fixdate）= 折算距现在的等待秒数；限令时刻已过 = 提示立即重试；非标准
+/// 值 = 原样透传。无头 = 空串（拼进文案末尾）。
+fn retry_after_note(raw: Option<&str>) -> String {
+    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return String::new();
+    };
+    if raw.chars().all(|c| c.is_ascii_digit()) {
+        return format!("\n站点建议等待 {raw} 秒后重试（Retry-After）。");
+    }
+    if let Ok(at) = chrono::DateTime::parse_from_rfc2822(raw) {
+        let secs = (at.timestamp() - chrono::Utc::now().timestamp()).max(0);
+        return if secs == 0 {
+            format!("\n站点限令时刻已过（Retry-After: {raw}），可立即重试。")
+        } else {
+            format!("\n站点建议等待 {secs} 秒后重试（Retry-After: {raw}）。")
+        };
+    }
+    format!("\n站点返回 Retry-After: {raw}（非标准格式，请自行判断等待时长）。")
+}
+
+/// 非 2xx 的模型可读指引（status 分面：429 限流 / 403 反爬 / 401 认证 / 5xx
+/// 服务端错误 / 其余兜底——不再笼统「抓取失败」，每面给「下一步」指引；
+/// Retry-After 如实透出等待秒数）。
+fn non_2xx_guidance(status: u16, reason: &str, retry_after: Option<&str>) -> String {
+    let retry = retry_after_note(retry_after);
+    match status {
+        429 => format!(
+            "站点限流 status=429（{reason}）：请求频率超限。建议：等待后重试，或更换数据源。{retry}"
+        ),
+        403 => format!(
+            "站点拒绝自动抓取 status=403（{reason}）：疑似反爬或访问控制拦截（可能针对非浏览器 \
+             UA 或数据中心出口 IP）。建议：更换数据源，或改用 browser_navigate 真浏览器渲染；\
+             若该 URL 需要登录认证，请改用带认证的工具（如 GitHub 用 gh、或带认证的 MCP fetch 工具）。"
+        ),
+        401 => format!(
+            "该 URL 需要认证 status=401（{reason}）。建议：改用带认证的工具（如 GitHub 用 gh、\
+             或带认证的 MCP fetch 工具）。{retry}"
+        ),
+        500..=599 => format!(
+            "站点服务端错误 status={status}（{reason}）。建议：稍后重试，或更换数据源。{retry}"
+        ),
+        _ => format!(
+            "HTTP {status}（{reason}）：站点未返回可用内容。建议：确认 URL 正确或更换数据源；\
+             若该 URL 需要认证，请改用带认证的工具（如 GitHub 用 gh）。{retry}"
+        ),
+    }
+}
+
+/// 非 2xx 响应 → Ok(WebFetchOutput)（模型可读指引文案，跳记录随行；失败态不进
+/// 缓存）。自由函数是测试缝：mock 响应直驱（真实响应头读取 + 指引拼装全链）。
+fn non_2xx_output(
+    url: &str,
+    final_url: &Url,
+    resp: &reqwest::Response,
+    hops: Vec<RedirectHop>,
+) -> WebFetchOutput {
+    let status = resp.status();
+    let retry_after = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    WebFetchOutput {
+        url: url.to_string(),
+        final_url: final_url.to_string(),
+        status: status.as_u16(),
+        result: non_2xx_guidance(
+            status.as_u16(),
+            status.canonical_reason().unwrap_or("Unknown"),
+            retry_after.as_deref(),
+        ),
+        cache_hit: false,
+        redirects: hops,
+        truncated: false,
+    }
 }
 
 /// 文档域名预审批（ZCode `v3a` 全域表 + `b3a` 路径限定表移植；编码绕过路径
@@ -313,27 +422,50 @@ struct ProcessInput<'a> {
 pub struct WebFetchBridge {
     resolver: Arc<llm::ModelResolver>,
     client: reqwest::Client,
+    /// 生效的出口 UA（自报面——UA 断言与排障可见性用；[`Self::new`] = 描述性
+    /// 自报，[`Self::with_user_agent`] = 配置覆盖）。
+    user_agent: String,
     cache: moka::sync::Cache<String, CachedPage>,
 }
 
 impl WebFetchBridge {
     /// 构造（同步：只持有句柄与建 client/缓存；模型按调用惰性解析——租户自
-    /// fetch 入参，组织基座 Task 3.3 去固化字段）。
+    /// fetch 入参，组织基座 Task 3.3 去固化字段）。默认出口 UA = 描述性自报
+    ///（[`default_user_agent`]）。
     pub fn new(resolver: Arc<llm::ModelResolver>) -> AppResult<Self> {
+        Self::with_user_agent(resolver, "")
+    }
+
+    /// UA 覆盖构造（`[web_fetch] user_agent` 配置直通）：空白/空 = 默认描述性
+    /// 自报 UA；UA 嗅探 WAF 部署传浏览器形态（[`BROWSER_USER_AGENT`]）。
+    pub fn with_user_agent(resolver: Arc<llm::ModelResolver>, user_agent: &str) -> AppResult<Self> {
+        let trimmed = user_agent.trim();
+        let ua = if trimmed.is_empty() {
+            default_user_agent()
+        } else {
+            trimmed.to_string()
+        };
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent(USER_AGENT)
+            .user_agent(ua.clone())
             .timeout(FETCH_TIMEOUT)
             .build()
             .map_err(|e| AppError::Invalid(format!("web_fetch HTTP 客户端构造失败：{e}")))?;
         Ok(Self {
             resolver,
             client,
+            user_agent: ua,
             cache: moka::sync::Cache::builder()
                 .time_to_live(CACHE_TTL)
                 .max_capacity(CACHE_CAPACITY)
                 .build(),
         })
+    }
+
+    /// 生效的出口 UA（自报面只读出口——能力上报/排障可见性；默认 = 描述性
+    /// 自报，配置覆盖后 = 覆盖值）。
+    pub fn user_agent(&self) -> &str {
+        &self.user_agent
     }
 
     /// DNS 全解析逐 IP 门检（复用 util::egress；阻塞解析入 blocking 线程）。
@@ -517,18 +649,7 @@ impl WebFetcher for WebFetchBridge {
         let mut hops: Vec<RedirectHop> = Vec::new();
         let response = loop {
             self.egress_gate(&current).await?;
-            let resp = self
-                .client
-                .get(current.clone())
-                .header(ACCEPT, "text/markdown, text/html, */*")
-                .send()
-                .await
-                .map_err(|e| {
-                    fetch_err(
-                        "webfetch_fetch_failed",
-                        format!("{} 请求失败：{}", current.as_str(), error_chain(&e)),
-                    )
-                })?;
+            let resp = send_get(&self.client, &current).await?;
             let status = resp.status().as_u16();
             if !is_redirect_status(status) {
                 break resp;
@@ -580,30 +701,10 @@ impl WebFetcher for WebFetchBridge {
             });
         };
         let status = response.status();
-        // 非 2xx（且非重定向）：模型可读文案（ZCode `yXa`），不进缓存
+        // 非 2xx（且非重定向）：status 分面指引（429 限流/403 反爬/401 认证/5xx
+        // 服务端错误各自透出「下一步」；Retry-After 如实透出等待秒数），不进缓存
         if !status.is_success() {
-            let retry_after = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .filter(|v| v.chars().all(|c| c.is_ascii_digit()))
-                .map(|v| format!("\nRetry-After: {v} seconds."))
-                .unwrap_or_default();
-            return Ok(WebFetchOutput {
-                url: url.to_string(),
-                final_url: current.to_string(),
-                status: status.as_u16(),
-                result: format!(
-                    "The server returned HTTP {} {}.{retry_after}\nThe response body was not retrieved. \
-                     If this URL requires authentication, use an authenticated tool (e.g. `gh` for GitHub, \
-                     or an MCP-provided fetch tool) instead of web_fetch.",
-                    status.as_u16(),
-                    status.canonical_reason().unwrap_or("Unknown")
-                ),
-                cache_hit: false,
-                redirects: hops,
-                truncated: false,
-            });
+            return Ok(non_2xx_output(url, &current, &response, hops));
         }
         // 响应体读取（10MB 上限：Content-Length 预检 + 流式计数双保险）
         if response
@@ -852,8 +953,12 @@ fn strip_tags_fallback(html: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        html_to_markdown, is_preapproved_web_fetch_url, normalize_url, same_host_permitted,
+        BROWSER_USER_AGENT, WebFetchBridge, default_user_agent, html_to_markdown,
+        is_preapproved_web_fetch_url, non_2xx_guidance, non_2xx_output, normalize_url,
+        retry_after_note, same_host_permitted, send_get,
     };
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use url::Url;
 
     #[test]
@@ -975,5 +1080,323 @@ mod tests {
         );
         assert!(!md.contains("<script"), "脚本剥离：{md}");
         assert!(!md.contains("<!--"), "注释剥离：{md}");
+    }
+
+    // ---------------- UA 与非 2xx 语义（UA+限流透出单） ----------------
+
+    /// 空模型源（UA/状态语义测试不触模型段——resolve_model 永不被调）。
+    struct NoopModelSource;
+
+    #[async_trait::async_trait]
+    impl llm::ModelSource for NoopModelSource {
+        async fn session_model(
+            &self,
+            _tenant_id: uuid::Uuid,
+            _session_id: uuid::Uuid,
+        ) -> util::AppResult<Option<uuid::Uuid>> {
+            Ok(None)
+        }
+        async fn global_default(
+            &self,
+            _tenant_id: uuid::Uuid,
+        ) -> util::AppResult<Option<uuid::Uuid>> {
+            Ok(None)
+        }
+        async fn binding(
+            &self,
+            _tenant_id: uuid::Uuid,
+            _model_id: uuid::Uuid,
+        ) -> util::AppResult<llm::ResolvedModel> {
+            Err(util::AppError::Invalid(
+                "noop：UA/状态语义测试不触模型段".into(),
+            ))
+        }
+    }
+
+    fn noop_resolver() -> Arc<llm::ModelResolver> {
+        Arc::new(llm::ModelResolver::new(Arc::new(NoopModelSource)))
+    }
+
+    /// 单请求 mock HTTP/1.1（gating_chain_tests HttpCapture 同款手写路数）：
+    /// 捕获请求头（小写名），回给定状态行/附加头/体。返回（地址, 捕获任务）。
+    async fn spawn_mock(
+        status_line: &'static str,
+        extra_headers: Vec<(&'static str, &'static str)>,
+        body: &'static str,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::task::JoinHandle<Vec<(String, String)>>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| panic!("bind 回环失败: {e}"));
+        let addr = listener
+            .local_addr()
+            .unwrap_or_else(|e| panic!("local_addr: {e}"));
+        let join = tokio::spawn(async move {
+            let (mut sock, _) = listener
+                .accept()
+                .await
+                .unwrap_or_else(|e| panic!("accept 失败: {e}"));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 2048];
+            let header_end = loop {
+                match sock.read(&mut tmp).await {
+                    Ok(0) | Err(_) => panic!("mock 请求头读取中断"),
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                }
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+                if buf.len() > 64 * 1024 {
+                    panic!("mock 请求头超限");
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let headers: Vec<(String, String)> = head
+                .lines()
+                .skip(1) // 请求行
+                .filter_map(|l| l.split_once(':'))
+                .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+                .collect();
+            let mut resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            for (k, v) in extra_headers {
+                resp.push_str(&format!("{k}: {v}\r\n"));
+            }
+            resp.push_str("\r\n");
+            resp.push_str(body);
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+            headers
+        });
+        (addr, join)
+    }
+
+    fn captured_ua(headers: &[(String, String)]) -> String {
+        headers
+            .iter()
+            .find(|(k, _)| k == "user-agent")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    }
+
+    /// UA 默认面：描述性自报（产品名 + 包版本 + 仓库地址）。
+    #[test]
+    fn default_user_agent_is_descriptive() {
+        let ua = default_user_agent();
+        assert!(ua.starts_with("adk-agent/"), "UA 必须自报产品身份：{ua}");
+        assert!(
+            ua.contains(env!("CARGO_PKG_VERSION")),
+            "UA 必须带编译期包版本：{ua}"
+        );
+        assert!(
+            ua.contains("(+https://github.com/mengjunwei/adk-agent)"),
+            "UA 必须带仓库地址注记：{ua}"
+        );
+    }
+
+    /// 桥构造面：默认 = 描述性 UA；覆盖 = 原样生效（trim）；空白覆盖 = 回默认
+    ///（[web_fetch] user_agent 缺省空串直通语义）。
+    #[test]
+    fn bridge_user_agent_default_and_override() {
+        let bridge =
+            WebFetchBridge::new(noop_resolver()).unwrap_or_else(|e| panic!("默认构造失败：{e}"));
+        assert_eq!(
+            bridge.user_agent,
+            default_user_agent(),
+            "默认构造 = 描述性自报 UA"
+        );
+        let bridge = WebFetchBridge::with_user_agent(noop_resolver(), "  TestBot/2.0 (; probe) ")
+            .unwrap_or_else(|e| panic!("覆盖构造失败：{e}"));
+        assert_eq!(
+            bridge.user_agent, "TestBot/2.0 (; probe)",
+            "覆盖 UA trim 后原样生效"
+        );
+        let bridge = WebFetchBridge::with_user_agent(noop_resolver(), "   ")
+            .unwrap_or_else(|e| panic!("空覆盖构造失败：{e}"));
+        assert_eq!(bridge.user_agent, default_user_agent(), "空白覆盖 = 回默认");
+    }
+
+    /// mock 服务器收到的请求头断言（任务验收面①）：桥内默认 client 发出的
+    /// user-agent = 描述性自报；覆盖构造的 client 原样发出覆盖值（浏览器形态
+    /// 退路）。
+    #[tokio::test]
+    async fn mock_receives_descriptive_and_override_ua() {
+        // ① 默认：描述性 UA 随请求发出
+        let (addr, capture) = spawn_mock("200 OK", vec![], "ok").await;
+        let bridge =
+            WebFetchBridge::new(noop_resolver()).unwrap_or_else(|e| panic!("默认构造失败：{e}"));
+        let url = Url::parse(&format!("http://{addr}/probe"))
+            .unwrap_or_else(|e| panic!("mock URL 非法: {e}"));
+        let resp = send_get(&bridge.client, &url)
+            .await
+            .unwrap_or_else(|e| panic!("mock 请求失败：{e}"));
+        assert_eq!(resp.status(), 200);
+        let headers = capture
+            .await
+            .unwrap_or_else(|e| panic!("mock 任务失败：{e}"));
+        assert_eq!(
+            captured_ua(&headers),
+            default_user_agent(),
+            "mock 必须收到描述性自报 UA"
+        );
+        // ② 覆盖：浏览器形态 UA 原样随请求发出
+        let (addr, capture) = spawn_mock("200 OK", vec![], "ok").await;
+        let bridge = WebFetchBridge::with_user_agent(noop_resolver(), BROWSER_USER_AGENT)
+            .unwrap_or_else(|e| panic!("覆盖构造失败：{e}"));
+        let url = Url::parse(&format!("http://{addr}/probe"))
+            .unwrap_or_else(|e| panic!("mock URL 非法: {e}"));
+        let resp = send_get(&bridge.client, &url)
+            .await
+            .unwrap_or_else(|e| panic!("mock 请求失败：{e}"));
+        assert_eq!(resp.status(), 200);
+        let headers = capture
+            .await
+            .unwrap_or_else(|e| panic!("mock 任务失败：{e}"));
+        assert_eq!(
+            captured_ua(&headers),
+            BROWSER_USER_AGENT,
+            "覆盖 UA 必须原样随请求发出（UA 嗅探 WAF 部署的退路）"
+        );
+    }
+
+    /// mock 回 429 + Retry-After: 30（任务验收面②）：模型面文案含限流指引与
+    /// 等待秒数（真实响应头读取 → 指引拼装全链）。
+    #[tokio::test]
+    async fn mock_429_exposes_rate_limit_guidance_with_retry_after() {
+        let (addr, _capture) = spawn_mock(
+            "429 Too Many Requests",
+            vec![("Retry-After", "30")],
+            "rate limited",
+        )
+        .await;
+        let bridge =
+            WebFetchBridge::new(noop_resolver()).unwrap_or_else(|e| panic!("构造失败：{e}"));
+        let url = Url::parse(&format!("http://{addr}/probe"))
+            .unwrap_or_else(|e| panic!("mock URL 非法: {e}"));
+        let resp = send_get(&bridge.client, &url)
+            .await
+            .unwrap_or_else(|e| panic!("mock 请求失败：{e}"));
+        let out = non_2xx_output("https://original.example/x", &url, &resp, Vec::new());
+        assert_eq!(out.status, 429);
+        assert!(
+            out.result.contains("站点限流 status=429"),
+            "限流指引必须在场：{}",
+            out.result
+        );
+        assert!(
+            out.result.contains("等待"),
+            "等待建议必须在场：{}",
+            out.result
+        );
+        assert!(
+            out.result.contains("更换数据源"),
+            "更换数据源建议必须在场：{}",
+            out.result
+        );
+        assert!(
+            out.result.contains("30 秒后重试"),
+            "Retry-After 等待秒数必须透出：{}",
+            out.result
+        );
+        assert!(!out.cache_hit, "失败态不进缓存");
+        assert_eq!(out.url, "https://original.example/x");
+    }
+
+    /// mock 回 403（任务验收面②）：模型面文案含「站点拒绝自动抓取」反爬指引
+    /// 与升级通道（browser_navigate）。
+    #[tokio::test]
+    async fn mock_403_exposes_anti_crawl_guidance() {
+        let (addr, _capture) = spawn_mock("403 Forbidden", vec![], "denied").await;
+        let bridge =
+            WebFetchBridge::new(noop_resolver()).unwrap_or_else(|e| panic!("构造失败：{e}"));
+        let url = Url::parse(&format!("http://{addr}/probe"))
+            .unwrap_or_else(|e| panic!("mock URL 非法: {e}"));
+        let resp = send_get(&bridge.client, &url)
+            .await
+            .unwrap_or_else(|e| panic!("mock 请求失败：{e}"));
+        let out = non_2xx_output("https://original.example/x", &url, &resp, Vec::new());
+        assert_eq!(out.status, 403);
+        assert!(
+            out.result.contains("站点拒绝自动抓取 status=403"),
+            "反爬指引必须在场：{}",
+            out.result
+        );
+        assert!(
+            out.result.contains("browser_navigate"),
+            "真浏览器升级通道指引必须在场：{}",
+            out.result
+        );
+    }
+
+    /// 指引分面矩阵：429/403/401/5xx/兜底各有「下一步」指引（不再笼统）；
+    /// 无 Retry-After 头时不得出现 Retry-After 字样。
+    #[test]
+    fn guidance_matrix_covers_status_faces() {
+        let t = non_2xx_guidance(429, "Too Many Requests", None);
+        assert!(
+            t.contains("站点限流 status=429") && t.contains("更换数据源"),
+            "429 指引：{t}"
+        );
+        assert!(!t.contains("Retry-After"), "无头不得出现 Retry-After：{t}");
+        let t = non_2xx_guidance(403, "Forbidden", None);
+        assert!(
+            t.contains("站点拒绝自动抓取 status=403") && t.contains("browser_navigate"),
+            "403 指引：{t}"
+        );
+        let t = non_2xx_guidance(401, "Unauthorized", None);
+        assert!(t.contains("认证") && t.contains("gh"), "401 指引：{t}");
+        let t = non_2xx_guidance(503, "Service Unavailable", Some("60"));
+        assert!(
+            t.contains("status=503") && t.contains("60 秒后重试"),
+            "5xx 指引 + Retry-After：{t}"
+        );
+        let t = non_2xx_guidance(404, "Not Found", None);
+        assert!(
+            t.contains("HTTP 404") && t.contains("更换数据源"),
+            "兜底指引：{t}"
+        );
+    }
+
+    /// Retry-After 三形态解析：纯数字直读；HTTP-date 折算秒数；过期 = 立即重试；
+    /// 非标准值原样透传；空白/缺省 = 空串。
+    #[test]
+    fn retry_after_parses_digits_dates_and_garbage() {
+        assert_eq!(retry_after_note(None), "", "无头 = 空串");
+        assert_eq!(retry_after_note(Some("  ")), "", "空白 = 空串");
+        assert!(
+            retry_after_note(Some("30")).contains("30 秒后重试"),
+            "数字形态直读秒数"
+        );
+        // 未来 HTTP-date → 折算秒数（±容差：测试机时钟抖动）
+        let future = (chrono::Utc::now() + chrono::Duration::seconds(90))
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        let note = retry_after_note(Some(&future));
+        let secs: i64 = note
+            .split("等待 ")
+            .nth(1)
+            .and_then(|s| s.split(' ').next())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| panic!("date 形态应折算秒数：{note}"));
+        assert!(
+            (60..=120).contains(&secs),
+            "折算秒数应近 90，实际 {secs}：{note}"
+        );
+        // 过期 HTTP-date → 立即重试
+        let note = retry_after_note(Some("Wed, 21 Oct 2015 07:28:00 GMT"));
+        assert!(
+            note.contains("已过") && note.contains("立即重试"),
+            "过期限令提示立即重试：{note}"
+        );
+        // 非标准值原样透传
+        let note = retry_after_note(Some("soon-ish"));
+        assert!(
+            note.contains("soon-ish") && note.contains("非标准"),
+            "非标准值原样透传：{note}"
+        );
     }
 }

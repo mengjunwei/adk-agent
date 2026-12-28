@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter};
-use server_core::web_fetch::WebFetchBridge;
+use server_core::web_fetch::{BROWSER_USER_AGENT, WebFetchBridge};
 use tools::builtin::WebFetcher;
 use util::{AppError, AppResult};
 
@@ -306,7 +306,10 @@ async fn real_fetch_private_ip_rejected() -> AppResult<()> {
 }
 
 /// UA 反爬回归锁（真机）：百度对自报 UA 只回 JS 降级壳（227 字节，提取为空），
-/// 浏览器 UA 回完整页——断言页面标题文本流进小模型 prompt（提取管线全真验证）。
+/// 浏览器 UA 回完整页。默认出口 UA 已改描述性自报（adk-agent/<版本>，UA+限流
+/// 语义单），故本用例走 `[web_fetch] user_agent` 覆盖面构造（BROWSER_USER_AGENT）
+/// 锁「覆盖生效」语义——UA 嗅探 WAF 部署按同款配置换浏览器形态。断言页面标题
+/// 文本流进小模型 prompt（提取管线全真验证）。
 #[tokio::test]
 #[ignore = "真机流程：触真实外网，手动 --ignored 运行"]
 async fn real_fetch_baidu_html_extraction() -> AppResult<()> {
@@ -320,7 +323,7 @@ async fn real_fetch_baidu_html_extraction() -> AppResult<()> {
     ));
     llm::test_support::install_default(mock.clone());
     let (db, tenant) = seeded_db().await?;
-    let bridge = WebFetchBridge::new(probe_resolver(db))?;
+    let bridge = WebFetchBridge::with_user_agent(probe_resolver(db), BROWSER_USER_AGENT)?;
     let out = bridge
         .fetch(
             &tenant.to_string(),
@@ -355,7 +358,8 @@ async fn real_fetch_baidu_html_extraction() -> AppResult<()> {
 /// 07:45:45Z 的 tool.web_fetch.failed 因 record_payloads=false 只见占位符——
 /// 本用例直调桥抓底层全链：网络段若失败，Err 消息携带 webfetch_* 码 + reqwest
 /// 底层错误原文（可见性合同，见 real_fetch_error_chain_visibility）。
-/// 探针基线：宿主直连该站 200/~3s（诊断期实测），60s 超时/浏览器 UA 均充裕。
+/// 探针基线：宿主直连该站 200/~3s（诊断期实测），60s 超时充裕（维基百科无
+/// UA 嗅探，默认描述性 UA 直抓）。
 #[tokio::test]
 #[ignore = "真机流程：触真实外网，手动 --ignored 运行"]
 async fn real_fetch_zh_wikipedia_full_chain() -> AppResult<()> {
