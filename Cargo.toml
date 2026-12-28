@@ -104,13 +104,22 @@ adk-memory = { version = "3.1.0", default-features = false, features = ["sqlite-
 adk-tool = { version = "3.1.0", default-features = false, features = ["mcp", "http-transport"] }
 # skill 内核积木（二期 skill P2；agentskills.io 规范全集：目录发现/frontmatter 解析/
 # 内容 hash 索引/加权选择/SkillToolset 渐进披露工具集；progressive-disclosure 提供
-# 工具集面；vertex-skill-registry 云绑定不开。adk-plugin 3.1.0 经其硬依赖传递进树，
-# 平台代码零直接依赖）
+# 工具集面；vertex-skill-registry 云绑定不开。adk-plugin 3.1.0 经其硬依赖传递进树
+#（现另见下方 adk-plugin 直连键——retry-reflect 包装的 trait impl 面））
 adk-skill = { version = "3.1.0", default-features = false, features = ["progressive-disclosure"] }
 # 沙箱执行层委托（P0 best-practices 附录 B 决议）：process=ProcessBackend 子进程执行、
 # process-tree=Windows Job Object/Unix 进程组树收束、sandbox-native=三平台 OS enforcer
 # （Seatbelt/bubblewrap/restricted-token，按 target 只编译本平台分支，Windows 可编译）
 adk-sandbox = { version = "3.1.0", features = ["process", "process-tree", "sandbox-native"] }
+# 工具失败→结构化反思注入插件（item193 一档采纳）：挂在 adk-agent `enhanced-plugins`
+# 管线（after_tool_call 钩子），由 agent crate 统一构造、两生产装配点注册
+#（build_agent=attended/subagent 链、server-core TeamRunnerProvider=goal 链）；
+# 配置 `[retry_reflect]` kill switch 默认关。依赖 adk-core/adk-plugin/serde_json/
+# tokio/tracing/thiserror 全在树（adk-plugin 3.1.0 经 adk-skill 传递在树），零新外部依赖
+adk-retry-reflect = "3.1.0"
+# 插件回调 trait（EnhancedPlugin/after_tool_call 钩子）：agent crate 拒绝感知包装的
+# trait impl 直依赖（adk-agent 不 re-export）；经 adk-skill 硬依赖传递在树，同版零新解析
+adk-plugin = "3.1.0"
 # 内部 crate（L2.5 board 域，二期 board P4）
 board = { path = "crates/board" }
 # 外部依赖（服务端域新增，计划 4；reqwest/futures/sha2/tokio-stream/bytes 沿用上方既有声明）

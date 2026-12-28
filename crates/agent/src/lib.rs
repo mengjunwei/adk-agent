@@ -20,6 +20,7 @@ pub mod native_kernel;
 pub mod normalize;
 pub mod precompact;
 pub mod prompts;
+pub mod retry_reflect;
 pub mod service;
 pub mod soft_finish;
 pub mod thinking;
@@ -37,6 +38,7 @@ pub use memory::{
 };
 pub use normalize::normalize_function_pairs;
 pub use precompact::precompact_if_needed;
+pub use retry_reflect::{RetryReflectPluginHandle, build_retry_reflect_plugin};
 pub use service::push_subagent_toolsets;
 pub use soft_finish::{SOFT_FINISH_INSTRUCTION, SoftFinishAgent};
 pub use translate::{Outbound, plan, row_lifecycle, sse_of_error};

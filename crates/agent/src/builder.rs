@@ -46,6 +46,10 @@ pub struct AgentBuildContext {
     /// before_model_callback 写入 `GenerateContentConfig.effort`（typed 字段）；
     /// None=不改写请求 config（provider 客户端默认）。
     pub thinking_effort: Option<adk_core::Effort>,
+    /// 反思注入插件（`[retry_reflect]` 域，retry_reflect 模块产出）：Some 时
+    /// build_agent 经 `enhanced_plugin` 注册到 enhanced-plugins 管线——工具失败
+    /// 结果改写为反思提示（模型自纠重试）；None=不注册（kill switch 默认档）。
+    pub retry_reflect: Option<crate::retry_reflect::RetryReflectPluginHandle>,
 }
 
 impl AgentBuildContext {
@@ -102,6 +106,12 @@ pub async fn build_agent(ctx: AgentBuildContext) -> AppResult<LlmAgent> {
     if let Some(effort) = ctx.thinking_effort {
         builder =
             builder.before_model_callback(crate::thinking::effort_before_model_callback(effort));
+    }
+    // 反思注入（`[retry_reflect]` 域）：enhanced-plugins 管线 after_tool_call 钩子，
+    // 工具失败改写为反思提示（模型自纠重试；拒决感知包装在 retry_reflect 模块）。
+    // 插件计数按 invocation 隔离、单实例服务全部会话，装配期单例共享。
+    if let Some(plugin) = ctx.retry_reflect {
+        builder = builder.enhanced_plugin(plugin);
     }
     let builder = builder
         // 请求级 FC/FR 配对归一化（best-practices §2.4）：历史裁剪/压缩残留的孤儿对

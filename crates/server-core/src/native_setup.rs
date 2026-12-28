@@ -144,7 +144,10 @@ pub async fn build_native_runtime_from_stores(
     stores: Arc<NativeStores>,
     shutdown: CancellationToken,
 ) -> Arc<NativeRuntime> {
-    let kcfg = NativeKernelConfig::from(&cfg.ha);
+    // 反思注入段（`[retry_reflect]`）：From<&HaSection> 看不到顶层段，装配处覆盖赋值
+    //（kill switch 默认关——executor 构建面按段值决定是否注册插件）
+    let mut kcfg = NativeKernelConfig::from(&cfg.ha);
+    kcfg.retry_reflect = cfg.retry_reflect;
     let frames: Arc<dyn SessionFrameBus> = Arc::new(EventBusFrameBridge(bus.clone()));
     let slice_runs =
         Arc::new(SliceRunStore::new(stores.inner_runs.clone()).with_lease_ttl(kcfg.lease_ttl));

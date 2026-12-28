@@ -175,6 +175,8 @@ fn make_ctx(
         durable_runs,
         // 记忆挂点（[memory] 域）：本测试不装配，恒 None（零泄漏缺省）
         memory: None,
+        // 反思注入挂点（[retry_reflect] 域）：本测试不装配，恒 None（kill switch 缺省）
+        retry_reflect: None,
     }
 }
 

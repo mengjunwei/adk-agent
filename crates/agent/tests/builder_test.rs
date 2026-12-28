@@ -36,6 +36,7 @@ fn make_ctx(llm: Arc<dyn Llm>, summarizer: Arc<dyn BaseEventsSummarizer>) -> Age
         summarizing_history_compactor: None,
         durable_runs: None,
         memory: None,
+        retry_reflect: None,
     }
 }
 

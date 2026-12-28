@@ -98,6 +98,11 @@ pub struct NativeKernelConfig {
     /// 循环到删完或达单轮上限。**绝不碰 legacy `attended` 与 goal/subagent `tasks`**
     /// 队列，也绝不调用框架无 queue 过滤的 `.prune()`。
     pub finished_retain: Duration,
+    /// 反思注入配置段（`[retry_reflect]`，item193 一档采纳）：executor 构建
+    /// AgentBuildContext 时经 `retry_reflect::build_plugin` 换算——默认关（kill
+    /// switch），开启时 build_agent 注册反思注入插件。装配侧覆盖赋值
+    ///（`NativeKernelConfig::from(&HaSection)` 看不到顶层段，见 server-core 装配）。
+    pub retry_reflect: config::RetryReflectSection,
 }
 
 impl Default for NativeKernelConfig {
@@ -114,6 +119,7 @@ impl Default for NativeKernelConfig {
             steer_reclaim_after: Duration::from_secs(30),
             reconcile_interval: Duration::from_secs(5),
             finished_retain: Duration::from_secs(7 * 24 * 3600),
+            retry_reflect: config::RetryReflectSection::default(),
         }
     }
 }

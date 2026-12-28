@@ -218,6 +218,7 @@ async fn wrapper_identity_matches_inner() {
         summarizing_history_compactor: None,
         durable_runs: None,
         memory: None,
+        retry_reflect: None,
     };
     let inner = agent::build_agent(ctx)
         .await
