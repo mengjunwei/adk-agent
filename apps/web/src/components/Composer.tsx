@@ -36,8 +36,9 @@ export interface ComposerProps {
   disabled?: boolean;
   /** 发送：attachments 为已上传附件元数据（无附件时以单参调用，兼容纯文本形态） */
   onSend(text: string, attachments?: MessageAttachment[]): void;
-  /** 运行中 Enter/发送钮：默认本地排队（不调 /steer） */
-  onSteer(text: string): void;
+  /** 运行中补注（期B B3 steer 多模态）：带附件时 ChatPage 直发 POST /steer
+   *  （注入当前轮，不打断运行）；纯文本保持本地队列语义（缺省第二参兼容）。 */
+  onSteer(text: string, attachments?: MessageAttachment[]): void;
   onCancel(): void;
   /** 附件上传通道（ChatPage 注入 client.upload）；缺省时附件按钮隐藏 */
   upload?: (file: File) => Promise<UploadAck>;
@@ -281,29 +282,41 @@ export function Composer(props: ComposerProps) {
   };
 
   const submit = (mode: 'send' | 'steer') => {
-    if (text.trim().length === 0) return;
+    const ackedDrafts = drafts.filter((d) => d.ack !== null);
+    // 纯文本且无附件草稿：不发送（发送钮 disabled 兜底一致）
+    if (text.trim().length === 0 && ackedDrafts.length === 0) return;
     if (mode === 'send') {
       // 在途上传未落定：阻断发送（chips 全部落定后 Enter 再生效），防竞态漏带
       if (uploading) return;
-      const attachments: MessageAttachment[] = drafts
-        .filter((d) => d.ack !== null)
-        .map((d) => ({
-          id: (d.ack as UploadAck).id,
-          name: d.file.name,
-          mime: d.file.type,
-          size: d.file.size,
-          kind: (d.ack as UploadAck).kind,
-          url: d.previewUrl,
-        }));
+      const attachments: MessageAttachment[] = ackedDrafts.map((d) => ({
+        id: (d.ack as UploadAck).id,
+        name: d.file.name,
+        mime: d.file.type,
+        size: d.file.size,
+        kind: (d.ack as UploadAck).kind,
+        url: d.previewUrl,
+      }));
       setDrafts([]);
       setText('');
       // 无附件保持单参调用形态（与纯文本 run 请求体逐字段一致）
       if (attachments.length > 0) props.onSend(text.trim(), attachments);
       else props.onSend(text.trim());
     } else {
-      // steer 通道纯文本（SteerRequest 无附件字段），草稿保留待下轮发送
-      props.onSteer(text.trim());
+      // steer 通道（期B B3 多模态）：携带已上传附件走 POST /steer（运行中补图，
+      // 不打断运行）；纯文本保持本地队列语义。草稿随注入清空（与 send 同口径——
+      // 附件已随 steer 请求消费，服务端收件箱持久化不丢）
+      const attachments: MessageAttachment[] = ackedDrafts.map((d) => ({
+        id: (d.ack as UploadAck).id,
+        name: d.file.name,
+        mime: d.file.type,
+        size: d.file.size,
+        kind: (d.ack as UploadAck).kind,
+        url: d.previewUrl,
+      }));
+      setDrafts([]);
       setText('');
+      if (attachments.length > 0) props.onSteer(text.trim(), attachments);
+      else props.onSteer(text.trim());
     }
   };
 
@@ -322,6 +335,7 @@ export function Composer(props: ComposerProps) {
 
   const images = drafts.filter((d) => d.isImage);
   const docs = drafts.filter((d) => !d.isImage);
+  const hasAckedDrafts = drafts.some((d) => d.ack !== null);
 
   return (
     /* 输入区外层全宽（左右 16px 与消息列同缘；底 16px——参照 dock 的 pb-4）：
@@ -531,8 +545,9 @@ export function Composer(props: ComposerProps) {
             发送 / 打断（同一枚圆形钮位——参照 STOP 替换 SEND 的单钮语义） */}
         <div className="composer-tools">
           <div className="composer-tools-left">
-            {/* 附件入口：隐藏 file input 多选；steer 通道纯文本故 running 期隐藏 */}
-            {!props.running && props.upload ? (
+            {/* 附件入口：隐藏 file input 多选（期B B3：运行期也开放——运行中补图
+                走 POST /steer 注入当前轮，不打断运行；提交钮文案区分排队/注入） */}
+            {props.upload ? (
               <>
                 <input
                   ref={fileInputRef}
@@ -557,7 +572,7 @@ export function Composer(props: ComposerProps) {
             ) : null}
             {/* vision 门控提示（审计 P3 #24 对齐参考实现 plus-menu-hint 文案）：
                 无 VL 模型时「+」旁常显——图片被拒收的在场解释 */}
-            {!props.running && props.upload && props.visionEnabled === false ? (
+            {props.upload && props.visionEnabled === false ? (
               <span className="text-[11px] text-[var(--muted)]" data-testid="vision-hint">
                 当前模型不支持图片输入
               </span>
@@ -653,13 +668,18 @@ export function Composer(props: ComposerProps) {
               />
             ) : null}
             {props.running ? (
-              /* 运行中单钮两态：空文本=打断方块；有文本=加入本地队列（下轮自动处理） */
-              text.trim().length > 0 ? (
+              /* 运行中单钮两态：空文本=打断方块；有文本=加入本地队列（下轮自动处理，
+                 带附件草稿时=注入当前轮（B3 steer 多模态——附件即本轮意图）） */
+              text.trim().length > 0 || drafts.some((d) => d.ack !== null) ? (
                 <button
                   type="submit"
                   disabled={props.disabled}
-                  aria-label="排队发送"
-                  title="加入队列（当前轮结束后自动处理）"
+                  aria-label={hasAckedDrafts ? '注入当前轮' : '排队发送'}
+                  title={
+                    hasAckedDrafts
+                      ? '注入当前轮（不打断运行）——附件随本轮注入'
+                      : '加入队列（当前轮结束后自动处理）'
+                  }
                   className="tool-btn pill-btn"
                 >
                   <Icon size={16}>{ICON_ARROW_UP}</Icon>

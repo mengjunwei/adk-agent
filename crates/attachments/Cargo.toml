@@ -46,6 +46,9 @@ tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio.workspace = true
+# 归一化 image 路径测试（normalize_test.rs cfg(feature="image") 模块）：测试内
+# 现场编码 PNG/JPEG/EXIF 图，零外部 IO
+image.workspace = true
 # artifact 模块测试（原 artifact dev-deps，期 6 随迁）
 db-entities = { workspace = true, features = ["test-support"] }
 config.workspace = true

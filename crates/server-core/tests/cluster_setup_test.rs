@@ -24,6 +24,7 @@ fn missing_node_id_cfg() -> config::AppConfig {
     // 才能穿过校验到达目标失败步（ADK_NODE_ID 缺失）；postgres dsn 不会被消费
     // （校验与身份检查先于 db 连接，此测试路径连不上数据库即返回）。
     config::AppConfig {
+        vision: Default::default(),
         profile: config::Profile::Cluster,
         server: config::ServerSection {
             listen: "127.0.0.1:0".into(),

@@ -109,6 +109,8 @@ impl NativeModelProvider for FixedModelProvider {
             model_id: Uuid::nil(),
             context_window: 128_000,
             thinking_effort: None,
+            pre_model_guard: None,
+            vision: true,
             provider_digest: "p2-fixed".into(),
         })
     }
@@ -460,7 +462,7 @@ impl llm::ModelSource for MockSource {
             api_key: String::new(),
             context_window: 100_000,
             thinking: llm::ThinkingCapability::Disabled,
-            vision: false,
+            vision: llm::VisionCapability::Disabled,
             max_output: 4096,
         })
     }

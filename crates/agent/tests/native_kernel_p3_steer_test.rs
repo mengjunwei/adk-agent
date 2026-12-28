@@ -482,7 +482,7 @@ async fn p3_reconcile_marks_already_delivered_steer_without_redelivery() {
     })
     .await;
     let steer_id = control
-        .steer(tenant, owner, session, payload.to_string())
+        .steer(tenant, owner, session, payload.to_string(), Vec::new())
         .await
         .unwrap_or_else(|e| panic!("steer: {e}"));
     // M-P1-4② 领取引用锚（旧代码必红：写裸 durable_run_id，无 `:epoch` 后缀）：

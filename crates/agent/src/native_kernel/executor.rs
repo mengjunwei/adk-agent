@@ -51,6 +51,23 @@ fn sha256_hex(data: &[u8]) -> String {
     hex_lower(Sha256::digest(data).as_slice())
 }
 
+/// base_url → 主机段（期C1 出站防线的目的地坐标；无 scheme/解析失败回落原串——
+/// 工厂侧容忍粗粒度坐标。手写解析零新依赖：scheme://host[:port]/… 取 host 段）。
+fn host_of_base_url(base_url: &str) -> String {
+    let after_scheme = base_url.split("://").nth(1).unwrap_or(base_url);
+    let host_port = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    let host = host_port.rsplit_once(':').map_or(host_port, |(h, _)| h);
+    // IPv6 裸地址（含多个冒号）不拆端口——整体返回
+    if host_port.matches(':').count() > 1 {
+        host_port.to_string()
+    } else {
+        host.to_string()
+    }
+}
+
 /// 会话事件中仍处于 held（等待确认）状态的全部调用（覆盖所有 author/branch 对——与
 /// 框架 `held_tool_calls`/`scan_all_held_calls` 同口径）。供 D-P2-2 残留决定 GC 判定
 /// 「该指纹是否仍有挂起调用需要该决定」。
@@ -71,8 +88,10 @@ fn all_held_calls(events: &[adk_core::Event]) -> Vec<adk_core::HeldToolCall> {
     out
 }
 
-/// provider 配置摘要（M-3）：对 `base_url + api_key + model_key + protocol + context_window + thinking`
+/// provider 配置摘要（M-3）：对 `base_url + api_key + model_key + protocol + context_window + thinking + vision`
 /// 做 SHA256——只存/打十六进制摘要，**明文 api_key 绝不写进缓存 key 或日志**。
+/// vision 位进摘要（item 186 期A）：建档补标 vision 会换摘要 → 缓存 key 失效重建
+///（防线 callback 与视觉工具注册门都随 vision 位变化，缓存不得跨位复用）。
 pub fn provider_config_digest(resolved: &llm::ResolvedModel) -> String {
     let mut h = Sha256::new();
     h.update(resolved.base_url.as_bytes());
@@ -85,6 +104,7 @@ pub fn provider_config_digest(resolved: &llm::ResolvedModel) -> String {
     h.update(b"\0");
     h.update(resolved.context_window.to_le_bytes());
     h.update([u8::from(resolved.thinking.conservative_bool())]);
+    h.update([u8::from(resolved.vision.conservative_bool())]);
     sha256_hex(&h.finalize())
 }
 
@@ -97,6 +117,17 @@ pub struct NativeModelSpec {
     pub model_id: Uuid,
     pub context_window: u64,
     pub thinking_effort: Option<adk_core::Effort>,
+    /// 视觉能力保守投影（item 186 期A）：`ResolvedModel.vision` 三态的布尔面——
+    /// 仅建档显式 `Enabled` 为 true。三消费点：① user_content_of 入口硬拒（带图
+    /// run 加非视觉模型的组合按 4301 拒绝，堵 D1）；② AgentBuildContext.vision →
+    /// before_model_callback 防线（steer/工具生成的漏网图）；③ 视觉依赖工具注册门
+    ///（screenshot 等仅 vision 时注入工具集——工具缺席模型自然不调用，比运行期
+    /// 拒绝省 token）。
+    pub vision: bool,
+    /// 视觉出站防线 callback（item 186 期C1 接口反转）：`vision_guard` 工厂按
+    /// (model_key, destination_host) 构造——adk-vision ImagePrivacyGuardrail 的
+    /// 出站审计/规则门（默认 allow 只记审计）。None = 域关闭/工厂缺席。
+    pub pre_model_guard: Option<adk_core::callbacks::BeforeModelCallback>,
     /// provider 配置摘要 hex（由 `provider_config_digest` 生成；非空时进缓存 key）。
     pub provider_digest: String,
 }
@@ -107,6 +138,8 @@ impl fmt::Debug for NativeModelSpec {
             .field("model_id", &self.model_id)
             .field("context_window", &self.context_window)
             .field("thinking_effort", &self.thinking_effort)
+            .field("vision", &self.vision)
+            .field("pre_model_guard", &self.pre_model_guard.is_some())
             .field("provider_digest", &self.provider_digest)
             .finish()
     }
@@ -125,6 +158,10 @@ pub trait NativeModelProvider: Send + Sync + fmt::Debug {
 pub struct ResolverModelProvider {
     pub resolver: Arc<llm::ModelResolver>,
     pub db: db_core::Database,
+    /// 视觉出站防线工厂（item 186 期C1 接口反转，L3 装配注入）：Some 时按
+    /// (model_key, destination_host) 构造 adk-vision guardrail callback 进
+    /// `NativeModelSpec.pre_model_guard`；None = 域关闭（零回调零依赖）。
+    pub vision_guard: Option<Arc<dyn crate::vision::VisionGuardFactory>>,
 }
 
 impl fmt::Debug for ResolverModelProvider {
@@ -155,11 +192,23 @@ impl NativeModelProvider for ResolverModelProvider {
             crate::thinking::session_thinking_plan_from_db(&self.db, tenant_id, session_id).await;
         let model = llm::ProviderFactory::build_with_thinking_plan(&resolved, thinking_plan)
             .map_err(|_| AppError::ModelUnavailable("模型不可用".into()))?;
+        // 期C1：出站防线按 (model_key, destination_host) 构造（工厂自管缓存——
+        // 跨 run release 状态由实现方持有）；host 取 base_url 主机段（明文 key
+        // 绝不进工厂入参——工厂只认拓扑坐标）。
+        let pre_model_guard = match &self.vision_guard {
+            Some(factory) => {
+                let host = host_of_base_url(&resolved.base_url);
+                factory.build_guard(&resolved.model_key, &host)
+            }
+            None => None,
+        };
         Ok(NativeModelSpec {
             model,
             model_id: resolved.model_id,
             context_window: resolved.context_window,
             thinking_effort: thinking_plan.request_effort(),
+            vision: resolved.vision.conservative_bool(),
+            pre_model_guard,
             provider_digest,
         })
     }
@@ -313,6 +362,49 @@ async fn toolset_fingerprint(toolset: &Arc<dyn adk_core::Toolset>) -> String {
             tracing::debug!(error = %e, "工具集枚举失败，指纹退回工具集名");
             sha256_hex(toolset.name().as_bytes())
         }
+    }
+}
+
+/// 视觉依赖工具名单（item 186 期A 工具注册门）：产出「模型可见图片」的工具仅对
+/// 视觉模型注册——非视觉模型下工具缺席，模型自然不调用（比运行期拒绝省一轮
+/// token）。浏览器截图类工具不在此列（其 path 输出对非视觉模型仍有用），其结果
+/// 的图像注入面（期B B1）由视觉防线 callback 在请求面静默摘除（agent::vision）。
+const VISION_DEPENDENT_TOOLS: [&str; 1] = ["screenshot"];
+
+/// 非视觉模型的视觉工具过滤视图：透传内层工具集、按名单剔除视觉依赖工具。
+/// `process_llm_request`/`close` 透传内层（工具协议注入与连接生命周期不受过滤影响）；
+/// 指纹面（toolset_fingerprint 枚举 tools()）自动反映过滤后名单——缓存 key 随之分化。
+/// browser_screenshot 等保留工具的结果图像由防线 callback 摘除（不在工具层装饰——
+/// Tool trait 面太宽，装饰器转发面易漂移）。
+struct VisionGatedToolset {
+    inner: Arc<dyn adk_core::Toolset>,
+}
+
+#[async_trait]
+impl adk_core::Toolset for VisionGatedToolset {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    async fn tools(
+        &self,
+        ctx: Arc<dyn adk_core::ReadonlyContext>,
+    ) -> adk_core::Result<Vec<Arc<dyn adk_core::Tool>>> {
+        let mut tools = self.inner.tools(ctx).await?;
+        tools.retain(|t| !VISION_DEPENDENT_TOOLS.contains(&t.name()));
+        Ok(tools)
+    }
+
+    async fn process_llm_request(
+        &self,
+        ctx: Arc<dyn adk_core::ReadonlyContext>,
+        request: &mut adk_core::LlmRequest,
+    ) -> adk_core::Result<()> {
+        self.inner.process_llm_request(ctx, request).await
+    }
+
+    async fn close(&self) {
+        self.inner.close().await;
     }
 }
 
@@ -537,6 +629,7 @@ impl NativeExecutor {
         team_id: Uuid,
         spec: &NativeModelSpec,
         team_tools: &TeamTools,
+        pre_model_guard: Option<adk_core::callbacks::BeforeModelCallback>,
     ) -> AppResult<Arc<dyn adk_core::Agent>> {
         let thinking = spec
             .thinking_effort
@@ -547,7 +640,17 @@ impl NativeExecutor {
         } else {
             spec.provider_digest.clone()
         };
-        let tools_digest = toolset_fingerprint(&team_tools.toolset).await;
+        // 视觉工具注册门（item 186 期A）：非视觉模型的工具集包过滤视图——
+        // screenshot 等视觉依赖工具缺席；指纹按过滤后名单计算，缓存 key 随视觉位分化
+        //（provider_digest 已含 vision 位，双保险）。
+        let toolset: Arc<dyn adk_core::Toolset> = if spec.vision {
+            Arc::clone(&team_tools.toolset)
+        } else {
+            Arc::new(VisionGatedToolset {
+                inner: Arc::clone(&team_tools.toolset),
+            })
+        };
+        let tools_digest = toolset_fingerprint(&toolset).await;
         let key = AgentCacheKey {
             tenant_id,
             team_id,
@@ -579,7 +682,7 @@ impl NativeExecutor {
             agent_name: "root".into(),
             instruction,
             model: spec.model.clone(),
-            tools: team_tools.toolset.clone(),
+            tools: toolset,
             max_iterations: 8,
             tool_timeout: Duration::from_secs(60),
             intra: Some(crate::compaction::build_intra(10, 3)),
@@ -590,6 +693,8 @@ impl NativeExecutor {
             memory: None,
             thinking_effort: spec.thinking_effort,
             retry_reflect,
+            vision: spec.vision,
+            pre_model_guard,
         };
         let agent = build_agent(agent_ctx).await?;
         let arc: Arc<dyn adk_core::Agent> = Arc::new(agent);
@@ -679,7 +784,30 @@ impl NativeExecutor {
         })
     }
 
-    async fn user_content_of(&self, input: &RunInput) -> AppResult<Content> {
+    /// user turn 装配唯一入口。`vision` 为当前 run 解析模型的视觉能力保守投影：
+    /// 带图附件 + 非视觉模型在此**入口硬拒**（item 186 期A D1 门——零网络成本、
+    /// 精确可解释，非视觉模型不再直发 provider 吃 400）。
+    ///
+    /// 错误码归属（既有分段惯例定夺并文档化）：`AppError::ModelUnavailable`（业务
+    /// 子段 4301 MODEL_UNAVAILABLE）。定夺依据：run 启动前的模型能力解析失败统一
+    /// 归模型域 4301（QA-DEF-P2-14 同款归位——db_source 绑定供应商悬挂/停用均
+    /// 走 ModelUnavailable），不走 1001 参数段（附件本身是合法参数，拒绝原因是
+    /// 「模型能力不匹配」，与参数格式错误不同类）；文案指路模型选择器换视觉模型
+    /// 或移除附件，与 composer 空态引导句式统一。
+    async fn user_content_of(&self, input: &RunInput, vision: bool) -> AppResult<Content> {
+        // 入口门（D1）：mime 判定与 attachments 入库 sniff 同源（image/* 前缀）——
+        // 归一化之前拦截，零解码成本。
+        if !vision
+            && input
+                .attachments
+                .iter()
+                .any(|a| a.mime_type.to_ascii_lowercase().starts_with("image/"))
+        {
+            return Err(AppError::ModelUnavailable(
+                "当前模型不支持图片输入：请在输入框下方模型选择器中换用视觉模型，或移除图片附件后重试"
+                    .into(),
+            ));
+        }
         let mut parts: Vec<Part> = input
             .messages
             .iter()
@@ -688,9 +816,43 @@ impl NativeExecutor {
                 text: m.text.clone(),
             })
             .collect();
-        // parity：附件归一化与 `service.rs:998-1002` 同一入口。
+        // parity：附件归一化与历史 service.rs 同一入口（legacy 面已退役，此处唯一）。
+        // 期B B2 正法注锚：图片附件的 InlineData part 带 uri 锚
+        //（adk-attachment://{fileId}）+ annotations 轻引用 {fileId,mime,size}——
+        // codec 行 meta.parts 随行落库，前端回放按 fileId 走 /api/files/{id} 惰性
+        // 加载（刷新后图片气泡不再丢，B6 消除）。锚面与镜像 ImageRef::to_part 的
+        // annotations 形态同构；uri/annotations 为 adk 内部元数据，三 provider
+        // convert 对 image InlineData 均不外发（镜像源码逐型核对），模型可见面零变化。
         for a in &input.attachments {
-            let norm = self.deps.attachments.normalize(a).await?;
+            let mut norm = self.deps.attachments.normalize(a).await?;
+            if a.mime_type.to_ascii_lowercase().starts_with("image/") {
+                // ImageRef 锚点（期C1 对齐镜像 ImageRef::to_part 形态）：顶层轻引用
+                //（前端 fileId 惰性加载，期B B2）+ adkVision {digest, release} 键
+                //（出站防线的已放行状态锚——guardrail 据此免重放行已 release 的图）。
+                // digest = 归一化产物的 sha256（归一化重编码后的字节即模型实际收到
+                // 的字节，防线按字节判定）；uri 承载我们的 attachments 定位器（非
+                // 镜像 artifact://——MediaStore artifact 化为后续演进，登记 deviations）。
+                let digest_hex = sha256_hex(&a.bytes);
+                let anchor = serde_json::json!({
+                    "fileId": a.id.to_string(),
+                    "mime": a.mime_type,
+                    "size": a.bytes.len(),
+                    "digest": digest_hex,
+                    "adkVision": {
+                        "digest": format!("sha256:{digest_hex}"),
+                        "release": serde_json::Value::Null,
+                    },
+                });
+                for part in &mut norm {
+                    if let Part::InlineData {
+                        uri, annotations, ..
+                    } = part
+                    {
+                        *uri = Some(format!("adk-attachment://{}", a.id));
+                        *annotations = Some(anchor.clone());
+                    }
+                }
+            }
             parts.extend(norm);
         }
         Ok(Content {
@@ -889,7 +1051,7 @@ impl NativeExecutor {
             ));
         }
 
-        let spec = match self
+        let mut spec = match self
             .models
             .resolve_model(tenant_id, session_id, input.model_override)
             .await
@@ -945,8 +1107,11 @@ impl NativeExecutor {
                 return Ok(Self::fail_directive(msg, false, None));
             }
         };
+        // 出站防线 callback 交 cached_agent（BeforeModelCallback 非 Clone——
+        // Box<dyn Fn> 所有权移交；spec 后续只读消费不受影响）
+        let pre_model_guard = spec.pre_model_guard.take();
         let agent = match self
-            .cached_agent(tenant_id, team_id, &spec, &team_tools)
+            .cached_agent(tenant_id, team_id, &spec, &team_tools, pre_model_guard)
             .await
         {
             Ok(a) => a,
@@ -1088,7 +1253,7 @@ impl NativeExecutor {
             ) {
                 Content::new("user")
             } else {
-                match self.user_content_of(&input).await {
+                match self.user_content_of(&input, spec.vision).await {
                     Ok(c) => self.inject_board_once(owner_user_id, session_id, &c).await,
                     Err(e) => {
                         self.queue_early_error(&record.run_id, epoch, &input, &e);
@@ -1097,7 +1262,7 @@ impl NativeExecutor {
                 }
             }
         } else {
-            match self.user_content_of(&input).await {
+            match self.user_content_of(&input, spec.vision).await {
                 Ok(c) => self.inject_board_once(owner_user_id, session_id, &c).await,
                 Err(e) => {
                     self.queue_early_error(&record.run_id, epoch, &input, &e);
@@ -1769,7 +1934,7 @@ impl SteerBridge {
                     }
                 }
                 let text = item.text.trim().to_string();
-                if text.is_empty() {
+                if text.is_empty() && item.attachments.is_empty() {
                     let _ = self
                         .stores
                         .steer
@@ -1778,7 +1943,14 @@ impl SteerBridge {
                     continue;
                 }
                 match self
-                    .enqueue_followup_run(&item.steer_id, tenant_id, owner_id, session_id, &text)
+                    .enqueue_followup_run(
+                        &item.steer_id,
+                        tenant_id,
+                        owner_id,
+                        session_id,
+                        &text,
+                        item.attachments.clone(),
+                    )
                     .await
                 {
                     Ok(()) => converted += 1,
@@ -1831,10 +2003,10 @@ impl SteerBridge {
                     .await;
                 continue;
             }
-            match runner
-                .steer(identity, Content::new("user").with_text(item.text.clone()))
-                .await
-            {
+            // 期B B3 steer 多模态：文本 + 归一化附件合成投递 Content（非视觉模型的
+            // 漏网图由 build_agent 视觉防线 Skip 收口——期A 防线职责面）。
+            let content = self.steer_content(&item.text, &item.attachments).await;
+            match runner.steer(identity, content).await {
                 Ok(receipt) => {
                     let marker_id = receipt.steer_id().to_string();
                     let _ = self
@@ -1846,6 +2018,7 @@ impl SteerBridge {
                     let identity_c = identity.clone();
                     let steer_row_id = item.steer_id.clone();
                     let raw_text = item.text.clone();
+                    let raw_atts = item.attachments.clone();
                     // 关键：outcome 等待任务绝不随 attempt 桥接 stop 取消——run 结束恰是
                     // SteeringInbox::close() 发出 `SteerOutcome::Returned` 的时刻，若随桥停掉
                     // 会丢掉 Returned 消息；用 60s 有界超时兜底防永久悬挂。
@@ -1867,6 +2040,7 @@ impl SteerBridge {
                                         &identity_c,
                                         &content,
                                         &raw_text,
+                                        raw_atts,
                                     )
                                     .await;
                             }
@@ -1885,11 +2059,13 @@ impl SteerBridge {
                     });
                 }
                 Err(e) if e.code == "agent.steer.no_active_run" => {
+                    let content = Content::new("user").with_text(item.text.clone());
                     self.handle_returned(
                         &item.steer_id,
                         identity,
-                        &Content::new("user").with_text(item.text.clone()),
+                        &content,
                         &item.text,
+                        item.attachments.clone(),
                     )
                     .await;
                 }
@@ -1901,12 +2077,37 @@ impl SteerBridge {
         }
     }
 
+    /// steer 投递 Content 合成（期B B3）：非空文本 → Text part；附件逐个归一化
+    /// （与 run 侧 user_content_of 同一 normalizer——降采样/10MB 硬限一致）。纯图
+    /// steer（无字）合法。归一化失败（如损坏图）→ 降级投递文本部分并 warn（不丢
+    /// steer 主文；附件失败详情进日志）。
+    async fn steer_content(&self, text: &str, atts: &[attachments::AttachmentInput]) -> Content {
+        let mut content = Content::new("user");
+        if !text.trim().is_empty() {
+            content = content.with_text(text.to_string());
+        }
+        for a in atts {
+            match self.deps.attachments.normalize(a).await {
+                Ok(parts) => content.parts.extend(parts),
+                Err(e) => {
+                    tracing::warn!(
+                        attachment_id = %a.id,
+                        error = %e,
+                        "steer 附件归一化失败，跳过该附件（文本仍投递）"
+                    );
+                }
+            }
+        }
+        content
+    }
+
     async fn handle_returned(
         &self,
         steer_id: &str,
         identity: &adk_core::AdkIdentity,
         content: &Content,
         fallback_text: &str,
+        atts: Vec<attachments::AttachmentInput>,
     ) {
         let text = if content.parts.is_empty() {
             fallback_text.to_string()
@@ -1918,7 +2119,7 @@ impl SteerBridge {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && atts.is_empty() {
             let _ = self
                 .stores
                 .steer
@@ -1934,7 +2135,7 @@ impl SteerBridge {
             return;
         };
         match self
-            .enqueue_followup_run(steer_id, tenant_id, owner_id, session_id, text.trim())
+            .enqueue_followup_run(steer_id, tenant_id, owner_id, session_id, text.trim(), atts)
             .await
         {
             Ok(()) => {}
@@ -1957,6 +2158,7 @@ impl SteerBridge {
         owner_id: Uuid,
         session_id: Uuid,
         text: &str,
+        atts: Vec<attachments::AttachmentInput>,
     ) -> AppResult<()> {
         let team_row = self
             .deps
@@ -1979,7 +2181,9 @@ impl SteerBridge {
                 role: "user".into(),
                 text: text.to_string(),
             }],
-            attachments: Vec::new(),
+            // 期B B3：steer 附件随 follow-up run 走完整 run 链（入口门/防线/归一化
+            // 全部同一口径——崩溃恢复字节已随 durable input base64 复原）。
+            attachments: atts,
             model_override: None,
             thinking: false,
         };

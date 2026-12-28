@@ -253,6 +253,17 @@ impl ModelSource for DbModelSource {
                 "llm_models.capabilities 缺 thinking 键（建档未显式标记）：effort/thinking 保守按不可下发降级，请为该模型补 capabilities 标记"
             );
         }
+        // item 186 期A：vision 位与 thinking 同构三态化——缺键 warn（保守不可视觉：
+        // 带图 run 入口硬拒），「建档明确 false」与「建档没标」可区分。视觉只走远程
+        // provider（零本地推理约束），本位仅是建档声明面。
+        let vision = crate::source::VisionCapability::from_caps_json(Some(&caps));
+        if vision == crate::source::VisionCapability::Unknown {
+            tracing::warn!(
+                model_id = %model.id,
+                model_key = %model.model_key,
+                "llm_models.capabilities 缺 vision 键（建档未显式标记）：带图 run 保守按不可视觉拒绝，请为该模型补 capabilities 标记"
+            );
+        }
         Ok(ResolvedModel {
             model_id: model.id,
             model_key: model.model_key,
@@ -264,10 +275,7 @@ impl ModelSource for DbModelSource {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0),
             thinking,
-            vision: caps
-                .get("vision")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
+            vision,
             max_output: caps.get("max_output").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
         })
     }

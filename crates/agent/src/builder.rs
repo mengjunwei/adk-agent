@@ -50,6 +50,17 @@ pub struct AgentBuildContext {
     /// build_agent 经 `enhanced_plugin` 注册到 enhanced-plugins 管线——工具失败
     /// 结果改写为反思提示（模型自纠重试）；None=不注册（kill switch 默认档）。
     pub retry_reflect: Option<crate::retry_reflect::RetryReflectPluginHandle>,
+    /// 视觉能力（item 186 期A 防线）：false 时挂 before_model_callback 视觉防线——
+    /// 请求 contents 携带图片 InlineData（入口门后 steer/工具生成的漏网图）→ Skip
+    /// 短路模型调用并回明确指引文案（镜像 ImagePrivacyGuardrail before_model_callback
+    /// 同挂点形态）。true/缺省不挂（视觉模型零改写）。零本地推理约束（owner
+    /// 2026-12-28）：本防线只判「建档是否声明吃图」，视觉生成/推理恒走远程 provider。
+    pub vision: bool,
+    /// 视觉出站防线（item 186 期C1 接口反转）：L3 装配段经 VisionGuardFactory
+    /// 构造的 adk-vision ImagePrivacyGuardrail callback——每次模型调用前对请求
+    /// 图像 part 过 EgressGate（默认 allow 只记审计，与镜像默认一致）。None =
+    /// 域关闭/工厂缺席（零改动）。
+    pub pre_model_guard: Option<adk_core::callbacks::BeforeModelCallback>,
 }
 
 impl AgentBuildContext {
@@ -112,6 +123,20 @@ pub async fn build_agent(ctx: AgentBuildContext) -> AppResult<LlmAgent> {
     // 插件计数按 invocation 隔离、单实例服务全部会话，装配期单例共享。
     if let Some(plugin) = ctx.retry_reflect {
         builder = builder.enhanced_plugin(plugin);
+    }
+    // 视觉防线（item 186 期A，与 effort callback 并排）：非视觉模型的请求 contents
+    // 出现图片 InlineData（steer 多模态/工具结果注入的漏网图——入口门只看本次 run
+    // 的附件）→ Skip 短路模型调用（零 provider 流量），以指引文案收口本回合。历史
+    // 重建回灌的旧图同样命中——保守语义（该会话在非视觉模型下不可继续带图历史，
+    // 文案指路换模型），防止神秘 400 直达用户。
+    if !ctx.vision {
+        builder =
+            builder.before_model_callback(crate::vision::vision_defense_before_model_callback());
+    }
+    // 视觉出站防线（期C1，与防线 callback 并排）：图像 part 过 EgressGate
+    //（默认 allow 只记审计；规则 deny/ask 由配置面决定）——先于 FC/FR 归一化。
+    if let Some(guard) = ctx.pre_model_guard {
+        builder = builder.before_model_callback(guard);
     }
     let builder = builder
         // 请求级 FC/FR 配对归一化（best-practices §2.4）：历史裁剪/压缩残留的孤儿对

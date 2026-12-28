@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Markdown } from '@/components/markdown';
 import type { MessageAttachment, MessageItem } from '@/state/chat';
@@ -255,9 +255,78 @@ function ClampedText(props: {
   );
 }
 
+/** 回放附件图片（期B B2 轻引用路径）：fileId 锚无本地 objectURL——经
+ * /api/files/{id} Bearer fetch 重建 blob objectURL（ArtifactCard 同款通道），
+ * 组件卸载 revoke 防泄漏。加载期渲染占位胶囊，失败回落纯展示胶囊（刷新回放
+ * 图片气泡修复的主渲染面）。 */
+function FetchedImageAttachment(props: {
+  att: MessageAttachment;
+  onZoom(att: MessageAttachment): void;
+}) {
+  const { att } = props;
+  const [url, setUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!att.fileId) return;
+    let alive = true;
+    void (async () => {
+      try {
+        const { tokenStore } = await import('@/auth/tokenStore');
+        const token = tokenStore.accessToken;
+        const res = await fetch(`/api/files/${att.fileId}`, {
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        });
+        if (!res.ok || !alive) {
+          if (alive) setFailed(true);
+          return;
+        }
+        const blob = await res.blob();
+        if (alive) setUrl(URL.createObjectURL(blob));
+      } catch {
+        if (alive) setFailed(true);
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [att.fileId]);
+  useEffect(
+    () => () => {
+      if (url) URL.revokeObjectURL(url);
+    },
+    [url],
+  );
+  if (url) {
+    return (
+      <button
+        type="button"
+        aria-label={`放大查看 ${att.name}`}
+        className="cursor-zoom-in overflow-hidden rounded-[var(--radius-sm)] border border-[var(--border)] p-0"
+        onClick={() => props.onZoom({ ...att, url })}
+      >
+        <img
+          src={url}
+          alt={att.name}
+          className="block h-[120px] w-[120px] object-cover transition-transform duration-200 hover:scale-[1.03]"
+          data-testid="replay-attachment-image"
+        />
+      </button>
+    );
+  }
+  return (
+    <span
+      className="flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--card)] px-2.5 py-1 text-xs text-[var(--text)]"
+      data-testid="attachment-capsule"
+    >
+      {failed ? `🖼 ${att.name}（预览不可用）` : `🖼 ${att.name} 加载中…`}
+    </span>
+  );
+}
+
 /** 用户气泡附件区：图片 120px 缩略图（hover 微放大 + 点击放大），
  * 文档/文件胶囊（图标+文件名+大小；当轮有本地 objectURL 时包 <a download>
- * 可取回原文件——审计 P3 #23 对齐参考实现；回放无 url 维持纯展示，登记限制）。 */
+ * 可取回原文件——审计 P3 #23 对齐参考实现）。回放路径（fileId 轻引用、无本地
+ * objectURL）走 FetchedImageAttachment 惰性加载（期B B2 回放修复）。 */
 function AttachmentArea(props: { attachments: MessageAttachment[] }) {
   const [zoomed, setZoomed] = useState<MessageAttachment | null>(null);
   return (
@@ -280,6 +349,8 @@ function AttachmentArea(props: { attachments: MessageAttachment[] }) {
               className="block h-[120px] w-[120px] object-cover transition-transform duration-200 hover:scale-[1.03]"
             />
           </button>
+        ) : !att.url && att.fileId && isImageAttachment(att) ? (
+          <FetchedImageAttachment key={att.id} att={att} onZoom={setZoomed} />
         ) : att.url ? (
           <a
             key={att.id}

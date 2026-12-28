@@ -1127,7 +1127,7 @@ async fn b2_operator_reject_function_response_reason_and_no_retry_http_capture()
         api_key: "test-only-key".into(),
         context_window: 128_000,
         thinking: llm::ThinkingCapability::Disabled,
-        vision: false,
+        vision: llm::VisionCapability::Disabled,
         max_output: 1024,
     })
     .unwrap_or_else(|e| panic!("ProviderFactory 构造模型失败: {e}"));
@@ -1344,7 +1344,7 @@ async fn approval_deny_code_reason_reaches_model_only_via_agent_callback() {
         api_key: "test-only-key".into(),
         context_window: 128_000,
         thinking: llm::ThinkingCapability::Disabled,
-        vision: false,
+        vision: llm::VisionCapability::Disabled,
         max_output: 1024,
     })
     .unwrap_or_else(|e| panic!("ProviderFactory 构造模型失败: {e}"));

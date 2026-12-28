@@ -151,9 +151,29 @@ pub async fn build_native_runtime_from_stores(
     let frames: Arc<dyn SessionFrameBus> = Arc::new(EventBusFrameBridge(bus.clone()));
     let slice_runs =
         Arc::new(SliceRunStore::new(stores.inner_runs.clone()).with_lease_ttl(kcfg.lease_ttl));
+    // 视觉出站防线工厂（item 186 期C1）：编译面 feature `vision` + 装配开关
+    // `[vision].enabled` 双层自洽——域关闭 = None（零回调零依赖）。
+    let vision_guard: Option<Arc<dyn agent::VisionGuardFactory>> = if cfg.vision.enabled {
+        #[cfg(feature = "vision")]
+        {
+            Some(Arc::new(crate::vision_guard::VisionGuardRailFactory::new(
+                agent_deps.audit.clone(),
+            )) as Arc<dyn agent::VisionGuardFactory>)
+        }
+        #[cfg(not(feature = "vision"))]
+        {
+            tracing::warn!(
+                "[vision].enabled=true 但编译面 feature `vision` 未启用：视觉出站审计域零装配（双层开关不一致——请以 --features server-core/vision 启用）"
+            );
+            None
+        }
+    } else {
+        None
+    };
     let models: Arc<dyn NativeModelProvider> = Arc::new(ResolverModelProvider {
         resolver: agent_deps.resolver.clone(),
         db: agent_deps.db.clone(),
+        vision_guard,
     });
     let stores_for_control = stores.clone();
     let executor = Arc::new(NativeExecutor::new(

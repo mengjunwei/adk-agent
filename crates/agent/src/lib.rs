@@ -25,6 +25,7 @@ pub mod service;
 pub mod soft_finish;
 pub mod thinking;
 pub mod translate;
+pub mod vision;
 pub mod window;
 
 pub use builder::{AgentBuildContext, build_agent, build_runner, model_changed};
@@ -42,6 +43,10 @@ pub use retry_reflect::{RetryReflectPluginHandle, build_retry_reflect_plugin};
 pub use service::push_subagent_toolsets;
 pub use soft_finish::{SOFT_FINISH_INSTRUCTION, SoftFinishAgent};
 pub use translate::{Outbound, plan, row_lifecycle, sse_of_error};
+pub use vision::{
+    VISION_REJECT_MESSAGE, VisionGuardFactory, has_image_parts,
+    vision_defense_before_model_callback,
+};
 pub use window::{
     SharedWindowSlot, USAGE_SEED_KEY, WindowSeed, new_window_slot, read_window_slot,
     usage_seed_value, write_window_slot,

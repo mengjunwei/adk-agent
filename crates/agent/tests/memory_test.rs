@@ -418,6 +418,8 @@ async fn build_runner_mounts_memory_and_defaults_to_none() {
     ));
     let ctx = AgentBuildContext {
         thinking_effort: None,
+        vision: true,
+        pre_model_guard: None,
         app_name: mid.app_name.clone(),
         agent_name: "root".into(),
         instruction: "You are a capable AI assistant. Be precise, safe, and helpful.".into(),
@@ -435,6 +437,8 @@ async fn build_runner_mounts_memory_and_defaults_to_none() {
     };
     let inner = agent::build_agent(AgentBuildContext {
         thinking_effort: None,
+        vision: true,
+        pre_model_guard: None,
         app_name: mid.app_name.clone(),
         agent_name: "root".into(),
         instruction: "You are a capable AI assistant. Be precise, safe, and helpful.".into(),
@@ -468,6 +472,8 @@ async fn build_runner_mounts_memory_and_defaults_to_none() {
     // 缺省形态：memory=None → build_runner 装配成功（不挂，零记忆能力）
     let ctx_none = AgentBuildContext {
         thinking_effort: None,
+        vision: true,
+        pre_model_guard: None,
         app_name: mid.app_name.clone(),
         agent_name: "root".into(),
         instruction: "You are a capable AI assistant. Be precise, safe, and helpful.".into(),
@@ -485,6 +491,8 @@ async fn build_runner_mounts_memory_and_defaults_to_none() {
     };
     let inner2 = agent::build_agent(AgentBuildContext {
         thinking_effort: None,
+        vision: true,
+        pre_model_guard: None,
         app_name: mid.app_name.clone(),
         agent_name: "root".into(),
         instruction: "You are a capable AI assistant. Be precise, safe, and helpful.".into(),

@@ -260,3 +260,34 @@ export function modelSwitchOf(
   if (from || to) return { from: from || '?', to: to || '?' };
   return null;
 }
+
+/** 用户行附件轻引用（item 186 期B B2 正法）：codec 行 meta.parts 里带
+ * annotations.fileId 锚的 InlineData（user_content_of 归一化时注锚——后端
+ * executor.rs 同源）。返回前端气泡附件元数据（图片缩略图按 fileId 惰性加载
+ * /api/files/{id}；无锚的存量行返回空——登记限制仅对旧行生效）。 */
+export interface UserImageRef {
+  fileId: string;
+  mime: string;
+  size: number;
+}
+
+export function userImageRefsOf(meta: unknown): UserImageRef[] {
+  const row = asObject(meta);
+  const parts =
+    isCodecRowMeta(meta) && row && Array.isArray(row.parts) ? (row.parts as unknown[]) : [];
+  const out: UserImageRef[] = [];
+  for (const p of parts) {
+    const o = asObject(p);
+    if (!o) continue;
+    const mime = str(o['mime_type']);
+    if (!mime.toLowerCase().startsWith('image/')) continue;
+    const ann = asObject(o['annotations']);
+    const fileId = ann ? str(ann['fileId']) : '';
+    if (!fileId) continue;
+    const size = typeof o['data'] === 'object' && o['data'] !== null && 'length' in (o['data'] as object)
+      ? Number((o['data'] as unknown[]).length ?? 0)
+      : 0;
+    out.push({ fileId, mime, size: Number(ann?.['size'] ?? size) });
+  }
+  return out;
+}

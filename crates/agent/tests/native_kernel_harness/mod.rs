@@ -118,6 +118,8 @@ impl NativeModelProvider for MapModelProvider {
             model_id: Uuid::nil(),
             context_window: 128_000,
             thinking_effort: None,
+            pre_model_guard: None,
+            vision: true,
             provider_digest: digest,
         })
     }

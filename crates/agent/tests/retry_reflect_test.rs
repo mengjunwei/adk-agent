@@ -120,6 +120,9 @@ fn make_ctx(llm: Arc<dyn Llm>, plugin: Option<RetryReflectPluginHandle>) -> Agen
         durable_runs: None,
         memory: None,
         retry_reflect: plugin,
+        // item 186 交叉面字段补齐（本测试不涉视觉面：false/None 平凡档）
+        vision: false,
+        pre_model_guard: None,
     }
 }
 

@@ -1,6 +1,6 @@
 // MessageBubble 渲染形态测试：空气泡守卫 / 思考不在本组件承载（独立思考行）/ 附件区 /
 // 子代理通知行左侧卡分流（绝不冒充用户气泡）/ 长正文钳制容器（单一稳定 DOM 树）。
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { formatMessageTime, MessageBubble } from '@/components/MessageBubble';
 import type { MessageAttachment, MessageItem } from '@/state/chat';
@@ -568,5 +568,56 @@ describe('formatMessageTime 消息时刻文案（参照 Ikn）', () => {
     unmount();
     render(<MessageBubble item={msg({ text: '在途', timestamp, streaming: true })} />);
     expect(screen.queryByTestId('msg-time')).not.toBeInTheDocument();
+  });
+});
+
+// ---- 期B B2 回放轻引用：fileId 附件经 /api/files/{id} Bearer fetch 重建图片气泡 ----
+
+describe('MessageBubble 回放附件（fileId 惰性加载）', () => {
+  it('fileId+image 附件：fetch blob 后渲染缩略图（replay-attachment-image）', async () => {
+    const blob = new Blob(['png-bytes'], { type: 'image/png' });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({ ok: true, blob: () => Promise.resolve(blob) }),
+    );
+    render(
+      <MessageBubble
+        item={{
+          kind: 'message',
+          id: 'm-replay-1',
+          role: 'user',
+          text: '看这张图',
+          attachments: [
+            { id: 'file-9', name: '图片 1', mime: 'image/png', size: 9, kind: 1, fileId: 'file-9' },
+          ],
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('replay-attachment-image')).toBeInTheDocument();
+    });
+    const img = screen.getByTestId('replay-attachment-image') as HTMLImageElement;
+    expect(img.src).toContain('blob:');
+  });
+
+  it('fetch 失败：回落占位胶囊（预览不可用），不渲染缩略图', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, blob: () => Promise.reject() }));
+    render(
+      <MessageBubble
+        item={{
+          kind: 'message',
+          id: 'm-replay-2',
+          role: 'user',
+          text: '看这张图',
+          attachments: [
+            { id: 'file-8', name: '图片 1', mime: 'image/png', size: 9, kind: 1, fileId: 'file-8' },
+          ],
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByText('🖼 图片 1（预览不可用）')).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('replay-attachment-image')).not.toBeInTheDocument();
   });
 });

@@ -24,7 +24,9 @@ pub use shell::{ShellExecutor, ShellOutput, shell_tool, shell_tool_with_results}
 pub use web_fetch::{RedirectHop, WebFetchArgs, WebFetchOutput, WebFetcher, web_fetch_tool};
 
 #[cfg(feature = "screenshot")]
-pub use screen::{CaptureOutput, ScreenCapturer, screenshot_tool};
+pub use screen::{
+    CaptureOutput, SCREENSHOT_MAX_SIDE, ScreenCapturer, screenshot_tool, strip_inline_images,
+};
 
 use std::path::PathBuf;
 use std::sync::Arc;

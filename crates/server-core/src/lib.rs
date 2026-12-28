@@ -63,7 +63,13 @@ pub mod board_dispatch;
 #[cfg(feature = "cluster")]
 pub mod cluster_setup;
 pub mod native_setup;
+#[cfg(feature = "screenshot")]
+pub mod screenshot;
 pub mod tool_hooks;
+#[cfg(feature = "vision")]
+pub mod vision_guard;
+#[cfg(feature = "vision")]
+pub mod vision_tools;
 pub mod web_fetch;
 
 /// solo profile 装配（main 现状 serve 装配流程原样移入，含计划 5 已合并的审批/
@@ -438,13 +444,49 @@ pub(crate) async fn build_domain_services(
     } else {
         None
     };
-    let builtin_registry = build_builtin_toolset(
+    // 附件服务（item 150 产物域 + 期C2 视觉工具集字节通道）：上提到 builtin
+    // 工具装配之前——vision_describe/crop/redact/annotate 经同一实例读源图与
+    // 重入库产物（web 域上传/代理读共享）。
+    #[cfg(feature = "attachments")]
+    let artifacts = Some(Arc::new(attachments::artifact::ArtifactService::new(
         storage.clone(),
-        approval_gate.clone(),
-        Some(Arc::clone(&window_slot)),
-        web_fetch,
-        tool_results_store.clone(),
-    );
+        db.as_ref().clone(),
+    )));
+    // 期C2 视觉工具集依赖（feature `vision` + `[vision].enabled` 双层在场才装配；
+    // 域关闭 = None = 四工具缺席）。出站门独立默认 allow 实例（与 native_setup
+    // guardrail 工厂的 gate 同规则不同实例——release 状态各自承载，统一收口登记
+    // 后续演进）。
+    #[cfg(feature = "vision")]
+    let vision_tool_deps: Option<Arc<vision_tools::VisionToolDeps>> = if cfg.vision.enabled {
+        let artifacts = artifacts.clone().unwrap_or_else(|| {
+            panic!("vision 工具集依赖 attachments 能力（feature attachments 必须在场）")
+        });
+        Some(Arc::new(vision_tools::VisionToolDeps::new(
+            artifacts,
+            resolver.clone(),
+            db.as_ref().clone(),
+        )))
+    } else {
+        None
+    };
+    // 视觉工具注册（期C2）：describe（远程视觉模型 governed describe）/crop/
+    // redact/annotate（DeterministicEditor 纯像素）——域关闭零注册。mut 随
+    // feature 面才被消费（default 面注册调用缺席 → allow 兜 unused_mut）。
+    #[allow(unused_mut)]
+    let builtin_registry = {
+        let mut reg = build_builtin_toolset(
+            storage.clone(),
+            approval_gate.clone(),
+            Some(Arc::clone(&window_slot)),
+            web_fetch,
+            tool_results_store.clone(),
+        );
+        #[cfg(feature = "vision")]
+        if let Some(deps) = &vision_tool_deps {
+            vision_tools::register_vision_tools(&mut reg, Arc::clone(deps));
+        }
+        reg
+    };
     // skill allowed-tools 解析快照（skill feature，二期 P2 Task 5）：平台静态工具面
     // 装配期同实例枚举（零重建——code 工具 FileLocks 锁表与主工具面同源）；采集
     // 边界见 skill 装配段模块注释与 [`builtin_tool_snapshot`]。
@@ -600,13 +642,9 @@ pub(crate) async fn build_domain_services(
         .with_tool_results(tool_results_store),
     );
     team_toolsets.start_invalidation_subscription(bus.clone(), shutdown.clone());
-    #[cfg(feature = "attachments")]
-    let artifacts = Some(Arc::new(attachments::artifact::ArtifactService::new(
-        storage.clone(),
-        db.as_ref().clone(),
-    )));
     // 框架标准件出口（item 150）：同一 artifacts 实例的 trait 适配桥——新增注入
-    // 点，不改变任何现有消费路径。
+    // 点，不改变任何现有消费路径。（artifacts 构造已上提至 builtin 工具装配前——
+    // 期C2 视觉工具集共享同一实例）
     #[cfg(feature = "attachments")]
     let adk_artifacts: Option<Arc<dyn adk_artifact::ArtifactService>> =
         artifacts.as_ref().map(|svc| {
@@ -728,6 +766,13 @@ pub(crate) async fn build_domain_services(
     #[cfg(feature = "skill")]
     if skill_caps_ready {
         capabilities.push(wire::CAPABILITY_SKILL.into());
+    }
+    // vision 域能力位（item 186 期C1）：编译面 feature `vision` + 装配开关
+    // `[vision].enabled` 双层在场才上报——ImagePrivacyGuardrail 出站审计在即
+    //（域关闭零上报，kill switch 三断面口径）
+    #[cfg(feature = "vision")]
+    if cfg.vision.enabled {
+        capabilities.push(wire::CAPABILITY_VISION.into());
     }
     // scheduler 触层存储（profile 分派装配，见 build_schedule_store；连接/迁移
     // 失败 fail-fast 上抛——不再 panic 带崩进程）
@@ -2754,6 +2799,11 @@ fn build_builtin_toolset(
         web_fetch,
         approvals: Some(approvals),
         tool_results: Some(tool_results),
+        // screenshot 宿主捕获（item 186 期B，feature "screenshot"）：xcap 捕获器
+        // 注入——feature 关 → None → screenshot 工具不注册（三重沉睡的第三重：
+        // 注册面随 feature 与捕获器在场而唤醒）
+        #[cfg(feature = "screenshot")]
+        capturer: crate::screenshot::capturer_if_enabled(),
     });
     let _ = storage; // 附件/产物域工具（V1 上传走 http 代理读，执行层不消费 storage）
     registry
@@ -2792,6 +2842,8 @@ fn build_builtin_toolset(
         web_fetch,
         approvals: Some(approvals),
         tool_results: None,
+        #[cfg(feature = "screenshot")]
+        capturer: crate::screenshot::capturer_if_enabled(),
     });
     let _ = storage;
     registry
@@ -3882,8 +3934,10 @@ Do not copy or re-encode binary content; just report the file path.",
         "browser_screenshot",
         "Take a screenshot of the current page or an element. The PNG is saved \
 server-side in the workspace and the result returns its file path and byte \
-size — there is no base64 payload; `save_to_artifacts`/`artifact_name` are \
-unnecessary (the returned file path is the artifact). Just report the path.",
+size; the screenshot image is also attached to the result, so vision-capable \
+models can view it directly — refer to the attached image instead of the \
+path when you can see it. `save_to_artifacts`/`artifact_name` are unnecessary \
+(the returned file path is the artifact).",
     ),
 ];
 
@@ -4038,6 +4092,18 @@ impl adk_core::Tool for BinaryArtifactTool {
         obj.remove(field);
         obj.insert("path".into(), serde_json::json!(path.display().to_string()));
         obj.insert("bytes".into(), serde_json::json!(bytes.len()));
+        // 期B B1（工具图片通道）：截图产物按框架多模态约定注入 inline_data——
+        // 视觉模型直接「看见」截图（provider convert 原生承载），非视觉模型下由
+        // 视觉防线 callback 静默摘除（agent::vision，纯 JSON 形态不变）。预算：
+        // >4MB 只落盘不注入（截屏限幅教训——PDF base64 灌上下文 1.9 万 token 的
+        // 同源事故面；图片 token 成本另计，超预算视为「大截图」走 path 语义）。
+        // PDF（print_to_pdf）不注入——文本化/转述路径语义保留。
+        if ext == "png" && bytes.len() <= 4 * 1024 * 1024 {
+            return Ok(serde_json::json!({
+                "response": obj,
+                "inline_data": [{ "mime_type": "image/png", "data": bytes }],
+            }));
+        }
         Ok(serde_json::Value::Object(obj))
     }
 }
@@ -5043,6 +5109,64 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// 期B B1 截图注入回归锁：browser_screenshot 落盘行为保留（path/bytes）+
+    /// 按框架多模态约定注入 inline_data（from_tool_result 摘出 → 视觉模型直接
+    /// 看图，response 键为轻量 JSON 无 base64 文本——B4 消除）。PDF 不注入。
+    #[tokio::test]
+    async fn binary_artifact_screenshot_injects_inline_image() {
+        use base64::Engine as _;
+        struct StubPng;
+        #[async_trait::async_trait]
+        impl adk_core::Tool for StubPng {
+            fn name(&self) -> &str {
+                "browser_screenshot"
+            }
+            fn description(&self) -> &str {
+                "stub"
+            }
+            async fn execute(
+                &self,
+                _ctx: Arc<dyn adk_core::ToolContext>,
+                _args: serde_json::Value,
+            ) -> adk_core::Result<serde_json::Value> {
+                let b64 =
+                    base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\npixel");
+                Ok(serde_json::json!({ "success": true, "base64_image": b64 }))
+            }
+        }
+        let root =
+            std::env::temp_dir().join(format!("adk-artifact-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("临时目录失败：{e}"));
+        let tool = super::BinaryArtifactTool {
+            inner: Arc::new(StubPng),
+            workspace_root: root.clone(),
+        };
+        use adk_core::Tool as _;
+        let ctx = AskCtx::new(uuid::Uuid::now_v7(), uuid::Uuid::now_v7(), "call-png");
+        let out = tool
+            .execute(ctx, serde_json::json!({}))
+            .await
+            .unwrap_or_else(|e| panic!("装饰执行失败：{e}"));
+        // from_tool_result 口径自证：图像摘出、response 为轻量 JSON（无 base64 正文）
+        let frd = adk_core::FunctionResponseData::from_tool_result("browser_screenshot", out);
+        assert_eq!(frd.inline_data.len(), 1, "图像随 inline_data 摘出");
+        assert_eq!(frd.inline_data[0].mime_type, "image/png");
+        assert!(
+            frd.response.get("path").is_some() && frd.response.get("base64").is_none(),
+            "path 保留且模型可见面无 base64：{}",
+            frd.response
+        );
+        let path = frd
+            .response
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("落盘读取失败：{e}"));
+        assert_eq!(bytes, b"\x89PNG\r\n\x1a\npixel", "落盘字节一致");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// 字符串预算回归锁：浏览器无上限文本面（extract_text 等）进上下文前必须
     /// 过 OutputGovernor 截断——大页全量文本是同类卡死隐患（模型回灌/回写大字节）。
     #[tokio::test]
@@ -5140,8 +5264,8 @@ mod tests {
         );
         let shot = desc_of("browser_screenshot");
         assert!(
-            shot.contains("no base64 payload"),
-            "screenshot 描述必须勘误：{shot}"
+            shot.contains("attached to the result") && !shot.contains("return as base64"),
+            "screenshot 描述必须勘误（落盘路径 + 图像随结果注入视觉模型）：{shot}"
         );
         let cookie = desc_of("browser_add_cookie");
         assert!(

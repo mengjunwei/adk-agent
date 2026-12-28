@@ -1,5 +1,6 @@
 use llm::{
-    ProviderFactory, ProviderProtocol, ResolvedModel, ThinkingCapability, adk_error_envelope,
+    ProviderFactory, ProviderProtocol, ResolvedModel, ThinkingCapability, VisionCapability,
+    adk_error_envelope,
 };
 use uuid::Uuid;
 
@@ -12,7 +13,7 @@ fn model(p: ProviderProtocol) -> ResolvedModel {
         api_key: "sk-test".into(),
         context_window: 128_000,
         thinking: ThinkingCapability::Disabled,
-        vision: false,
+        vision: VisionCapability::Disabled,
         max_output: 8192,
     }
 }

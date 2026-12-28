@@ -54,8 +54,17 @@ pub async fn run(
     let owner_user_id = sctx.row.owner_user_id;
     let s_tenant_id = sctx.tenant_id;
     let s_team_id = sctx.row.team_id;
-    // 附件装配放登记之前：失败返回错误不占"单活跃"坑位
-    let attachments = match load_attachments(&state, &p, body.attachments).await {
+    // 附件装配放登记之前：失败返回错误不占"单活跃"坑位（D5 代操作读兜底——
+    // can_write 会话内读属主附件）
+    let attachments = match load_attachments(
+        &state,
+        &p,
+        body.attachments,
+        sctx.row.owner_user_id,
+        sctx.can_write(),
+    )
+    .await
+    {
         Ok(a) => a,
         Err(e) => return error_response(e, &new_trace_id()),
     };
@@ -441,11 +450,16 @@ fn native_async_stream_sse(
 }
 
 /// wire RunRequest.attachments（UploadAck.id 列表）→ 契约 B 的 AttachmentInput：
-/// 按 attachments 行取 mime、经 artifact 服务读回字节。
+/// 按 attachments 行取 mime、经 artifact 服务读回字节。读权两段：属主/管理员
+/// 直读（[`attachments::artifact::ArtifactService::read`]）；D5 代操作（协作者
+/// 跑属主会话）经 [`read_in_session`] 兜底——can_write 会话 + 附件属主==会话
+/// 属主才放行（授权语义见该方法文档）。
 async fn load_attachments(
     state: &AppState,
     p: &auth::authn::AuthPrincipal,
     ids: Vec<String>,
+    session_owner_user_id: Uuid,
+    session_can_write: bool,
 ) -> util::AppResult<Vec<attachments::AttachmentInput>> {
     let Some(artifacts) = state.artifacts.clone() else {
         return Ok(Vec::new());
@@ -455,9 +469,26 @@ async fn load_attachments(
         let Ok(attachment_id) = Uuid::parse_str(&id) else {
             continue;
         };
-        let (bytes, mime) = artifacts
+        let (bytes, mime) = match artifacts
             .read(p.user_id, p.is_platform_admin, attachment_id)
-            .await?;
+            .await
+        {
+            Ok(v) => v,
+            // D5 代操作兜底：非属主 403 时按会话写权重判（授权语义见
+            // ArtifactService::read_in_session 文档）
+            Err(util::AppError::Forbidden) => {
+                artifacts
+                    .read_in_session(
+                        p.user_id,
+                        p.is_platform_admin,
+                        attachment_id,
+                        session_owner_user_id,
+                        session_can_write,
+                    )
+                    .await?
+            }
+            Err(e) => return Err(e),
+        };
         out.push(attachments::AttachmentInput {
             id: attachment_id,
             // attachments 表无 filename 列，V1 置空（登记 deviations）
@@ -483,6 +514,19 @@ pub async fn steer(
         return error_response(util::AppError::Forbidden, &new_trace_id());
     }
     let owner_user_id = sctx.row.owner_user_id;
+    // 期B B3 steer 多模态：附件与 run 同链装配（D5 代操作读兜底同款）。
+    let attachments = match load_attachments(
+        &state,
+        &p,
+        body.attachments,
+        sctx.row.owner_user_id,
+        sctx.can_write(),
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
     // P4：唯一链路 = native 共享 steer 收件箱（None 仅测试夹具形态）。
     let Some(rt) = state.native_kernel.as_ref() else {
         return error_response(
@@ -492,7 +536,7 @@ pub async fn steer(
     };
     match rt
         .control
-        .steer(sctx.tenant_id, owner_user_id, id, body.content)
+        .steer(sctx.tenant_id, owner_user_id, id, body.content, attachments)
         .await
     {
         Ok(steer_id) => ok_json(serde_json::json!({ "steerId": steer_id })),

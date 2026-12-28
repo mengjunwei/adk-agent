@@ -1614,8 +1614,11 @@ impl NativeControlPlane {
         owner_user_id: Uuid,
         session_id: Uuid,
         text: String,
+        attachments: Vec<attachments::AttachmentInput>,
     ) -> AppResult<String> {
-        if text.trim().is_empty() {
+        // 期B B3 steer 多模态：文本与附件至少其一非空（纯图 steer 合法——
+        // 「把这个标注一下」式补图常不带字）。
+        if text.trim().is_empty() && attachments.is_empty() {
             return Err(AppError::Invalid("steer 内容为空".into()));
         }
         let filter = self
@@ -1626,9 +1629,16 @@ impl NativeControlPlane {
         if active.is_empty() {
             return Err(AppError::RunNotActive("会话无活跃 run".into()));
         }
+        let payload = super::stores::steer_attachments_payload(&attachments);
         self.stores
             .steer
-            .enqueue(tenant_id, owner_user_id, session_id, &text)
+            .enqueue(
+                tenant_id,
+                owner_user_id,
+                session_id,
+                &text,
+                payload.as_deref(),
+            )
             .await
     }
 

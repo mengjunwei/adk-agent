@@ -1686,6 +1686,97 @@ describe('replayToItems', () => {
     if (items[0]?.kind === 'message') expect(items[0].text).toBe('正常用户输入');
   });
 
+  it('期B B2 回放轻引用：用户行 codec meta 注锚 InlineData → 附件元数据随行（fileId 锚）', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 40n,
+        kind: 'message',
+        role: 1,
+        text: '看这张图',
+        meta: {
+          id: 's:40',
+          timestamp: '2026-01-01T00:00:00Z',
+          invocation_id: 'inv-40',
+          branch: '',
+          author: 'user',
+          actions: {},
+          parts: [
+            {
+              mime_type: 'image/png',
+              data: [137, 80, 78, 71],
+              uri: 'adk-attachment://01800000-0000-7000-8000-000000000001',
+              annotations: {
+                fileId: '01800000-0000-7000-8000-000000000001',
+                mime: 'image/png',
+                size: 4,
+              },
+            },
+          ],
+          usage: null,
+          finish_reason: null,
+          partial: false,
+          turn_complete: true,
+          llm_request: null,
+          long_running_tool_ids: [],
+          provider_metadata: {},
+        },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+    ];
+    const items = replayToItems(events);
+    expect(items).toHaveLength(1);
+    const it = items[0];
+    if (it?.kind !== 'message' || it.role !== 'user') return fail('应为用户消息行');
+    expect(it.attachments).toHaveLength(1);
+    expect(it.attachments?.[0]?.fileId).toBe('01800000-0000-7000-8000-000000000001');
+    expect(it.attachments?.[0]?.kind).toBe(1);
+    expect(it.attachments?.[0]?.url).toBeUndefined();
+  });
+
+  it('期B B2 纯图 user 行（空文本+注锚附件）：出附件行不静默丢弃', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 41n,
+        kind: 'message',
+        role: 1,
+        text: '',
+        meta: {
+          id: 's:41',
+          timestamp: '2026-01-01T00:00:00Z',
+          invocation_id: 'inv-41',
+          branch: '',
+          author: 'user',
+          actions: {},
+          parts: [
+            {
+              mime_type: 'image/jpeg',
+              data: [1, 2],
+              uri: 'adk-attachment://01800000-0000-7000-8000-000000000002',
+              annotations: { fileId: '01800000-0000-7000-8000-000000000002', mime: 'image/jpeg', size: 2 },
+            },
+          ],
+          usage: null,
+          finish_reason: null,
+          partial: false,
+          turn_complete: true,
+          llm_request: null,
+          long_running_tool_ids: [],
+          provider_metadata: {},
+        },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+    ];
+    const items = replayToItems(events);
+    expect(items).toHaveLength(1);
+    const it = items[0];
+    if (it?.kind !== 'message' || it.role !== 'user') return fail('应为用户消息行');
+    expect(it.attachments).toHaveLength(1);
+  });
+
   it('审批行双键提取：questions JSON 串数组取首项 question（unknown 相位卡 question 字段）', () => {
     const events: EventDto[] = [
       {

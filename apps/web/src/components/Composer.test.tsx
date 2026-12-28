@@ -1018,3 +1018,59 @@ describe('Composer 模型选择器常驻（无模型空态引导）', () => {
     expect(onModelChange).not.toHaveBeenCalled();
   });
 });
+
+// ---- 期B B3 steer 多模态（运行期补图走 POST /steer 注入当前轮） ----
+
+describe('Composer steer 多模态', () => {
+  function renderRunningWithUpload(upload: (file: File) => Promise<UploadAck>) {
+    const onSend = vi.fn();
+    const onSteer = vi.fn();
+    render(
+      <Composer
+        running
+        onSend={onSend}
+        onSteer={onSteer}
+        onCancel={vi.fn()}
+        upload={upload}
+      />,
+    );
+    return { onSend, onSteer };
+  }
+
+  it('运行期附件入口在场：带已上传图片草稿提交 → onSteer 携带附件元数据、草稿清空', async () => {
+    const upload = vi.fn().mockResolvedValue({
+      id: 'att-1',
+      kind: 1,
+      mime: 'image/png',
+      size: 2,
+      digest: 'd',
+    } satisfies UploadAck);
+    const { onSend, onSteer } = renderRunningWithUpload(upload);
+    // 运行期附件入口在场（B3 前附件钮 running 期隐藏）
+    expect(screen.getByTestId('attachment-input')).toBeInTheDocument();
+    const input = screen.getByTestId('attachment-input') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [new File(['x'], 'steer.png', { type: 'image/png' })] } });
+    // 等上传回执落定（chip ready）
+    await waitFor(() => expect(screen.getByText('✓')).toBeInTheDocument());
+    fireEvent.change(screen.getByLabelText('消息输入框'), { target: { value: '看这张补充图' } });
+    fireEvent.submit(screen.getByTestId('composer'));
+    expect(onSteer).toHaveBeenCalledTimes(1);
+    const [text, atts] = onSteer.mock.calls[0] as unknown as [string, MessageAttachment[]];
+    expect(text).toBe('看这张补充图');
+    expect(atts).toHaveLength(1);
+    expect(atts[0]?.id).toBe('att-1');
+    expect(atts[0]?.kind).toBe(1);
+    expect(onSend).not.toHaveBeenCalled();
+    // 草稿随注入清空
+    expect(screen.queryByTestId('attachment-chips')).not.toBeInTheDocument();
+  });
+
+  it('纯文本运行期提交仍走 onSteer 单参（本地队列语义不变）', () => {
+    const { onSteer } = renderRunningWithUpload(vi.fn().mockResolvedValue({} as UploadAck));
+    fireEvent.change(screen.getByLabelText('消息输入框'), { target: { value: '排队文本' } });
+    fireEvent.submit(screen.getByTestId('composer'));
+    expect(onSteer).toHaveBeenCalledTimes(1);
+    expect(onSteer.mock.calls[0]?.[0]).toBe('排队文本');
+    expect(onSteer.mock.calls[0]?.[1]).toBeUndefined();
+  });
+});

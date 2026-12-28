@@ -94,6 +94,12 @@ adk-agent = { version = "3.1.0", default-features = false }
 adk-eval = "3.1.0"  # TraceAnalyzer：LoopGuard 循环判定（工具调用冗余/重复识别，轻量无重依赖）
 adk-browser = "3.1.0"  # WebDriver 真浏览器工具集（thirtyfour 驱动 Chrome——JS 壳/SPA/反爬页的升级通道）
 adk-runner = { version = "3.1.0", default-features = false, features = ["context-compaction"] }
+# adk-vision（item 186 期C：治理面视觉栈——ImageRef 锚点形态/EgressGate/ImagePrivacyGuardrail/
+# 确定性编辑器/LlmDescriber）。**default-features=false**（核心恒编译纯 Rust；
+# 感知后端按需 feature）。零本地推理硬约束（owner 2026-12-28）：严禁启用
+# onnx/ocr/mistralrs/sam/sam-codec/stream 等本地推理/帧源 feature——视觉理解恒走
+# 远程 provider（cloud 面）；C3（本地推理）单列远景永不默认混入。
+adk-vision = { version = "3.1.0", default-features = false }
 # 原生多节点执行内核垂直切片（item 132）：仅 agent 的 native-kernel feature 引用 background 模块
 adk-server = { version = "3.1.0", default-features = false }
 adk-session = { version = "3.1.0", default-features = false, features = ["sqlite"] } # sqlite run store（DurableRunStore/ScheduleStore 后端）

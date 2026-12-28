@@ -30,7 +30,7 @@ impl ModelSource for FakeSource {
             api_key: "sk-test".into(),
             context_window: 128_000,
             thinking: llm::ThinkingCapability::Disabled,
-            vision: false,
+            vision: llm::VisionCapability::Disabled,
             max_output: 8192,
         })
     }
@@ -45,7 +45,7 @@ fn stub() -> ResolvedModel {
         api_key: String::new(),
         context_window: 0,
         thinking: llm::ThinkingCapability::Disabled,
-        vision: false,
+        vision: llm::VisionCapability::Unknown,
         max_output: 0,
     }
 }
