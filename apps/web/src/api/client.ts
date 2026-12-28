@@ -290,6 +290,17 @@ export class ApiClient {
   }
 
   /**
+   * 附件删除：DELETE /api/files/{id}——硬删（attachments 行 + 对象存储文件同删；
+   * 权限与读路径 GET /api/files/{id} 同款边界：属主 ∨ 平台管理员，非属主 403、
+   * 不存在/已删 404 经 httpFetch 归一 ApiError 抛出）。调用方（Composer）用于
+   * 移除已上传未发送的草稿 chip 时同步清理服务端残留（选文件即上传的既有链路
+   * 下，纯本地移除会留下不可回收的孤儿附件——QA 窄回归披露面）。
+   */
+  async deleteFile(id: string): Promise<void> {
+    await this.httpFetch<void>(`/api/files/${id}`, { method: 'DELETE' });
+  }
+
+  /**
    * 退出登录（B2 修复）：吊销服务端 refresh token——POST /api/auth/logout 请求体
    * 携带 tokenStore 当前 refreshToken（后端 RefreshBody.refreshToken 必填，缺省 422）。
    * 专用方法而非 httpFetch：accessToken 过期触发 401 轮换后，轮换已作废旧 refresh

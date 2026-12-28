@@ -146,8 +146,10 @@ subagent = { path = "crates/subagent" }
 skill = { path = "crates/skill" }
 
 # —— 开发档分层（item176 案A；逐项对齐 adk-rust-mirror 同 org 已定型基线，一处实测偏差）——
-# 只动 dev 面；release/生产档语义不动（CI/门禁用档保持 cargo 默认）。
-# 实测口径（本仓，item176 落地复测 2026-12-28）：target 磁盘 16G→约 4.9G（-69%），
+# 只动 dev 面；release/生产档语义不动（dev 档随根 manifest 全局生效——CI 的
+# dev 档 test 编译同样适用，并无「CI 保持默认」豁免；release 侧才是真默认）。
+# 实测口径（本仓，item176 落地复测 2026-12-28）：target 磁盘 16G→约 5.7G
+# （-64%，独立评审 build 面复测；作者落地复测 4.9~5.3G 同量级散布），
 # 冷构建 141s→约 107s（-24%），test 编译内存墙（rustc-LLVM OOM / -j16 os error 1455
 # 毒缓存）随 debuginfo 缩量同步缓解；运行纪律与复测口径见 docs/local-dev-deploy.md §10。
 [profile.dev]

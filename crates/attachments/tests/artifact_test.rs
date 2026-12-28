@@ -221,6 +221,90 @@ async fn store_with_session_mounts_and_delete_roundtrips() {
     assert!(svc.delete(tenant, aid).await.is_err());
 }
 
+/// delete_checked 用户面门控：非属主非管理员 Forbidden（拒绝路径不误删）、
+/// 平台管理员代删放行、删除后读 NotFound。
+#[tokio::test]
+async fn delete_checked_denies_non_owner_and_allows_admin() {
+    let (svc, tenant, owner) = setup().await;
+    let dto = svc
+        .store(
+            tenant,
+            owner,
+            None,
+            "gate.png",
+            b"\x89PNG\r\n\x1a\ngate".to_vec(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("上传失败: {e}"));
+    let aid = Uuid::parse_str(&dto.id).unwrap_or_else(|e| panic!("id 解析失败: {e}"));
+    let other = Uuid::now_v7();
+    // 非属主非管理员 → Forbidden（与 read 同口径）
+    match svc.delete_checked(other, false, aid).await {
+        Err(util::AppError::Forbidden) => {}
+        other => panic!("非属主删除必须 Forbidden，实际 ok={}", other.is_ok()),
+    }
+    // 拒绝路径不误删（行仍在，属主可读）
+    assert!(
+        svc.read(owner, false, aid).await.is_ok(),
+        "Forbidden 后行必须仍在"
+    );
+    // 平台管理员代删放行（admin/member 边界与 read 一致）
+    svc.delete_checked(other, true, aid)
+        .await
+        .unwrap_or_else(|e| panic!("管理员代删失败: {e}"));
+    assert!(
+        svc.read(owner, false, aid).await.is_err(),
+        "删除后读应 NotFound"
+    );
+}
+
+/// 硬删盘面断言：夹具对象真实落盘 → delete_checked 后盘上文件消失 + 行级
+/// NotFound + 幂等重删 NotFound（不存在/已删同形防探测）。
+#[tokio::test]
+async fn delete_checked_removes_object_file_from_disk() {
+    let (svc, tenant, owner) = setup().await;
+    let dto = svc
+        .store(
+            tenant,
+            owner,
+            None,
+            "disk.png",
+            b"\x89PNG\r\n\x1a\ndisk".to_vec(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("上传失败: {e}"));
+    let aid = Uuid::parse_str(&dto.id).unwrap_or_else(|e| panic!("id 解析失败: {e}"));
+    // 盘面锚：object_key 规范 → normalize_key（小写化，与落库 key 同形）→
+    // local 后端根目录（StorageSection::default() endpoint 空 → temp/adk-objects）
+    let key = ArtifactService::object_key(tenant, owner, aid, "disk.png");
+    let normalized =
+        transcript::storage::normalize_key(&key).unwrap_or_else(|e| panic!("key 归一失败: {e}"));
+    let disk_path = std::env::temp_dir().join("adk-objects").join(normalized);
+    assert!(
+        disk_path.exists(),
+        "上传后对象应真实落盘: {}",
+        disk_path.display()
+    );
+    // 属主删除（用户面入口）
+    svc.delete_checked(owner, false, aid)
+        .await
+        .unwrap_or_else(|e| panic!("删除失败: {e}"));
+    assert!(
+        !disk_path.exists(),
+        "删除后对象文件必须从盘上消失: {}",
+        disk_path.display()
+    );
+    assert!(
+        svc.read(owner, false, aid).await.is_err(),
+        "删除后读应 NotFound"
+    );
+    // 幂等重删：已删同形 NotFound（防探测）
+    match svc.delete_checked(owner, false, aid).await {
+        Err(util::AppError::NotFound) => {}
+        other => panic!("重删已删附件必须 NotFound，实际 ok={}", other.is_ok()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 产物桥（后端联动批 4）：capture_workspace_file 工作区文件抄送 + bridge_tool_response
 // 写文件工具响应判定

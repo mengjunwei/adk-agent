@@ -169,6 +169,78 @@ describe('Composer 附件上传链', () => {
   });
 });
 
+// ---- 附件服务端删除触发点（uploads DELETE /api/files/{id} 配套） ----
+
+describe('Composer 附件服务端删除', () => {
+  /** 渲染带 deleteFile 通道的 Composer（upload 通道同款注入形态）。 */
+  function renderWithDelete(
+    upload: (file: File) => Promise<UploadAck>,
+    deleteFile: (id: string) => Promise<void>,
+  ) {
+    const onSend = vi.fn();
+    render(
+      <Composer
+        running={false}
+        onSend={onSend}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        upload={upload}
+        deleteFile={deleteFile}
+      />,
+    );
+    return { onSend };
+  }
+
+  it('移除已上传未发送 chip 触发服务端删除（deleteFile 收 ack.id）且本地同步消失', async () => {
+    const { upload, resolveAck } = deferredUpload();
+    const deleteFile = vi.fn(() => Promise.resolve());
+    renderWithDelete(upload, deleteFile);
+    pickFile('doc.pdf', 'application/pdf');
+    resolveAck();
+    await waitFor(() => expect(screen.getByTestId('attachment-chips').textContent).toContain('✓'));
+    fireEvent.click(screen.getByRole('button', { name: '移除附件 doc.pdf' }));
+    expect(screen.queryByTestId('attachment-chips')).not.toBeInTheDocument();
+    await waitFor(() => expect(deleteFile).toHaveBeenCalledTimes(1));
+    expect(deleteFile).toHaveBeenCalledWith('u-1');
+  });
+
+  it('在途 chip 移除不触发服务端删除（无 ack 即无服务端行）', async () => {
+    const { upload } = deferredUpload();
+    const deleteFile = vi.fn(() => Promise.resolve());
+    renderWithDelete(upload, deleteFile);
+    pickFile('a.bin', '');
+    fireEvent.click(screen.getByRole('button', { name: '移除附件 a.bin' }));
+    expect(screen.queryByTestId('attachment-chips')).not.toBeInTheDocument();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(deleteFile).not.toHaveBeenCalled();
+  });
+
+  it('deleteFile 拒绝不阻塞本地移除（吞错——孤儿残留服务端口径兜底，无 unhandled）', async () => {
+    const { upload, resolveAck } = deferredUpload();
+    const deleteFile = vi.fn(() => Promise.reject(new Error('net down')));
+    renderWithDelete(upload, deleteFile);
+    pickFile('doc.pdf', 'application/pdf');
+    resolveAck();
+    await waitFor(() => expect(screen.getByTestId('attachment-chips').textContent).toContain('✓'));
+    fireEvent.click(screen.getByRole('button', { name: '移除附件 doc.pdf' }));
+    expect(screen.queryByTestId('attachment-chips')).not.toBeInTheDocument();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(deleteFile).toHaveBeenCalledTimes(1);
+  });
+
+  it('deleteFile 缺省时移除仅本地（旧行为兼容：不崩、发送退回纯文本形态）', async () => {
+    const { upload, resolveAck } = deferredUpload();
+    const { onSend } = renderWithUpload(upload);
+    pickFile('doc.pdf', 'application/pdf');
+    resolveAck();
+    await waitFor(() => expect(screen.getByTestId('attachment-chips').textContent).toContain('✓'));
+    fireEvent.click(screen.getByRole('button', { name: '移除附件 doc.pdf' }));
+    expect(screen.queryByTestId('attachment-chips')).not.toBeInTheDocument();
+    await userEvent.type(screen.getByRole('textbox', { name: '消息输入框' }), '纯文本{Enter}');
+    expect(onSend).toHaveBeenCalledWith('纯文本');
+  });
+});
+
 // ---- 形态细节（UI 细节对齐批） ----
 
 describe('Composer composer 形态', () => {

@@ -235,8 +235,8 @@ cargo run -p admin-cli -- cluster leave --config config.toml --node <节点3UUID
 
 | 配置 | 内容 | 实测（同窗口 cargo 默认基线对照） |
 |---|---|---|
-| 根 Cargo.toml `[profile.dev]` | `debug = 1`（line tables only）+ `split-debuginfo = "packed"`（工作区面）；`[profile.dev.package."*"]` `debug = false`（依赖面） | target 磁盘 16G→**5.3G（-67%）**；冷构建 141s→**107s（-24%）**；test 编译默认 -j32 从 rustc-LLVM OOM 变 **EXIT=0（94s）** |
-| `.cargo/config.toml` | Windows MSVC 链接器 = `rust-lld`（rustup 工具链自带，零安装） | edit→`build -p server` 12.6s→**5.6s**；edit→`build --workspace`（全量 run-ready，含桌面/管理端重链）29s→**10s**；全仓兼容（含 tauri/aws-lc-sys）冷构建 EXIT=0。回退=删本文件（target 整目录失效重编一次） |
+| 根 Cargo.toml `[profile.dev]` | `debug = 1`（line tables only）+ `split-debuginfo = "packed"`（工作区面）；`[profile.dev.package."*"]` `debug = false`（依赖面） | target 磁盘 16G→**5.7G（-64%）**（独立评审 build 面全量 target 复测；作者落地复测 4.9~5.3G 同量级散布，build/test 面与窗口差异所致）；冷构建 141s→**107s（-24%）**；test 编译默认 -j32 从 rustc-LLVM OOM 变 **EXIT=0（94s）**。作用域注记：dev 档随根 manifest **全局生效——CI 的 dev 档 test 编译同样适用**（无「CI 保持默认」豁免），release 档才是真默认 |
+| `.cargo/config.toml` | Windows MSVC 链接器 = `rust-lld`（rustup 工具链自带，零安装） | edit→`build -p server` 12.6s→**5.6s**；edit→`build --workspace`（全量 run-ready，含桌面/管理端重链）29s→**10s**；全仓兼容（含 tauri/aws-lc-sys）冷构建 EXIT=0。回退=删本文件（target 整目录失效重编一次）。**作用域披露**：linker 键对该 target 的**全部 profile** 生效——CI 矩阵 windows 腿（check 的 fmt/clippy/test 与 desktop-compile）与 Windows 本地 **release** 构建同样切至 rust-lld（随工具链自带，无可用性风险；Linux/macOS 腿 target 不匹配不受影响） |
 | 与镜像的一处实测偏差 | 镜像依赖面另有 `opt-level = 1`；本仓实测其 LLVM 代码生成 **+38~45s 冷构建**（141→142~146s，抵消全部 debuginfo 收益且与数值目标互斥），故不加——dev 依赖保持 opt0（与既有开发运行态一致）。需要 dev 运行更快时改回一行即可（代价见 Cargo.toml 注释） | 冷构建 146s→**107s** |
 
 调试口径变化：dev 面调试器**无变量值**（行号/回栈保留）；需全量变量时临时 `CARGO_PROFILE_DEV_DEBUG=2` 重编（env 覆盖，零改仓）。

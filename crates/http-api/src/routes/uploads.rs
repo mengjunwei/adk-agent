@@ -69,3 +69,30 @@ pub async fn get_file(
         Err(e) => error_response(e, &new_trace_id()),
     }
 }
+
+/// 删除附件（QA 两轮窄回归披露面收口：uploads 此前无 DELETE——附件一经上传
+/// 无法经 API 清除）。硬删纪律：attachments 行 + 对象存储文件同删（先删行后删
+/// 对象；对象删失败不回滚不让请求失败——行是删除事实源，孤儿由 GC 兜底，口径
+/// 见 attachments::artifact::delete 文档）。权限与读路径（get_file →
+/// artifacts.read）同款边界：属主 ∨ 平台管理员，非属主 403、不存在/已删 404
+/// （防探测）。被会话引用的附件允许删除（FK SET NULL + 会话侧卡面静默降级，
+/// 理由见 delete_checked 文档）。写请求经审计中间件自动落行（DELETE → delete）。
+pub async fn delete_file(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    Path(id): Path<Uuid>,
+) -> Response {
+    let Some(artifacts) = state.artifacts.clone() else {
+        return error_response(
+            util::AppError::Invalid("本节点未装配 attachments 能力".into()),
+            &new_trace_id(),
+        );
+    };
+    match artifacts
+        .delete_checked(p.user_id, p.is_platform_admin, id)
+        .await
+    {
+        Ok(()) => ok_json(serde_json::json!({})),
+        Err(e) => error_response(e, &new_trace_id()),
+    }
+}

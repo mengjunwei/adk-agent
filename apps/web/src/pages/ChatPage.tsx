@@ -999,6 +999,9 @@ function ChatInner(props: { sessionId: string }) {
                     ? client.upload(session.teamId, file)
                     : Promise.reject(new Error('会话无团队归属，无法上传'))
                 }
+                // 附件服务端删除（uploads DELETE 触发点）：移除已上传未发送的
+                // chip 时同步清理服务端行+对象（硬删端点 DELETE /api/files/{id}）
+                deleteFile={(id) => client.deleteFile(id)}
                 // 附件 vision 门控（审计 P3 #24）：无 VL 模型拒收图片项 + 提示行
                 visionEnabled={visionEnabled}
                 // 空闲直发新一轮（run.start 乐观气泡 + attachments 透传）；被占用则排队
