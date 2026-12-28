@@ -11,10 +11,11 @@
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo test --workspace -j 8   # 本机门禁口径（item176）：默认 -j 编译可过但多 bot 满载窗口 -j 8 为稳态；CI 保持默认并行
 ```
 
 - 裸 `cargo build` / `cargo test` 只覆盖 default-members（bins/server + 桌面壳及其依赖树），不是全量——全量验证必须带 `--workspace`。
+- 迭代 loop 固定单一模式（`cargo check --workspace` 或 `cargo build -p server`），勿 `-p`↔`--workspace` 交替——两套 feature 单元空间首触互踹近全量重编（~76s）；dev profile 已分层（调试器无变量值，需全量变量临时 `CARGO_PROFILE_DEV_DEBUG=2`）；链接器已切 rust-lld；并行度墙/毒缓存处置/规避法详见 docs/local-dev-deploy.md §10。
 - 单 crate / 单测：`cargo test -p http-api`、`cargo test -p http-api skills_route_test`。集成测试在 `crates/*/tests/`，http-api 经 test_support 夹具（临时文件 SQLite + kv-core memory 后端）进程内起 router，无需网络端口。
 - cluster feature 不在默认集，其腐化不被上面三绿捕获；验证 cluster 面（CI cluster-feature job 同款；P5 起 consensus crate 已退役，item 160 期 5/8 起 kv-redis 并入 kv-core、cluster 并入 server-core——四 crate 口径 + server-core/cluster 形态）：
 
