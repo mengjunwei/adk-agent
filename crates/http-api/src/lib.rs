@@ -173,7 +173,12 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
             post(routes::uploads::upload)
                 .layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024)),
         )
-        .route("/api/files/{id}", get(routes::uploads::get_file))
+        // 附件读取与删除（同族寻址 /api/files/{id}；删除权限与读路径同款边界
+        // ——属主 ∨ 平台管理员，硬删行+对象，见 routes::uploads::delete_file）
+        .route(
+            "/api/files/{id}",
+            get(routes::uploads::get_file).delete(routes::uploads::delete_file),
+        )
         // 模型域（provider:manage 门控；api_key 信封加密入库，响应只回尾 5 位）
         .route(
             "/api/providers",

@@ -1,5 +1,7 @@
 //! 出站产物域：上传落对象存储（key 规范 uploads/{tenant}/{user}/…）、mime sniff、
-//! 20MB 上限、归属校验代理读（§4.1 上传行、§6.1 mime sniff + 大小限制）。
+//! 20MB 上限、归属校验代理读（§4.1 上传行、§6.1 mime sniff + 大小限制）、
+//! 行+对象硬删（用户面 [`ArtifactService::delete_checked`] 门控删除——删除语义
+//! 见方法文档：被会话引用的附件允许删，会话侧历史卡面静默降级）。
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use sha2::{Digest, Sha256};
 use util::{AppError, AppResult};
@@ -175,8 +177,13 @@ impl ArtifactService {
         Ok((bytes, m.mime))
     }
 
-    /// 删除：先删行后删对象（删行成功、对象删除失败残留孤儿对象，由 GC scan_orphans 兜底；
-    /// 反序则残留悬挂行——读报 9102 而 GC 管不到行）。
+    /// 删除（硬删纪律）：先删行后删对象。**行 = 删除事实的唯一事实源**——行删
+    /// 成功后对象删除失败不回滚不让请求失败（`tracing::warn` 落 key 留痕）：残留
+    /// 孤儿对象由 GC scan_orphans/purge 兜底回收（attachments 行已消失，对象 key
+    /// 不再入 GC 引用过滤集；GC 驱动接线前按 warn 日志人工处置）。反序则残留悬
+    /// 挂行——读报 9102 而 GC 管不到行，故行必先删。受信内部原语（主体擦除适配
+    /// 桥 delete_user 调用——按 user_rows 属主过滤行集逐行删，无归属门控）；用户
+    /// 面 HTTP 入口走 [`Self::delete_checked`]（自带门控）。
     pub async fn delete(&self, tenant_id: Uuid, attachment_id: Uuid) -> AppResult<()> {
         let m = db_entities::attachments::Entity::find_by_id(attachment_id)
             .filter(db_entities::attachments::Column::TenantId.eq(tenant_id))
@@ -189,8 +196,44 @@ impl ArtifactService {
             .exec(self.db.conn())
             .await
             .map_err(db_err)?;
-        self.storage.delete(&m.object_key).await?;
+        if let Err(error) = self.storage.delete(&m.object_key).await {
+            tracing::warn!(
+                error = %error,
+                key = %m.object_key,
+                "附件对象删除失败（行已删，孤儿对象残留——GC scan_orphans 兜底口径）"
+            );
+        }
         Ok(())
+    }
+
+    /// 用户面删除（HTTP DELETE /api/files/{id} 唯一入口）：归属门控与读路径
+    /// （[`Self::read`]）同款——属主 ∨ 平台管理员放行，非属主非管理员 403
+    /// （Forbidden；与 read 同口径：UUIDv7 id 不可枚举，403 不构成新探测面），
+    /// 行不存在/已删 404（NotFound——幂等重删同形防探测）。租户不设路径参数
+    /// （attachments 行用户全局寻址，read 同款）——行自携 tenant_id 传入
+    /// [`Self::delete`] 的租户过滤。
+    ///
+    /// **删除语义（被会话引用的附件）**：允许删，不查引用不拒删——FK ON DELETE
+    /// SET NULL 已兜会话 purge 归属解除；拒删+引用清单需扫 transcript 事件 meta
+    /// JSON（脆弱且让误传文件不可清理，与本端点的残留清理初衷相悖）；会话侧
+    /// 降级可接受：历史 ARTIFACT 卡面静默回落纯展示（前端 ArtifactCard 拉取
+    /// 404 不渲染预览/下载，元信息锚仍在）。两次 find_by_id（门控 + delete 内
+    /// 复核）并发重删窗口下第二次 404——语义仍自洽（行已消失即删除成功事实）。
+    pub async fn delete_checked(
+        &self,
+        requester: Uuid,
+        is_platform_admin: bool,
+        attachment_id: Uuid,
+    ) -> AppResult<()> {
+        let m = db_entities::attachments::Entity::find_by_id(attachment_id)
+            .one(self.db.conn())
+            .await
+            .map_err(db_err)?
+            .ok_or(AppError::NotFound)?;
+        if m.owner_user_id != requester && !is_platform_admin {
+            return Err(AppError::Forbidden);
+        }
+        self.delete(m.tenant_id, attachment_id).await
     }
 }
 

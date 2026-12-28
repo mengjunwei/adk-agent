@@ -1229,6 +1229,161 @@ async fn cross_owner_file_proxy_read_denied() {
     assert_eq!(resp.status(), StatusCode::OK, "属主读自己的文件放行");
 }
 
+// ---------------------------------------------------------------------------
+// 附件删除端点（DELETE /api/files/{id}）：行+对象硬删 / 404 防探测 / 权限矩阵
+// ---------------------------------------------------------------------------
+
+/// multipart 上传构造与回执解析（附件删除面用例共用；二进制 magic bytes 直拼
+/// ——from_utf8_lossy 会破坏 PNG 头，uploads_and_proxy_read_roundtrip 同款口径）。
+async fn upload_png(app: &axum::Router, token: &str, team: uuid::Uuid, filename: &str) -> String {
+    let boundary = "----adkdelete";
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\ncontent-disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\ncontent-type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(b"\x89PNG\r\n\x1a\nfake");
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let up = Request::post(format!("/api/teams/{team}/uploads"))
+        .header("authorization", token)
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(body))
+        .unwrap_or_else(|e| panic!("构造上传请求失败: {e}"));
+    let resp = send(app, up).await;
+    assert_eq!(resp.status(), StatusCode::OK, "属主上传应成功");
+    let json = body_json(resp, 65536).await;
+    let fid = json["data"]["id"].as_str().unwrap_or_default().to_string();
+    assert!(!fid.is_empty(), "UploadAck.id 非空");
+    fid
+}
+
+/// DELETE 全链路：上传（对象真实落盘）→ 200 信封 → GET 404（行级消失）→
+/// 对象文件从盘上消失（硬删纪律的盘面断言）。
+#[tokio::test]
+async fn delete_file_roundtrip_removes_row_and_disk_object() {
+    let (st, tenant, team_var) = http_api::test_support::minimal_state().await;
+    let app = http_api::build_router(st.clone());
+    let token = login_token(&app).await;
+    let fid = upload_png(&app, &token, team_var, "pic.png").await;
+    // 盘面锚：tester 用户行反查（夹具属主）+ object_key 规范拼装；local 后端根
+    // 目录 = StorageSection::default()（endpoint 空 → temp/adk-objects）
+    let tester = db_entities::users::Entity::find()
+        .filter(db_entities::users::Column::Username.eq("tester"))
+        .one(st.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("夹具用户 tester 应存在"));
+    let fid_uuid = uuid::Uuid::parse_str(&fid).unwrap_or_else(|e| panic!("fid 非法: {e}"));
+    let key =
+        attachments::artifact::ArtifactService::object_key(tenant, tester.id, fid_uuid, "pic.png");
+    let normalized =
+        transcript::storage::normalize_key(&key).unwrap_or_else(|e| panic!("key 归一失败: {e}"));
+    let disk_path = std::env::temp_dir().join("adk-objects").join(normalized);
+    assert!(
+        disk_path.exists(),
+        "上传后对象应真实落盘: {}",
+        disk_path.display()
+    );
+    // DELETE → 200 空数据信封
+    let resp = send(
+        &app,
+        empty_req(Method::DELETE, &format!("/api/files/{fid}"), Some(&token)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "属主删除应 200");
+    let json = body_json(resp, 4096).await;
+    assert_eq!(json["code"], 0, "删除信封成功码");
+    // 行级消失：GET → 404
+    let resp = send(
+        &app,
+        empty_req(Method::GET, &format!("/api/files/{fid}"), Some(&token)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "删除后读 404");
+    // 硬删盘断言：对象文件不再存在
+    assert!(
+        !disk_path.exists(),
+        "删除后对象文件必须从盘上消失: {}",
+        disk_path.display()
+    );
+}
+
+/// DELETE 权限矩阵与防探测：非属主成员 403（与读路径同口径，拒绝不误删）→
+/// 平台管理员代删放行（admin/member 边界）→ 幂等重删 404（已删同形）→ 幽灵
+/// id 404（不存在同形）。
+#[tokio::test]
+async fn delete_file_permission_matrix_and_probe_404() {
+    let (st, tenant, team_var) = http_api::test_support::minimal_state().await;
+    let app = http_api::build_router(st.clone());
+    let alice = seed_plain_user(&st, tenant, "alice-del").await;
+    let bob = seed_plain_user(&st, tenant, "bob-del").await;
+    let alice_token = format!("Bearer {}", sign_access_token(alice));
+    let bob_token = format!("Bearer {}", sign_access_token(bob));
+    let tester_token = login_token(&app).await; // 夹具 tester = 平台管理员
+    let fid = upload_png(&app, &alice_token, team_var, "a.png").await;
+    // bob（非属主非管理员）DELETE → 403；拒绝路径不误删（alice 仍可读）
+    let resp = send(
+        &app,
+        empty_req(
+            Method::DELETE,
+            &format!("/api/files/{fid}"),
+            Some(&bob_token),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "非属主删除必须 403");
+    let resp = send(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("/api/files/{fid}"),
+            Some(&alice_token),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "403 拒绝后行必须仍在");
+    // tester（平台管理员，非属主）代删放行 → 200
+    let resp = send(
+        &app,
+        empty_req(
+            Method::DELETE,
+            &format!("/api/files/{fid}"),
+            Some(&tester_token),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "平台管理员代删放行");
+    // alice 幂等重删 → 404（已删与不存在同形防探测）
+    let resp = send(
+        &app,
+        empty_req(
+            Method::DELETE,
+            &format!("/api/files/{fid}"),
+            Some(&alice_token),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "重删已删附件 404");
+    // 幽灵 id → 404
+    let ghost = uuid::Uuid::now_v7();
+    let resp = send(
+        &app,
+        empty_req(
+            Method::DELETE,
+            &format!("/api/files/{ghost}"),
+            Some(&alice_token),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "幽灵 id 404");
+}
+
 /// ask-answer 回填：未知等待项（UUID 与 call_id 形态同形）→ 200 + 4101 幂等丢弃回执。
 /// 【goal P2 Task 2 连带修订留痕】原"非 UUID approvalId → 400"分支随 call_id 寻址
 /// 合法化解除（非 UUID 是合法 call_id 形态——前端只拿得到 SSE functionCallId），

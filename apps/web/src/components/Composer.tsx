@@ -41,6 +41,10 @@ export interface ComposerProps {
   onCancel(): void;
   /** 附件上传通道（ChatPage 注入 client.upload）；缺省时附件按钮隐藏 */
   upload?: (file: File) => Promise<UploadAck>;
+  /** 附件服务端删除通道（ChatPage 注入 client.deleteFile）：移除已上传未发送
+   *  的 chip 时同步删除服务端行+对象（选文件即上传——纯本地移除留孤儿附件）；
+   *  缺省时仅本地移除（旧行为兼容）。 */
+  deleteFile?: (id: string) => Promise<void>;
   /** 本地消息队列可见承载：条目在输入区上方按 FIFO 展示、逐条可删，
    *  轮次终态后由队列注册表逐条作为新轮派发（不由 reducer 终态清空） */
   steerQueue?: { id: string; text: string }[];
@@ -161,9 +165,18 @@ export function Composer(props: ComposerProps) {
   }, [text]);
 
   const removeDraft = (key: number) => {
+    // 已上传（ack 落定）未发送的草稿：服务端行+对象同步删（fire-and-forget——
+    // 失败不阻塞本地移除，服务端残留属上传者本人无权限/泄漏面；在途/失败 chip
+    // 无 ack 即无服务端行，不触发）。drafts 读当前渲染闭包（onClick 时点已含
+    // 回执态）；不在 setDrafts updater 内调用（updater 须纯，StrictMode 双调会
+    // 重复请求）
+    const target = drafts.find((d) => d.key === key);
+    if (target?.ack && props.deleteFile) {
+      void props.deleteFile(target.ack.id).catch(() => {});
+    }
     setDrafts((prev) => {
-      const target = prev.find((d) => d.key === key);
-      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      const t = prev.find((d) => d.key === key);
+      if (t?.previewUrl) URL.revokeObjectURL(t.previewUrl);
       return prev.filter((d) => d.key !== key);
     });
   };
