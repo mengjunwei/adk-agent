@@ -66,6 +66,8 @@ pub mod native_setup;
 #[cfg(feature = "screenshot")]
 pub mod screenshot;
 pub mod tool_hooks;
+#[cfg(feature = "vision")]
+pub mod vision_guard;
 pub mod web_fetch;
 
 /// solo profile 装配（main 现状 serve 装配流程原样移入，含计划 5 已合并的审批/
@@ -730,6 +732,13 @@ pub(crate) async fn build_domain_services(
     #[cfg(feature = "skill")]
     if skill_caps_ready {
         capabilities.push(wire::CAPABILITY_SKILL.into());
+    }
+    // vision 域能力位（item 186 期C1）：编译面 feature `vision` + 装配开关
+    // `[vision].enabled` 双层在场才上报——ImagePrivacyGuardrail 出站审计在即
+    //（域关闭零上报，kill switch 三断面口径）
+    #[cfg(feature = "vision")]
+    if cfg.vision.enabled {
+        capabilities.push(wire::CAPABILITY_VISION.into());
     }
     // scheduler 触层存储（profile 分派装配，见 build_schedule_store；连接/迁移
     // 失败 fail-fast 上抛——不再 panic 带崩进程）

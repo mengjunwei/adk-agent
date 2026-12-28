@@ -46,6 +46,7 @@ impl NativeModelProvider for VisionModelProvider {
             context_window: 128_000,
             thinking_effort: None,
             vision: self.vision,
+            pre_model_guard: None,
             provider_digest: digest,
         })
     }

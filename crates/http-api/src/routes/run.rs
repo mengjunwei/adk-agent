@@ -476,15 +476,17 @@ async fn load_attachments(
             Ok(v) => v,
             // D5 代操作兜底：非属主 403 时按会话写权重判（授权语义见
             // ArtifactService::read_in_session 文档）
-            Err(util::AppError::Forbidden) => artifacts
-                .read_in_session(
-                    p.user_id,
-                    p.is_platform_admin,
-                    attachment_id,
-                    session_owner_user_id,
-                    session_can_write,
-                )
-                .await?,
+            Err(util::AppError::Forbidden) => {
+                artifacts
+                    .read_in_session(
+                        p.user_id,
+                        p.is_platform_admin,
+                        attachment_id,
+                        session_owner_user_id,
+                        session_can_write,
+                    )
+                    .await?
+            }
             Err(e) => return Err(e),
         };
         out.push(attachments::AttachmentInput {

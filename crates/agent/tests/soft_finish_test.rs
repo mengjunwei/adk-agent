@@ -206,6 +206,7 @@ async fn wrapper_identity_matches_inner() {
     let ctx = agent::AgentBuildContext {
         thinking_effort: None,
         vision: true,
+        pre_model_guard: None,
         app_name: tenant.to_string(),
         agent_name: "root".into(),
         instruction: "You are a capable AI assistant. Be precise, safe, and helpful.".into(),

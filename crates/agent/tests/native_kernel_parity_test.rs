@@ -42,6 +42,7 @@ impl NativeModelProvider for ParityModelProvider {
             model_id: Uuid::nil(),
             context_window: self.window,
             thinking_effort: None,
+            pre_model_guard: None,
             vision: true,
             provider_digest: "parity-model".into(),
         })

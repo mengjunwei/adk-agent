@@ -126,6 +126,7 @@ impl NativeModelProvider for SwitchProvider {
             model_id: Uuid::nil(),
             context_window: 128_000,
             thinking_effort: None,
+            pre_model_guard: None,
             vision: false,
             provider_digest: d,
         })

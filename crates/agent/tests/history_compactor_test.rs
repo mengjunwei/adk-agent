@@ -376,6 +376,7 @@ async fn build_agent_wires_history_processor() {
     let ctx = agent::AgentBuildContext {
         thinking_effort: None,
         vision: true,
+        pre_model_guard: None,
         app_name: "t".into(),
         agent_name: "root".into(),
         instruction: "You are a capable AI assistant. Be precise, safe, and helpful.".into(),

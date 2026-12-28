@@ -51,6 +51,23 @@ fn sha256_hex(data: &[u8]) -> String {
     hex_lower(Sha256::digest(data).as_slice())
 }
 
+/// base_url → 主机段（期C1 出站防线的目的地坐标；无 scheme/解析失败回落原串——
+/// 工厂侧容忍粗粒度坐标。手写解析零新依赖：scheme://host[:port]/… 取 host 段）。
+fn host_of_base_url(base_url: &str) -> String {
+    let after_scheme = base_url.split("://").nth(1).unwrap_or(base_url);
+    let host_port = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    let host = host_port.rsplit_once(':').map_or(host_port, |(h, _)| h);
+    // IPv6 裸地址（含多个冒号）不拆端口——整体返回
+    if host_port.matches(':').count() > 1 {
+        host_port.to_string()
+    } else {
+        host.to_string()
+    }
+}
+
 /// 会话事件中仍处于 held（等待确认）状态的全部调用（覆盖所有 author/branch 对——与
 /// 框架 `held_tool_calls`/`scan_all_held_calls` 同口径）。供 D-P2-2 残留决定 GC 判定
 /// 「该指纹是否仍有挂起调用需要该决定」。
@@ -107,6 +124,10 @@ pub struct NativeModelSpec {
     ///（screenshot 等仅 vision 时注入工具集——工具缺席模型自然不调用，比运行期
     /// 拒绝省 token）。
     pub vision: bool,
+    /// 视觉出站防线 callback（item 186 期C1 接口反转）：`vision_guard` 工厂按
+    /// (model_key, destination_host) 构造——adk-vision ImagePrivacyGuardrail 的
+    /// 出站审计/规则门（默认 allow 只记审计）。None = 域关闭/工厂缺席。
+    pub pre_model_guard: Option<adk_core::callbacks::BeforeModelCallback>,
     /// provider 配置摘要 hex（由 `provider_config_digest` 生成；非空时进缓存 key）。
     pub provider_digest: String,
 }
@@ -118,6 +139,7 @@ impl fmt::Debug for NativeModelSpec {
             .field("context_window", &self.context_window)
             .field("thinking_effort", &self.thinking_effort)
             .field("vision", &self.vision)
+            .field("pre_model_guard", &self.pre_model_guard.is_some())
             .field("provider_digest", &self.provider_digest)
             .finish()
     }
@@ -136,6 +158,10 @@ pub trait NativeModelProvider: Send + Sync + fmt::Debug {
 pub struct ResolverModelProvider {
     pub resolver: Arc<llm::ModelResolver>,
     pub db: db_core::Database,
+    /// 视觉出站防线工厂（item 186 期C1 接口反转，L3 装配注入）：Some 时按
+    /// (model_key, destination_host) 构造 adk-vision guardrail callback 进
+    /// `NativeModelSpec.pre_model_guard`；None = 域关闭（零回调零依赖）。
+    pub vision_guard: Option<Arc<dyn crate::vision::VisionGuardFactory>>,
 }
 
 impl fmt::Debug for ResolverModelProvider {
@@ -166,12 +192,23 @@ impl NativeModelProvider for ResolverModelProvider {
             crate::thinking::session_thinking_plan_from_db(&self.db, tenant_id, session_id).await;
         let model = llm::ProviderFactory::build_with_thinking_plan(&resolved, thinking_plan)
             .map_err(|_| AppError::ModelUnavailable("模型不可用".into()))?;
+        // 期C1：出站防线按 (model_key, destination_host) 构造（工厂自管缓存——
+        // 跨 run release 状态由实现方持有）；host 取 base_url 主机段（明文 key
+        // 绝不进工厂入参——工厂只认拓扑坐标）。
+        let pre_model_guard = match &self.vision_guard {
+            Some(factory) => {
+                let host = host_of_base_url(&resolved.base_url);
+                factory.build_guard(&resolved.model_key, &host)
+            }
+            None => None,
+        };
         Ok(NativeModelSpec {
             model,
             model_id: resolved.model_id,
             context_window: resolved.context_window,
             thinking_effort: thinking_plan.request_effort(),
             vision: resolved.vision.conservative_bool(),
+            pre_model_guard,
             provider_digest,
         })
     }
@@ -592,6 +629,7 @@ impl NativeExecutor {
         team_id: Uuid,
         spec: &NativeModelSpec,
         team_tools: &TeamTools,
+        pre_model_guard: Option<adk_core::callbacks::BeforeModelCallback>,
     ) -> AppResult<Arc<dyn adk_core::Agent>> {
         let thinking = spec
             .thinking_effort
@@ -650,6 +688,7 @@ impl NativeExecutor {
             memory: None,
             thinking_effort: spec.thinking_effort,
             vision: spec.vision,
+            pre_model_guard,
         };
         let agent = build_agent(agent_ctx).await?;
         let arc: Arc<dyn adk_core::Agent> = Arc::new(agent);
@@ -781,10 +820,22 @@ impl NativeExecutor {
         for a in &input.attachments {
             let mut norm = self.deps.attachments.normalize(a).await?;
             if a.mime_type.to_ascii_lowercase().starts_with("image/") {
+                // ImageRef 锚点（期C1 对齐镜像 ImageRef::to_part 形态）：顶层轻引用
+                //（前端 fileId 惰性加载，期B B2）+ adkVision {digest, release} 键
+                //（出站防线的已放行状态锚——guardrail 据此免重放行已 release 的图）。
+                // digest = 归一化产物的 sha256（归一化重编码后的字节即模型实际收到
+                // 的字节，防线按字节判定）；uri 承载我们的 attachments 定位器（非
+                // 镜像 artifact://——MediaStore artifact 化为后续演进，登记 deviations）。
+                let digest_hex = sha256_hex(&a.bytes);
                 let anchor = serde_json::json!({
                     "fileId": a.id.to_string(),
                     "mime": a.mime_type,
                     "size": a.bytes.len(),
+                    "digest": digest_hex,
+                    "adkVision": {
+                        "digest": format!("sha256:{digest_hex}"),
+                        "release": serde_json::Value::Null,
+                    },
                 });
                 for part in &mut norm {
                     if let Part::InlineData {
@@ -994,7 +1045,7 @@ impl NativeExecutor {
             ));
         }
 
-        let spec = match self
+        let mut spec = match self
             .models
             .resolve_model(tenant_id, session_id, input.model_override)
             .await
@@ -1050,8 +1101,11 @@ impl NativeExecutor {
                 return Ok(Self::fail_directive(msg, false, None));
             }
         };
+        // 出站防线 callback 交 cached_agent（BeforeModelCallback 非 Clone——
+        // Box<dyn Fn> 所有权移交；spec 后续只读消费不受影响）
+        let pre_model_guard = spec.pre_model_guard.take();
         let agent = match self
-            .cached_agent(tenant_id, team_id, &spec, &team_tools)
+            .cached_agent(tenant_id, team_id, &spec, &team_tools, pre_model_guard)
             .await
         {
             Ok(a) => a,

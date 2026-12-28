@@ -162,6 +162,7 @@ fn make_ctx(
     agent::AgentBuildContext {
         thinking_effort: None,
         vision: true,
+        pre_model_guard: None,
         app_name: "factory-app".into(),
         agent_name: "root".into(),
         instruction: "你是助手".into(),

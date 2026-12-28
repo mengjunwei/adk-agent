@@ -591,6 +591,19 @@ impl Default for MemorySection {
     }
 }
 
+/// `[vision]` 段（item 186 期C1）：视觉治理域——ImagePrivacyGuardrail 出站审计
+/// （每个出站模型请求的图像 part 过 EgressGate：默认 allow 规则、只记审计不拦截
+/// ——与镜像默认一致）+ capabilities `vision` 能力位上报。feature `vision` 控
+/// 编译面（server-core），本开关控装配面（双层自洽——skill 同款）；零本地推理
+///（owner 2026-12-28）：本域不做任何本地推理，出站规则只管「哪些图可离开机器」。
+/// Default = enabled:false（零装配缺省；`bool::default` 即 false——derive 直出）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default, rename_all = "lowercase")]
+pub struct VisionSection {
+    /// 总开关：false 时全链零装配（guardrail 不挂、capabilities 不上报）。
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, rename_all = "lowercase")]
 pub struct AppConfig {
@@ -622,6 +635,9 @@ pub struct AppConfig {
     /// browser 域：默认关闭——enabled=true 时挂载 adk-browser 真浏览器工具集
     ///（全档：交互/Cookie/PDF；需宿主机 WebDriver 端点可达）
     pub browser: BrowserSection,
+    /// vision 域（item 186 期C1）：默认关闭——enabled=true（且编译面 feature
+    /// `vision` 开）时装配 ImagePrivacyGuardrail 出站审计与 `vision` 能力位
+    pub vision: VisionSection,
     /// hooks 域：默认关闭——enabled=true 时工具调用前后执行管理员配置的命令
     ///（[[hooks.rules]] 审计/护栏脚本）
     pub hooks: HooksSection,

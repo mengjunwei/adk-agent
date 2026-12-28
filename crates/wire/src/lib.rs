@@ -36,6 +36,10 @@ pub const CAPABILITY_SUBAGENT: &str = "subagent";
 /// 上报——常量本任务落，装配接线与 push 面在 server-core Task 5，kill switch
 /// 三断面全零不上报；本域纯 REST 无 SSE 变体，PROTOCOL_VERSION 不 bump）。
 pub const CAPABILITY_SKILL: &str = "skill";
+/// vision 域能力名（item 186 期C1：feature `vision` 编译面 + `[vision].enabled`
+/// 装配开关同时在场才上报——ImagePrivacyGuardrail 出站审计在即；纯 REST+回调
+/// 域无 SSE 新变体，PROTOCOL_VERSION 不 bump）。
+pub const CAPABILITY_VISION: &str = "vision";
 
 pub use dto::{
     ApprovalDecision, AskAnswerRequest, CapabilityReport, Envelope, EventDto, GoalSnapshot,

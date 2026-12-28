@@ -52,6 +52,11 @@ pub struct AgentBuildContext {
     /// 同挂点形态）。true/缺省不挂（视觉模型零改写）。零本地推理约束（owner
     /// 2026-12-28）：本防线只判「建档是否声明吃图」，视觉生成/推理恒走远程 provider。
     pub vision: bool,
+    /// 视觉出站防线（item 186 期C1 接口反转）：L3 装配段经 VisionGuardFactory
+    /// 构造的 adk-vision ImagePrivacyGuardrail callback——每次模型调用前对请求
+    /// 图像 part 过 EgressGate（默认 allow 只记审计，与镜像默认一致）。None =
+    /// 域关闭/工厂缺席（零改动）。
+    pub pre_model_guard: Option<adk_core::callbacks::BeforeModelCallback>,
 }
 
 impl AgentBuildContext {
@@ -117,6 +122,11 @@ pub async fn build_agent(ctx: AgentBuildContext) -> AppResult<LlmAgent> {
     if !ctx.vision {
         builder =
             builder.before_model_callback(crate::vision::vision_defense_before_model_callback());
+    }
+    // 视觉出站防线（期C1，与防线 callback 并排）：图像 part 过 EgressGate
+    //（默认 allow 只记审计；规则 deny/ask 由配置面决定）——先于 FC/FR 归一化。
+    if let Some(guard) = ctx.pre_model_guard {
+        builder = builder.before_model_callback(guard);
     }
     let builder = builder
         // 请求级 FC/FR 配对归一化（best-practices §2.4）：历史裁剪/压缩残留的孤儿对

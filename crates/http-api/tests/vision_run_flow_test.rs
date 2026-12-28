@@ -45,7 +45,8 @@ impl SessionFrameBus for FrameBus {
     fn subscribe_session<'a>(
         &'a self,
         session_id: Uuid,
-    ) -> futures::future::BoxFuture<'a, AppResult<tokio::sync::mpsc::Receiver<wire::SseEvent>>> {
+    ) -> futures::future::BoxFuture<'a, AppResult<tokio::sync::mpsc::Receiver<wire::SseEvent>>>
+    {
         Box::pin(async move { self.0.subscribe_session(session_id).await })
     }
 }
@@ -102,6 +103,7 @@ impl NativeModelProvider for VisionModelProvider {
             context_window: resolved.context_window,
             thinking_effort: None,
             vision: self.vision,
+            pre_model_guard: None,
             provider_digest: format!("vision-http-{}", self.vision),
         })
     }
@@ -206,9 +208,10 @@ impl Rig {
                         .unwrap_or_else(|| panic!("storage")),
                 ),
             )),
-            resolver: Arc::new(llm::ModelResolver::new(Arc::new(
-                llm::DbModelSource::new(db.clone(), Arc::new(KProvider)),
-            ))),
+            resolver: Arc::new(llm::ModelResolver::new(Arc::new(llm::DbModelSource::new(
+                db.clone(),
+                Arc::new(KProvider),
+            )))),
             tools: Arc::new(StaticToolset::new(Arc::new(
                 tools::ToolRegistry::new().with_name("vision-http-tools"),
             ))),
@@ -327,23 +330,22 @@ impl Rig {
             .await;
         assert_eq!(resp.status(), StatusCode::OK, "供应商列表 200");
         let v = Self::body_json(resp).await;
-        let provider_id = v["data"][0]["id"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
+        let provider_id = v["data"][0]["id"].as_str().unwrap_or_default().to_string();
         assert!(!provider_id.is_empty(), "供应商列表非空");
 
         let resp = self
-            .send(self.req(
-                Method::POST,
-                format!("/api/teams/{}/sessions", self.team),
-                serde_json::json!({
-                    "title": "vision-flow",
-                    "projectId": project,
-                    "providerId": provider_id,
-                })
-                .to_string(),
-            ))
+            .send(
+                self.req(
+                    Method::POST,
+                    format!("/api/teams/{}/sessions", self.team),
+                    serde_json::json!({
+                        "title": "vision-flow",
+                        "projectId": project,
+                        "providerId": provider_id,
+                    })
+                    .to_string(),
+                ),
+            )
             .await;
         assert_eq!(resp.status(), StatusCode::OK, "建会话 200");
         let v = Self::body_json(resp).await;
@@ -446,9 +448,16 @@ async fn read_sse_frames(resp: axum::response::Response) -> Vec<(String, serde_j
     out
 }
 
-/// 上传图 → 会话（vision=true 建档模型）→ run → 模型请求含图片 InlineData。
+/// 上传图 → 会话（vision=true 建档模型）→ run → 模型请求含图片 InlineData；
+/// 对照 vision=false 建档 → 入口门精确拒绝。两段共用一个 test fn 串行执行——
+/// install_default 全局 mock 跨用例互斥（并行装各自 mock 会竞态覆盖）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn vision_model_image_run_full_chain_reaches_model() {
+async fn vision_run_flow_full_chain_and_gate() {
+    vision_positive_leg().await;
+    non_vision_gate_leg().await;
+}
+
+async fn vision_positive_leg() {
     let mock = Arc::new(llm::test_support::MockLlm::new(
         "vision-http-llm",
         vec![vec![LlmResponse::new(
@@ -483,14 +492,54 @@ async fn vision_model_image_run_full_chain_reaches_model() {
     let reqs = mock.recorded();
     assert_eq!(reqs.len(), 1, "恰一次模型调用");
     let has_image = reqs[0].contents.iter().any(|c| {
-        c.parts
-            .iter()
-            .any(|p| matches!(p, Part::InlineData { mime_type, .. } if mime_type.starts_with("image/")))
+        c.parts.iter().any(
+            |p| matches!(p, Part::InlineData { mime_type, .. } if mime_type.starts_with("image/")),
+        )
     });
     assert!(
         has_image,
         "图片 InlineData 进入模型请求（OpenAICompatible data URI 通道的上游）"
     );
+    // 期C1 ImageRef 锚点形态：uri 承载 attachments 定位器 + annotations 携带
+    // fileId 轻引用（前端回放惰性加载）与 adkVision {digest, release} 键（出站
+    // 防线已放行状态锚——镜像 ImageRef::to_part 同构）
+    for c in &reqs[0].contents {
+        for part in &c.parts {
+            if let Part::InlineData {
+                mime_type,
+                uri,
+                annotations,
+                ..
+            } = part
+            {
+                if !mime_type.starts_with("image/") {
+                    continue;
+                }
+                assert!(
+                    uri.as_deref()
+                        .is_some_and(|u| u.starts_with("adk-attachment://")),
+                    "uri 锚：{uri:?}"
+                );
+                let ann = annotations.as_ref().unwrap_or_else(|| panic!("应带注锚"));
+                assert!(ann.get("fileId").is_some(), "fileId 轻引用：{ann}");
+                let av = ann
+                    .get("adkVision")
+                    .unwrap_or_else(|| panic!("adkVision 键：{ann}"));
+                let digest = av
+                    .get("digest")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                assert!(
+                    digest.starts_with("sha256:") && digest.len() == 71,
+                    "digest 形态 sha256:<64hex>：{digest}"
+                );
+                assert!(
+                    av.get("release").is_some_and(|v| v.is_null()),
+                    "release 初始 null（未出站）"
+                );
+            }
+        }
+    }
 
     llm::test_support::reset_default();
     rig.cleanup().await;
@@ -498,8 +547,7 @@ async fn vision_model_image_run_full_chain_reaches_model() {
 
 /// vision=false 建档模型 + 图片附件 → 入口门精确拒绝（run_error 文案指路），
 /// 模型零调用（D1：非视觉模型不再直发 provider 吃 400）。
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn non_vision_model_image_run_rejected_locally() {
+async fn non_vision_gate_leg() {
     let mock = Arc::new(llm::test_support::MockLlm::new(
         "novision-http-llm",
         vec![vec![LlmResponse::new(
@@ -533,7 +581,10 @@ async fn non_vision_model_image_run_rejected_locally() {
     let envelope = err_frame
         .and_then(|(_, v)| v["envelope"]["code"].as_i64())
         .unwrap_or_default();
-    assert_eq!(envelope, 4301, "错误码归模型域 4301（ModelUnavailable 分段）");
+    assert_eq!(
+        envelope, 4301,
+        "错误码归模型域 4301（ModelUnavailable 分段）"
+    );
     let rows = rig.run_rows(session).await;
     assert!(
         rows.iter().all(|r| r.state == RunState::Failed),

@@ -50,6 +50,13 @@ approval = []
 # 缺席（feature 关 → BuiltinConfig.capturer None → screenshot 工具不注册）。
 # 零本地推理（owner 2026-12-28）：xcap 仅捕获像素，视觉理解恒走远程 provider。
 screenshot = ["tools/screenshot", "dep:xcap", "dep:image"]
+# vision（item 186 期C1：治理面——ImagePrivacyGuardrail 出站审计 + capabilities
+# vision 能力位）：adk-vision 核心（纯 Rust，default-features=false）+ guardrail
+# feature（拉框架 adk-guardrail PII 面基座）。**默认关**（依赖面治理 + 镜像
+# Experimental 标注锁版策略）；运行时 kill switch = [vision].enabled 配置开关
+#（双层自洽——skill 同款）。guardrail 默认 allow 只记审计，与镜像默认一致；
+# 零本地推理（owner 2026-12-28）：严禁混入 onnx/ocr/sam 等本地推理 feature。
+vision = ["dep:adk-vision", "adk-vision/guardrail"]
 # 平台后端由 sandbox crate 的 cfg(target_os) 薄路由选择（target-specific 依赖），此处转发开关
 sandbox = ["approval/sandbox"]
 sandbox-linux = ["sandbox"]
@@ -91,6 +98,10 @@ skill = { workspace = true, optional = true }      # skill 管理面/工具集�
 #（仅像素捕获零推理）+ image 限幅/PNG 编码（workspace 统一 0.25 png/jpeg 档）
 xcap = { version = "0.11", optional = true }
 image = { workspace = true, optional = true }
+# vision 治理面（item 186 期C1，feature "vision"）：adk-vision 核心（workspace
+# 统一 3.1.0 同版线，default-features=false——依赖许可与体积治理，镜像 Experimental
+# 标注的锁版跟随框架节奏）
+adk-vision = { workspace = true, optional = true }
 plugin.workspace = true                        # 插件域（上传安装/启停联动/卸载级联）
 serde.workspace = true
 serde_json.workspace = true
