@@ -18,7 +18,7 @@
 //! | skill 同名多版本 | **不做**——单活跃版本，更新即覆盖 | SkillIndex 按 name 去重无多版本语义（锁定源码 index.rs:126-147）；UNIQUE(tenant_id, slug) |
 //! | skill 探测端点 | **不设独立 probe**——create/update 即解析校验（frontmatter 格式 + name 规则 + 上限），错误 422 出口 | 与 mcp probe（网络连通性）性质不同，无需独立端点 |
 //! | plugin 插件包格式 | **零交付**——不自造统一包格式；未来吃现成生态时再兼容 Claude Code plugin.json | best-practices §149 权威拍板 |
-//! | adk-runner `plugins` feature / adk-agent `enhanced-plugins` feature | **均不开**——InvocationHooks 直用（无 feature 门控）已覆盖平台需求 | best-practices §7 表格裁定 |
+//! | adk-runner `plugins` feature | **不开**——EnhancedPlugin 管线经 adk-agent `enhanced-plugins` feature 消费（item193 retry-reflect 反思注入挂点，skill 域自身零依赖） | best-practices §7 表格裁定 + item193 采纳批注记 |
 //! | adk-skill `vertex-skill-registry` feature | **不开**——Google Vertex 云绑定只读客户端 | 与平台多租户自托管形态不符 |
 //! | `ContextCoordinator` 三段管线 | **V1 不接**——SkillToolset 已覆盖选择+校验+绑定闭环 | 同构能力，避免双入口 |
 //! | slash commands | **不做**——wire + 前端解析约定，随前端批次 | best-practices §5 明确切割 |

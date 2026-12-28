@@ -1965,6 +1965,10 @@ struct TeamRunnerProvider {
     subagent: Option<Arc<dyn adk_core::SubagentHost>>,
     /// 子代理四工具策略审批门（G2 goal 链）：与 attended 链同一 `GatedTool`（Subagent 域）。
     subagent_policy_gate: Arc<approval::ApprovalGateImpl>,
+    /// 反思注入插件（`[retry_reflect]` 域）：Some 时 runner_for 注册到 enhanced-plugins
+    /// 管线——工具失败改写反思提示（模型自纠重试；拒决感知包装在 agent::retry_reflect）。
+    /// None=不注册（kill switch 默认档）。
+    retry_reflect: Option<agent::RetryReflectPluginHandle>,
 }
 
 #[async_trait::async_trait]
@@ -2052,6 +2056,12 @@ impl goal::RunnerProvider for TeamRunnerProvider {
         if let Some(effort) = thinking_effort {
             builder = builder
                 .before_model_callback(agent::thinking::effort_before_model_callback(effort));
+        }
+        // 反思注入（`[retry_reflect]` 域，goal 链）：enhanced-plugins 管线
+        // after_tool_call 钩子，工具失败改写为反思提示（模型自纠重试）——
+        // attended/goal 两链同口径（attended 在 agent::build_agent 注册）。
+        if let Some(plugin) = &self.retry_reflect {
+            builder = builder.enhanced_plugin(plugin.clone());
         }
         let agent = builder
             // 请求级 FC/FR 配对归一化（best-practices §2.4，与 attended 同款）
@@ -2202,6 +2212,9 @@ pub(crate) async fn assemble_goal_for_serve(
     // stable 一次组装全体 Runner 复用，原工厂同源）
     let goal_base_instruction =
         agent::prompts::compose_instruction(agent::prompts::BASE_INSTRUCTION).await;
+    // 反思注入插件（`[retry_reflect]` 域）：装配期构造一次全工厂复用（计数按
+    // invocation 隔离，单实例服务全部无人值守轮；enabled=false 构造 None 不注册）
+    let retry_reflect = agent::build_retry_reflect_plugin(&cfg.retry_reflect)?;
     let runner_provider: Arc<dyn goal::RunnerProvider> = Arc::new(TeamRunnerProvider {
         resolver: ds.resolver.clone(),
         tools: ds.tools.clone(),
@@ -2215,6 +2228,7 @@ pub(crate) async fn assemble_goal_for_serve(
         approval_hint,
         subagent: subagent_host,
         subagent_policy_gate: ds.approval_gate.clone(),
+        retry_reflect,
     });
     // B4-b 装配接线：goal lifecycle 在手 → board 投递接三态分派（board.enabled
     // 且装配成功才接——hook 缺席 = 纯落板兜底形态，投递路径不受影响；goal 未

@@ -165,3 +165,45 @@ fn storage_s3_credential_and_region_keys_parse() {
     assert_eq!(s.secret_access_key.as_deref(), Some("sk"));
     assert_eq!(s.region.as_deref(), Some("ap-east-1"));
 }
+
+/// `[retry_reflect]` 段（item193 一档采纳）：解析 + 开启态 `max_retries=0` 拒绝
+/// + 关闭态不校验（写段不等于开启，enabled 缺省恒 false）。
+#[test]
+fn retry_reflect_section_parses_and_zero_rejected_when_enabled() {
+    // 开启态合法档：解析落字段且 validate 过
+    let ok = "profile = \"solo\"\n[retry_reflect]\nenabled = true\nmax_retries = 2\n";
+    let dir = std::env::temp_dir().join("cfg-test-retry-reflect-ok.toml");
+    std::fs::write(&dir, ok).ok();
+    let cfg = load(Some(dir.to_str().unwrap_or_default())).unwrap_or_default();
+    assert!(cfg.retry_reflect.enabled, "enabled=true 解析落段");
+    assert_eq!(cfg.retry_reflect.max_retries, 2);
+    assert!(cfg.validate().is_ok());
+
+    // 开启态 0 档：validate 显式拒绝（框架 builder InvalidMaxRetries 的前置收口）
+    let zero = "profile = \"solo\"\n[retry_reflect]\nenabled = true\nmax_retries = 0\n";
+    let dir = std::env::temp_dir().join("cfg-test-retry-reflect-zero.toml");
+    std::fs::write(&dir, zero).ok();
+    let cfg = load(Some(dir.to_str().unwrap_or_default())).unwrap_or_default();
+    let err = cfg
+        .validate()
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(
+        err.contains("max_retries"),
+        "开启态 max_retries=0 必须拒绝：{err}"
+    );
+
+    // 关闭态：enabled 缺省 false，max_retries 任意值不校验（kill switch 默认关）
+    let off = "profile = \"solo\"\n[retry_reflect]\nmax_retries = 5\n";
+    let dir = std::env::temp_dir().join("cfg-test-retry-reflect-off.toml");
+    std::fs::write(&dir, off).ok();
+    let cfg = load(Some(dir.to_str().unwrap_or_default())).unwrap_or_default();
+    assert!(!cfg.retry_reflect.enabled, "enabled 缺省恒关");
+    assert_eq!(cfg.retry_reflect.max_retries, 5);
+    assert!(
+        cfg.validate().is_ok(),
+        "关闭态不校验 max_retries：{:?}",
+        cfg.validate().err()
+    );
+}

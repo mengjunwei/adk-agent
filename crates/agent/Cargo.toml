@@ -35,7 +35,12 @@ async-stream.workspace = true
 board.workspace = true
 adk-core.workspace = true
 adk-eval.workspace = true
-adk-agent.workspace = true
+# enhanced-plugins：after_tool_call 钩子管线（retry-reflect 反思注入挂点；
+# server-core TeamRunnerProvider 同钩子注册经 feature 统一继承本声明）
+adk-agent = { workspace = true, features = ["enhanced-plugins"] }
+# 反思注入插件本体 + 回调 trait（拒决感知包装的 trait impl 面）
+adk-plugin.workspace = true
+adk-retry-reflect.workspace = true
 adk-runner.workspace = true
 adk-session.workspace = true
 adk-server = { workspace = true, optional = true, features = ["background"] }

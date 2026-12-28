@@ -625,6 +625,9 @@ pub struct AppConfig {
     /// hooks 域：默认关闭——enabled=true 时工具调用前后执行管理员配置的命令
     ///（[[hooks.rules]] 审计/护栏脚本）
     pub hooks: HooksSection,
+    /// 工具失败→反思注入域：默认关闭——enabled=true 时生产装配点注册
+    /// retry-reflect 插件（失败工具调用改写为反思提示，模型自纠重试）
+    pub retry_reflect: RetryReflectSection,
 }
 
 /// board 域配置（二期 board P4）：开关语义只控制板工具与消费注入
@@ -780,6 +783,47 @@ impl HooksSection {
     }
 }
 
+/// `[retry_reflect]` 段：工具失败→结构化反思注入（adk-retry-reflect 3.1.0，item193
+/// 一档采纳）。插件挂 adk-agent `enhanced-plugins` 管线 after_tool_call 钩子：工具
+/// 失败结果被改写为反思提示（含错误+原参数+重试指引），模型下一轮自纠重发；成功
+/// 即清计数，预算耗尽放行原错误。kill switch 惯例：false 时两生产装配点
+///（agent build_agent / server-core TeamRunnerProvider）不注册插件，行为与未采纳一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default, rename_all = "lowercase")]
+pub struct RetryReflectSection {
+    /// 总开关：false 时不注册插件（反思注入全零）。
+    pub enabled: bool,
+    /// 同一调用点连续失败的反思注入次数上限（框架默认 3；每次注入模型侧自纠
+    /// 一轮，耗尽后插件放行原错误结果——不无限重试）。拒绝类失败（审批/门控，
+    /// `Forbidden`）永不注入——重复必再拒。
+    pub max_retries: u32,
+}
+
+impl Default for RetryReflectSection {
+    fn default() -> Self {
+        Self {
+            enabled: false, // 未显式开启即禁用（kill switch 默认关，写段不等于开启）
+            max_retries: 3, // 与框架 RetryReflectPluginBuilder 默认对齐
+        }
+    }
+}
+
+impl RetryReflectSection {
+    /// 装配校验：框架 builder 拒绝 `max_retries = 0`（InvalidMaxRetries），开着的
+    /// 段配置 0 是配置死路，启动即拒；关着的段不校验（写段不等于开启）。
+    ///
+    /// # Errors
+    /// `enabled=true` 且 `max_retries == 0` 时 `AppError::Invalid`。
+    pub fn validate(&self) -> AppResult<()> {
+        if self.enabled && self.max_retries == 0 {
+            return Err(AppError::Invalid(
+                "[retry_reflect] max_retries 必须 ≥ 1（框架 builder 拒绝 0 档）".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// 装载分层配置：默认值 → TOML 文件 → `ADK_` 前缀 env 覆盖（`__` 分层）。
 /// `path` 为 `None` 时尝试当前目录 `config.toml`（不存在则仅用默认 + env）。
 pub fn load<'a>(path: impl Into<Option<&'a str>>) -> AppResult<AppConfig> {
@@ -822,6 +866,8 @@ impl AppConfig {
         self.browser.validate()?;
         // hooks 段：event 词表/必填收口
         self.hooks.validate()?;
+        // retry_reflect 段：开启态 max_retries ≥ 1（框架 builder 拒 0）
+        self.retry_reflect.validate()?;
         // ha 段：TTL 下限保护（接管窗口失真防护）
         self.ha.validate()?;
         match self.profile {

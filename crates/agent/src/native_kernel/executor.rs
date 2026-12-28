@@ -569,6 +569,11 @@ impl NativeExecutor {
         // instruction / max_iterations=8 / tool_timeout=60s 与 `service.rs:961-971` 一致（锚定防漂移）。
         let instruction =
             crate::prompts::assemble_base_instruction(self.deps.subagent.get().is_some());
+        // 反思注入插件（`[retry_reflect]` 域）：kill switch 关闭态构造 None（不注册）；
+        // 开启态每次装配缓存 miss 构造新插件实例——计数按 invocation 隔离，实例间
+        // 无共享状态，语义不受多实例影响（构造成本相对 agent 装配可忽略）。
+        let retry_reflect =
+            crate::retry_reflect::build_retry_reflect_plugin(&self.config.retry_reflect)?;
         let agent_ctx = AgentBuildContext {
             app_name: tenant_id.to_string(),
             agent_name: "root".into(),
@@ -584,6 +589,7 @@ impl NativeExecutor {
             durable_runs: None,
             memory: None,
             thinking_effort: spec.thinking_effort,
+            retry_reflect,
         };
         let agent = build_agent(agent_ctx).await?;
         let arc: Arc<dyn adk_core::Agent> = Arc::new(agent);

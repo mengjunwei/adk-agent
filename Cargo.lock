@@ -9,6 +9,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8926400b6e2ae0436aaae58e4707fd61e62cb9a6f24e175b719431d57fcb21b0"
 dependencies = [
  "adk-core",
+ "adk-plugin",
  "adk-skill",
  "adk-telemetry",
  "async-stream",
@@ -188,6 +189,20 @@ checksum = "a0b19f85177e645a83666ea151f1a6e2ae4114e504f9d8b8d48e0563780bd70c"
 dependencies = [
  "adk-core",
  "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "adk-retry-reflect"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc16152fe41fb3d8b9c297be8ecf796fb99cd54f88b8c28062c8e4900496e1d0"
+dependencies = [
+ "adk-core",
+ "adk-plugin",
+ "serde_json",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]
@@ -426,6 +441,8 @@ dependencies = [
  "adk-eval",
  "adk-memory",
  "adk-model",
+ "adk-plugin",
+ "adk-retry-reflect",
  "adk-runner",
  "adk-server",
  "adk-session",

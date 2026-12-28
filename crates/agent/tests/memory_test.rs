@@ -431,6 +431,7 @@ async fn build_runner_mounts_memory_and_defaults_to_none() {
         summarizing_history_compactor: None,
         durable_runs: None,
         memory: Some(memory),
+        retry_reflect: None,
     };
     let inner = agent::build_agent(AgentBuildContext {
         thinking_effort: None,
@@ -447,6 +448,7 @@ async fn build_runner_mounts_memory_and_defaults_to_none() {
         summarizing_history_compactor: None,
         durable_runs: None,
         memory: None,
+        retry_reflect: None,
     })
     .await
     .unwrap_or_else(|e| panic!("build_agent 失败：{e}"));
@@ -479,6 +481,7 @@ async fn build_runner_mounts_memory_and_defaults_to_none() {
         summarizing_history_compactor: None,
         durable_runs: None,
         memory: None,
+        retry_reflect: None,
     };
     let inner2 = agent::build_agent(AgentBuildContext {
         thinking_effort: None,
@@ -495,6 +498,7 @@ async fn build_runner_mounts_memory_and_defaults_to_none() {
         summarizing_history_compactor: None,
         durable_runs: None,
         memory: None,
+        retry_reflect: None,
     })
     .await
     .unwrap_or_else(|e| panic!("build_agent 失败：{e}"));
