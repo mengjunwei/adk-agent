@@ -48,6 +48,11 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     globals: true,
+    // item176 案C 实测负结果（2026-12-28，勿盲切）：pool: 'vmThreads' 全量跑 20 文件
+    // 11 用例红（VM 上下文不注入 Node ReadableStream→SSE 面全红；VM 解析器过不了
+    // pnpm .pnpm 符号链→ChatPage 面 Cannot find module khroma）——提速 50.7s→14.9s
+    // 但过不了全绿；pool: 'forks' + isolate:false 更糟（202 用例红，跨文件状态泄漏）。
+    // 复审条件：vitest 升级修掉 vmThreads 全局注入/解析两短板后单点重验。
     setupFiles: ['./src/test/setup.ts'],
     include: ['src/**/*.{test,spec}.{ts,tsx}'],
     // 性能基准单独文件，见 Task 10；普通 test 不跑 bench
