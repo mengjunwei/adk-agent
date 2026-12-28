@@ -226,3 +226,52 @@ cargo run -p admin-cli -- cluster leave --config config.toml --node <节点3UUID
 `cluster status` 输出成员表状态视图（`initialized` + members 数组：node_id/addr/state/alive/心跳时距）——P5 起成员表即集群状态（无 leader 字段）。存量部署升级：旧节点本地 `raft.db` 直接废弃不迁移（成员以共享 DB 为准）；旧配置 toml 中的 `[cluster] seeds` 段被忽略（chitchat 已退役），可留可删。
 
 部署硬前提（代码注释之外在此登记）：`/internal/*` 内部端点已全部退役（无 ACL 面）；节点间时钟偏差须远小于租约 TTL（NTP/chrony 数秒内）；集群共享存储为 PG + Redis + S3；节点间只需业务端口互通（无 gossip 端口、无 raft RPC 端口）。
+
+## 10. 开发效率基线（item176）：profile 分层 / rust-lld / 迭代纪律 / 并行度墙
+
+2026-12-28 落地（案A/B/C/D，分支 `mengjunwei1/feat-dev-velocity`）。本机口径：AMD 8945HX 16C32T / RAM 32G / **pagefile 仅 7.7G**（多 bot 并行的真实约束），同窗口对照组实测：
+
+### 10.1 已入库配置与实测
+
+| 配置 | 内容 | 实测（同窗口 cargo 默认基线对照） |
+|---|---|---|
+| 根 Cargo.toml `[profile.dev]` | `debug = 1`（line tables only）+ `split-debuginfo = "packed"`（工作区面）；`[profile.dev.package."*"]` `debug = false`（依赖面） | target 磁盘 16G→**5.3G（-67%）**；冷构建 141s→**107s（-24%）**；test 编译默认 -j32 从 rustc-LLVM OOM 变 **EXIT=0（94s）** |
+| `.cargo/config.toml` | Windows MSVC 链接器 = `rust-lld`（rustup 工具链自带，零安装） | edit→`build -p server` 12.6s→**5.6s**；edit→`build --workspace`（全量 run-ready，含桌面/管理端重链）29s→**10s**；全仓兼容（含 tauri/aws-lc-sys）冷构建 EXIT=0。回退=删本文件（target 整目录失效重编一次） |
+| 与镜像的一处实测偏差 | 镜像依赖面另有 `opt-level = 1`；本仓实测其 LLVM 代码生成 **+38~45s 冷构建**（141→142~146s，抵消全部 debuginfo 收益且与数值目标互斥），故不加——dev 依赖保持 opt0（与既有开发运行态一致）。需要 dev 运行更快时改回一行即可（代价见 Cargo.toml 注释） | 冷构建 146s→**107s** |
+
+调试口径变化：dev 面调试器**无变量值**（行号/回栈保留）；需全量变量时临时 `CARGO_PROFILE_DEV_DEBUG=2` 重编（env 覆盖，零改仓）。
+
+### 10.2 迭代 loop 单一模式纪律（D3 根因与规避）
+
+`-p <crate>` 用包级 feature 解析、`--workspace` 用全 workspace feature 统一化——**两套互不相通的编译单元空间**，首次交替 = 依赖子树按另一套 feature 变体近全量重编（实测且与 profile 无关：`build -p server` 首触 **76s/204 单元** ≈ 冷构建 55%；`check -p http-api` 首触 **38s/160 单元**；`cargo tree -e features` 两视角溯源树可证结构差异）。cargo 无配置可消除（feature 解析语义面，1.100 无 unification 开关）。
+
+**纪律：开发 loop 全程固定一种模式，勿交替**——
+
+- 快反馈：`cargo check --workspace`（改 util 等底层也是稳态 4~6s）；
+- 要跑起来：`cargo build -p server`；
+- 全量 run-ready（含桌面壳/管理端重链）才 `cargo build --workspace`。
+
+新检出/清缓存后首触任一 `-p` 必然一次性 churn，属已知税，勿误判为代码回归。
+
+### 10.3 并行度墙（D1/D2）：test/clippy 门固定 `-j 8`，禁用 `-j16`
+
+- 本机 pagefile 仅 7.7G：基线（全量 debuginfo）`cargo test --workspace` 编译默认 -j32 = **rustc-LLVM OOM**；**-j16 = os error 1455（页面文件溢出）且腐蚀缓存**（见 10.4）。
+- profile 分层落地后**默认 -j 已可跑**（复测 94s EXIT=0）；**门禁仍固定 `-j 8`**——多 bot 满载窗口的稳态口径（另一 bot 编译叠加时余量仍在）。门禁脚本 -j6→-j8 由 DevOps 同步修改。
+- cargo 无 profile 级 `jobs` 键（cargo 1.100.1 实证：`[profile.test] jobs` 报 unused manifest key 静默忽略）；`[build] jobs` 是全局开关会拖慢全部构建，**不进 config**，门面固定在文档/命令行层。
+- 全量 test 执行面（编译缓存后）@-j8 实测 ~10.5 分钟，230 套件全绿。
+
+### 10.4 E0786 毒缓存处置（D2 后遗排障）
+
+test/clippy 编译半路 1455/OOM 失败后，缓存可能留毒：重跑报 **`E0786 invalid metadata`**（极易误判为代码回归）。处置：`cargo clean -p <报错 crate 列表>` 后降并行度重跑（实测实例：axum/bus/http_api/moka/sea_orm 五 crate 计 5.5G）。**见到 1455 先按毒缓存处理，不要先怀疑代码。**
+
+### 10.5 前端测试池实测负结果（案C 收尾，2026-12-28）
+
+vitest 5.1.2 / node 26 全量实测（80 文件 / 1060 用例）：
+
+| 池形态 | 耗时 | 结果 | 结论 |
+|---|---|---|---|
+| `forks`（默认，现网） | 50.7s | **全绿** | 维持现状 |
+| `vmThreads` | 14.9s（-71%） | **20 文件 / 11 用例红** | 两类结构性失败：① VM 上下文不注入 Node 的 `ReadableStream`——`src/api/client.test.ts` SSE 面全红；② VM 模块解析过不了 pnpm `.pnpm` 符号链/exports——ChatPage 面 `Cannot find module khroma` |
+| `forks` + `isolate: false` | 14.5s | **202 用例红** | 跨文件全局状态泄漏实锤（与调研保留意见一致） |
+
+结论：调研案C 的「jsdom 29% 面收益」在本套件上不可达（两种实现形态都过不了全绿硬约束），收益维持零。复审条件：vitest 升级修复 vmThreads 的全局注入与符号链解析短板后，单点重验 `pool: 'vmThreads'`（警示注释已留在 `vite.config.ts` test 块）。

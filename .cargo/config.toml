@@ -1,0 +1,9 @@
+# =============================================================================
+# Cargo 工具链配置（item176 案B；对齐 adk-rust-mirror Windows 侧同款）
+# =============================================================================
+# rust-lld 随 rustup 工具链自带（stable-x86_64-pc-windows-msvc），零安装。
+# 全仓兼容（含 tauri 桌面壳与 aws-lc-sys C 工具链）已实测 EXIT=0
+# （item176 调研 V2/V3 变体 + 落地复测，见 docs/local-dev-deploy.md §10）。
+# 回退方式：删除本文件即回默认 MSVC link.exe（target 目录会整目录失效重编）。
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
