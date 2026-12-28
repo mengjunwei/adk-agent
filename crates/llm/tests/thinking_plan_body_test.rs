@@ -140,7 +140,7 @@ fn resolved_with_thinking(
         } else {
             llm::ThinkingCapability::Disabled
         },
-        vision: false,
+        vision: llm::VisionCapability::Disabled,
         max_output: 8192,
     }
 }

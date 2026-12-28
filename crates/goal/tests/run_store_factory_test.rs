@@ -161,6 +161,7 @@ fn make_ctx(
 ) -> agent::AgentBuildContext {
     agent::AgentBuildContext {
         thinking_effort: None,
+        vision: true,
         app_name: "factory-app".into(),
         agent_name: "root".into(),
         instruction: "你是助手".into(),

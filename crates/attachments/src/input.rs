@@ -56,6 +56,14 @@ pub struct AttachmentNormalizer {
     cfg: NormalizeConfig,
 }
 
+/// 图片内联硬上限（单一事实源 = adk-core `MAX_INLINE_DATA_SIZE` 10MB）：入库面
+/// 允许 20MB，归一化面在**两条路径**（image feature 开/关）统一执行本硬限——
+/// item 186 期A D2 堵口：此前 struct literal 直构 InlineData 绕过 adk-core 安全
+/// 构造器校验，>10MB 图直通 provider 413/400 且错误归因困难。此处显式预检 +
+/// 拒绝文案给出唯一可行动作（换更小图片），构造发生在预检之后（安全构造器
+/// `Part::inline_data` 的 panic 分支由此不可达）。
+const MAX_INLINE_PART_BYTES: usize = adk_core::MAX_INLINE_DATA_SIZE;
+
 impl AttachmentNormalizer {
     pub fn new(cfg: NormalizeConfig) -> Self {
         Self { cfg }
@@ -75,12 +83,8 @@ impl AttachmentNormalizer {
             }
             return Ok(vec![Part::Text { text: body }]);
         }
-        Ok(vec![Part::InlineData {
-            mime_type: mime,
-            data: input.bytes.clone(),
-            uri: None,
-            annotations: None,
-        }])
+        // 二进制直通路径同样走 10MB 硬限预检（D2：feature 关路径此前零检查）。
+        Self::inline_part_checked(mime, input.bytes.clone()).map(|p| vec![p])
     }
 
     /// 归一化全部附件并包成 user turn 的 Content。
@@ -95,30 +99,68 @@ impl AttachmentNormalizer {
         })
     }
 
+    /// InlineData 构造唯一入口（预检 10MB 内联硬限——此后 struct literal 构造的
+    /// `data ≤ MAX_INLINE_PART_BYTES`，adk-core 安全构造器的越限分支不可达）。
+    fn inline_part_checked(mime_type: String, data: Vec<u8>) -> AppResult<Part> {
+        if data.len() > MAX_INLINE_PART_BYTES {
+            return Err(util::AppError::Invalid(format!(
+                "图片超过本地内联上限（{}MB）：请压缩后重新上传",
+                MAX_INLINE_PART_BYTES / (1024 * 1024)
+            )));
+        }
+        Ok(Part::InlineData {
+            mime_type,
+            data,
+            uri: None,
+            annotations: None,
+        })
+    }
+
     #[cfg(feature = "image")]
     fn image_part(&self, input: &AttachmentInput) -> AppResult<Part> {
+        use image::ImageDecoder as _;
         use image::ImageFormat;
         use image::Limits;
         use image::imageops::FilterType;
         use std::io::Cursor;
         use util::AppError;
 
-        // 解码前先卡业务上限：避免超大输入走完 解码+resize+重编码 全程才被拒
-        // （解压炸弹在 decode 阶段峰值最高）；同时显式收紧解码器资源限额
-        //（image 0.25 的 `limits` 是 &mut self setter，先构造 reader 再设置）。
-        if input.bytes.len() > self.cfg.max_image_bytes {
-            return Err(AppError::Invalid("图片超过大小上限".into()));
+        // 入库 20MB / 归一化 4MB 业务值 / adk-core 10MB 内联硬限三口径的期A 归一：
+        // 预检只卡 10MB 硬限（>4MB 图入库允许、归一化降采样兜底——item 186 期A2
+        // 定稿）；解码资源限额独立收紧（防解压炸弹在 decode 阶段峰值放大）。
+        if input.bytes.len() > MAX_INLINE_PART_BYTES {
+            return Err(util::AppError::Invalid(format!(
+                "图片超过本地内联上限（{}MB）：请压缩后重新上传",
+                MAX_INLINE_PART_BYTES / (1024 * 1024)
+            )));
         }
+        let source_format = image::guess_format(&input.bytes)
+            .map_err(|e| AppError::Invalid(format!("图片格式识别失败：{e}")))?;
+        // EXIF orientation（feature 转正新增）：竖拍照片方向错乱根治——orientation
+        // 从解码器 EXIF chunk 读取，随后 apply_orientation 应用到像素（image crate
+        // 不自动应用）。读取向独立轻量解析（不做整图解码）；读取失败保守回退
+        // NoTransforms（方向未知按原始像素，decode 失败仍会在下方拒绝）。
+        let orientation = image::ImageReader::new(Cursor::new(&input.bytes))
+            .with_guessed_format()
+            .map_err(|e| AppError::Invalid(format!("图片格式识别失败：{e}")))?
+            .into_decoder()
+            .and_then(|mut d| d.orientation())
+            .unwrap_or(image::metadata::Orientation::NoTransforms);
         let mut reader = image::ImageReader::new(Cursor::new(&input.bytes))
             .with_guessed_format()
             .map_err(|e| AppError::Invalid(format!("图片格式识别失败：{e}")))?;
         let mut limits = Limits::default();
-        // 解码分配上限收紧到业务上限的 8 倍（像素展开余量），防解压炸弹放大
-        limits.max_alloc = Some(self.cfg.max_image_bytes.saturating_mul(8) as u64);
+        // 解码分配上限 = 业务字节上限 × 32（≈128MB 像素面，约 16MP×4B）+ 单边
+        // 8192 硬帽：防解压炸弹（1MB PNG 声明成 30000×30000）在 decode 峰值撑爆
+        // 内存；正常手机照片（≤8K 边）全部可解。
+        limits.max_alloc = Some(self.cfg.max_image_bytes.saturating_mul(32) as u64);
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
         reader.limits(limits);
-        let img = reader
+        let mut img = reader
             .decode()
             .map_err(|e| AppError::Invalid(format!("图片解码失败：{e}")))?;
+        img.apply_orientation(orientation);
         let (w, h) = (img.width(), img.height());
         let side = self.cfg.max_image_side;
         let img = if w.max(h) > side {
@@ -126,31 +168,31 @@ impl AttachmentNormalizer {
         } else {
             img
         };
-        let mut buf = Cursor::new(Vec::new());
-        // 统一 PNG 编码（保留 alpha；JPEG 有损规整留 L3 策略）
-        img.to_rgba8()
-            .write_to(&mut buf, ImageFormat::Png)
-            .map_err(|e| AppError::Invalid(format!("图片编码失败：{e}")))?;
-        let data = buf.into_inner();
-        if data.len() > self.cfg.max_image_bytes {
-            return Err(AppError::Invalid("图片超限".into()));
-        }
-        Ok(Part::InlineData {
-            mime_type: "image/png".into(),
-            data,
-            uri: None,
-            annotations: None,
-        })
+        // 重编码格式按来源规整（镜像同款取舍，item 186 期A2）：JPEG 来源 → JPEG
+        // 重编码（quality 85 保体积——1568 边 JPEG 约 200-500KB，PNG 重编码可达
+        // 数 MB）；其余（PNG/GIF/WebP）→ PNG 保 alpha 统一形态。GIF 动帧取首帧
+        //（image crate decode 静默取首帧，模型视觉无需动图）。
+        let (mime, data) = if source_format == ImageFormat::Jpeg {
+            let mut buf = Cursor::new(Vec::new());
+            let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 85);
+            img.write_with_encoder(enc)
+                .map_err(|e| AppError::Invalid(format!("图片编码失败：{e}")))?;
+            ("image/jpeg".to_string(), buf.into_inner())
+        } else {
+            let mut buf = Cursor::new(Vec::new());
+            img.to_rgba8()
+                .write_to(&mut buf, ImageFormat::Png)
+                .map_err(|e| AppError::Invalid(format!("图片编码失败：{e}")))?;
+            ("image/png".to_string(), buf.into_inner())
+        };
+        Self::inline_part_checked(mime, data)
     }
 
     #[cfg(not(feature = "image"))]
     fn image_part(&self, input: &AttachmentInput) -> AppResult<Part> {
-        Ok(Part::InlineData {
-            mime_type: input.mime_type.to_lowercase(),
-            data: input.bytes.clone(),
-            uri: None,
-            annotations: None,
-        })
+        // 原始直通路径（image feature 关）：仅保留 10MB 内联硬限预检（D2）——
+        // 降采样/EXIF/格式规整随 feature 转正（server-core attachments 面默认开启）。
+        Self::inline_part_checked(input.mime_type.to_lowercase(), input.bytes.clone())
     }
 
     async fn extract_text(&self, input: &AttachmentInput, mime: &str) -> AppResult<Option<String>> {

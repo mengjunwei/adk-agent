@@ -31,7 +31,7 @@ fn m3_provider_digest_hex_no_plaintext_and_turn_persisted_invocation_rule() {
         api_key: "sk-super-secret-plaintext-key-xyz".into(),
         context_window: 128_000,
         thinking: llm::ThinkingCapability::Enabled,
-        vision: false,
+        vision: llm::VisionCapability::Disabled,
         max_output: 4096,
     };
     let d1 = provider_config_digest(&base);
@@ -49,6 +49,14 @@ fn m3_provider_digest_hex_no_plaintext_and_turn_persisted_invocation_rule() {
         d1,
         provider_config_digest(&base3),
         "换 base_url digest 必变"
+    );
+    // 期A：vision 位进摘要——建档补标 vision 必换缓存 key（防线/工具门随位变化）
+    let mut base4 = base.clone();
+    base4.vision = llm::VisionCapability::Enabled;
+    assert_ne!(
+        d1,
+        provider_config_digest(&base4),
+        "换 vision 位 digest 必变"
     );
 
     // user_turn_persisted 新判据：不依赖跨节点时钟，不被其他 steer user 行掩盖。
@@ -118,6 +126,7 @@ impl NativeModelProvider for SwitchProvider {
             model_id: Uuid::nil(),
             context_window: 128_000,
             thinking_effort: None,
+            vision: false,
             provider_digest: d,
         })
     }
@@ -505,7 +514,7 @@ async fn m4_steer_returned_automatically_enqueued_as_next_normal_user_message() 
     assert!(saw_delta, "应在流活跃窗口收到增量帧");
     let payload = "RETURNED-STEER-AS-NEXT-MSG-88";
     let steer_id = control_b
-        .steer(tenant, owner, session, payload.to_string())
+        .steer(tenant, owner, session, payload.to_string(), Vec::new())
         .await
         .unwrap_or_else(|e| panic!("steer: {e}"));
 

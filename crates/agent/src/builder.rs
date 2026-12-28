@@ -46,6 +46,12 @@ pub struct AgentBuildContext {
     /// before_model_callback 写入 `GenerateContentConfig.effort`（typed 字段）；
     /// None=不改写请求 config（provider 客户端默认）。
     pub thinking_effort: Option<adk_core::Effort>,
+    /// 视觉能力（item 186 期A 防线）：false 时挂 before_model_callback 视觉防线——
+    /// 请求 contents 携带图片 InlineData（入口门后 steer/工具生成的漏网图）→ Skip
+    /// 短路模型调用并回明确指引文案（镜像 ImagePrivacyGuardrail before_model_callback
+    /// 同挂点形态）。true/缺省不挂（视觉模型零改写）。零本地推理约束（owner
+    /// 2026-12-28）：本防线只判「建档是否声明吃图」，视觉生成/推理恒走远程 provider。
+    pub vision: bool,
 }
 
 impl AgentBuildContext {
@@ -102,6 +108,15 @@ pub async fn build_agent(ctx: AgentBuildContext) -> AppResult<LlmAgent> {
     if let Some(effort) = ctx.thinking_effort {
         builder =
             builder.before_model_callback(crate::thinking::effort_before_model_callback(effort));
+    }
+    // 视觉防线（item 186 期A，与 effort callback 并排）：非视觉模型的请求 contents
+    // 出现图片 InlineData（steer 多模态/工具结果注入的漏网图——入口门只看本次 run
+    // 的附件）→ Skip 短路模型调用（零 provider 流量），以指引文案收口本回合。历史
+    // 重建回灌的旧图同样命中——保守语义（该会话在非视觉模型下不可继续带图历史，
+    // 文案指路换模型），防止神秘 400 直达用户。
+    if !ctx.vision {
+        builder =
+            builder.before_model_callback(crate::vision::vision_defense_before_model_callback());
     }
     let builder = builder
         // 请求级 FC/FR 配对归一化（best-practices §2.4）：历史裁剪/压缩残留的孤儿对

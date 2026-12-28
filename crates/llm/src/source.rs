@@ -64,6 +64,45 @@ impl ThinkingCapability {
     }
 }
 
+/// DB `capabilities.vision` 三态（item 186 期A：与 [`ThinkingCapability`] 完全同构——
+/// item 110「缺键不再静默为 false」教训复制到 vision 位）：
+/// - `Enabled` / `Disabled`：建档显式标记（唯一可下发/放行的判定输入是 `Enabled`）；
+/// - `Unknown`：capabilities 列缺失或无 `vision` 键（建档未标记）。保守语义与
+///   `Disabled` 相同（带图 run 入口硬拒 + 防线拒绝），但解析面显式区分：`DbModelSource::binding`
+///   对 Unknown 打 warn 记录，「建档明确不可视觉」与「建档没标」可区分，便于建档侧补标记。
+///
+/// 设计原则（item186 §5.4）：声明了才启用；未声明 = 保守不可。零本地推理约束
+///（owner 2026-12-28）：视觉能力只走远程 provider（OpenAICompatible data URI /
+/// Anthropic base64 图块通道），本位只是「该模型建档是否声明吃图」，与推理位置无关。
+///
+/// wire 零改动纪律：`wire::dto::ModelCapabilities.vision` 仍为 bool（UI 展示面
+/// 暂无法表达 unknown），本三态只落内部解析/判定链。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisionCapability {
+    /// 建档显式标记 true：唯一允许携带图片 part 的输入。
+    Enabled,
+    /// 建档显式标记 false：明确不吃图。
+    Disabled,
+    /// 缺键（capabilities 缺失/无 vision 键）：建档未标记，保守按不可视觉。
+    Unknown,
+}
+
+impl VisionCapability {
+    /// `llm_models.capabilities` JSON → 三态（读键与运行时判定同源）。
+    pub fn from_caps_json(caps: Option<&serde_json::Value>) -> Self {
+        match caps.and_then(|c| c.get("vision")).and_then(|v| v.as_bool()) {
+            Some(true) => Self::Enabled,
+            Some(false) => Self::Disabled,
+            None => Self::Unknown,
+        }
+    }
+
+    /// 保守布尔投影（运行时门控判定）：仅显式 `Enabled` 放行图片。
+    pub fn conservative_bool(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+}
+
 /// 一次 turn 内 provider 构造与窗口治理所需的全部绑定信息。
 #[derive(Debug, Clone)]
 pub struct ResolvedModel {
@@ -77,7 +116,10 @@ pub struct ResolvedModel {
     /// thinking 能力三态（item 110 低项 2）：缺键 = `Unknown`（保守不可下发 + 解析面
     /// warn 显式记录），不再静默折叠为 false。
     pub thinking: ThinkingCapability,
-    pub vision: bool,
+    /// vision 能力三态（item 186 期A）：缺键 = `Unknown`（保守不可视觉 + 解析面
+    /// warn），与 thinking 位同构。消费面：带图 run 入口硬拒 + before_model_callback
+    /// 防线 + 视觉依赖工具注册门（仅 `Enabled` 放行）。
+    pub vision: VisionCapability,
     pub max_output: u32,
 }
 

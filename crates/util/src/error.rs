@@ -79,6 +79,10 @@ pub enum AppError {
     Invalid(String),
     /// 模型不可用（解析不到可执行模型 / provider 构造失败）——业务子段 4301
     /// MODEL_UNAVAILABLE（L0 扩点：契约审查 I4-1 定稿，run 启动前的模型解析失败归此）。
+    /// item 186 期A 增补归属：**模型能力不匹配的带图 run 入口硬拒**（非视觉模型
+    /// 加图片附件的组合）同样归此变体——定夺依据：拒绝原因是「模型能力不匹配」
+    /// 而非参数格式错误（附件本身合法），与绑定供应商悬挂/停用同类（模型域能力
+    /// 解析失败，QA-DEF-P2-14 归位口径）；不走 1001 参数段。
     #[error("模型不可用：{0}")]
     ModelUnavailable(String),
     /// 会话无活跃 run（steer/cancel 落空）——业务子段 4101 RUN_NOT_ACTIVE
