@@ -122,6 +122,16 @@ pub async fn build_agent(ctx: AgentBuildContext) -> AppResult<LlmAgent> {
                 Ok(adk_core::callbacks::BeforeModelResult::Continue(request))
             })
         }))
+        // 工具失败真因回灌模型面（item178 三连败①的可见性腿）：框架默认只给
+        // `tool 'x' failed: <category> (<code>)` 空壳——模型全程盲飞（不知道为何
+        // 失败就重选/盲重试，浪费轮次），retry_reflect 反思注入拿到的也是同一
+        // 脱敏 payload，反思无从谈起。开启后非拒绝类错误消息直达模型
+        //（tool_error_response expose 臂；拒绝类本就附带 reason（500 字截断）、
+        // invalid_arguments 本就透传——两者不受此开关影响；expose 臂消息无框架
+        // 截断，长度由我方工具错误消息自限——webfetch 文案+URL ≤2K、shell/MCP
+        // 上游错误自有边界）。goal 链同口径在 server-core
+        // TeamRunnerProvider::runner_for。
+        .expose_tool_error_messages(true)
         // 审批拒绝原因回灌模型（①-D1 拒绝侧：operator note / 规则 reason 不被脱敏成纯错误码）
         .on_tool_error(crate::hooks::approval_tool_error_callback());
     builder
@@ -138,8 +148,16 @@ pub async fn build_runner(
     // 证据：adk-runner/src/builder.rs:60-657（typestate builder）、runner.rs:458-562（RunnerConfig 字段）
     // RunConfig.invocation_hooks：PlatformHooks 全租户兜底（模型失败体面终答 / 工具失败
     // 回填），其余字段取框架默认（adk-core context.rs:1948 RunConfig::default）。
+    // record_payloads=true（item178 三连败①的日志可见性腿）：框架默认 false 把
+    // tool_error 警报的 message 打成 "[omitted: set RunConfig::record_payloads ...]"
+    // 占位——生产 server.log 只见 tool.web_fetch.failed unavailable，真因不可见
+    // （实录 07:45:45Z）。开启后错误消息随 warn 日志透出（2048B 截断护栏），
+    // 载荷 JSON 只进 debug 级 tool_result 日志且同样截断——生产 info 级不落，
+    // 与 span 内容面（adk_telemetry capture_content 独立开关）互不影响。
+    // 四生产构造点同口径：native_kernel/executor.rs:661/994、server-core goal runner_for。
     let run_config = adk_core::RunConfig {
         invocation_hooks: vec![Arc::new(crate::hooks::PlatformHooks::new())],
+        record_payloads: true,
         ..adk_core::RunConfig::default()
     };
     let mut b = Runner::builder()

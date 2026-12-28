@@ -658,7 +658,12 @@ impl NativeExecutor {
             None => None,
         };
         // 不装 PlatformHooks.on_model_error（hooks.rs:95-108 会把非重试 400 改成假 Completed）。
-        let base_rc = adk_core::RunConfig::default();
+        // record_payloads=true（item178）：工具错误 message 随 warn 日志透出（默认 false
+        // 打占位符——生产排障只见错误码不可见真因）；与 builder::build_runner 同口径。
+        let base_rc = adk_core::RunConfig {
+            record_payloads: true,
+            ..adk_core::RunConfig::default()
+        };
         let mut b = adk_runner::Runner::builder()
             .app_name(tenant_id.to_string())
             .agent(agent)
@@ -998,6 +1003,9 @@ impl NativeExecutor {
             durable_run_id: Some(record.run_id.clone()),
             deny_on_confirmation_timeout: false,
             tool_confirmation_handler: None,
+            // record_payloads=true（item178）：本轮 tool_error warn 日志带真实
+            // message（默认 false 只打占位符）；与 builder::build_runner 同口径。
+            record_payloads: true,
             invocation_hooks: vec![Arc::new(AttemptFenceHook {
                 fence: fence.clone(),
             })],

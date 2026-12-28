@@ -8,7 +8,7 @@
 //! 按全功能装配口径带 sandbox。
 use std::sync::Arc;
 
-use sea_orm::ActiveModelTrait;
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter};
 use server_core::web_fetch::WebFetchBridge;
 use tools::builtin::WebFetcher;
 use util::{AppError, AppResult};
@@ -33,7 +33,19 @@ fn seed_panic<T>(r: Result<T, sea_orm::DbErr>) -> T {
 }
 
 /// 种库夹具：迁移 + 租户 + 可解析的默认模型行（模型本体由 test-support mock 承担）。
-async fn seeded_db() -> AppResult<(db_core::Database, uuid::Uuid)> {
+/// `with_tenant_default=false` 变体（item178 会话锚回归锁）：模型行存在但不设
+/// 租户默认锚——收尾小模型只能走会话自绑路径。返回四元组携带播种上下文
+///（provider/model/team/owner）供会话行播种复用。
+async fn seeded_db_opts(
+    with_tenant_default: bool,
+) -> AppResult<(
+    db_core::Database,
+    uuid::Uuid,
+    uuid::Uuid,
+    uuid::Uuid,
+    uuid::Uuid,
+    uuid::Uuid,
+)> {
     let db = db_core::Database::test_sqlite()
         .await
         .map_err(|e| AppError::Internal(format!("SQLite 夹具失败：{e}")))?;
@@ -121,12 +133,88 @@ async fn seeded_db() -> AppResult<(db_core::Database, uuid::Uuid)> {
                 "vision": false,
                 "max_output": 4096u64,
             }))),
-            default_chat_model_id: sea_orm::Set(Some(model_id)),
+            default_chat_model_id: sea_orm::Set(if with_tenant_default {
+                Some(model_id)
+            } else {
+                None
+            }),
         }
         .insert(db.conn())
         .await,
     );
+    Ok((db, tenant, provider_id, model_id, team, owner))
+}
+
+/// `seeded_db` 惯用形态：带租户默认模型锚的夹具。
+async fn seeded_db() -> AppResult<(db_core::Database, uuid::Uuid)> {
+    let (db, tenant, ..) = seeded_db_opts(true).await?;
     Ok((db, tenant))
+}
+
+/// 会话行播种（sessions.project_id 必选语义 → 查或建默认项目父行；settings 带
+/// providerId+modelId 绑定——llm tests/db_source_binding_test.rs seed_session 同款）。
+async fn seed_session_row(
+    db: &db_core::Database,
+    tenant: uuid::Uuid,
+    owner: uuid::Uuid,
+    team: uuid::Uuid,
+    provider: uuid::Uuid,
+    model: uuid::Uuid,
+) -> AppResult<uuid::Uuid> {
+    let existing = db_entities::projects::Entity::find()
+        .filter(db_entities::projects::Column::TeamId.eq(team))
+        .filter(db_entities::projects::Column::Name.eq("默认项目"))
+        .one(db.conn())
+        .await
+        .map_err(|e| AppError::Internal(format!("查默认项目失败：{e}")))?;
+    let project = match existing {
+        Some(p) => p.id,
+        None => {
+            let pid = uuid::Uuid::now_v7();
+            seed_panic(
+                db_entities::projects::ActiveModel {
+                    id: sea_orm::Set(pid),
+                    tenant_id: sea_orm::Set(tenant),
+                    team_id: sea_orm::Set(team),
+                    name: sea_orm::Set("默认项目".into()),
+                    description: sea_orm::Set(None),
+                    created_by: sea_orm::Set(owner),
+                    created_at: sea_orm::Set(chrono::Utc::now()),
+                    updated_at: sea_orm::Set(chrono::Utc::now()),
+                }
+                .insert(db.conn())
+                .await,
+            );
+            pid
+        }
+    };
+    let sid = uuid::Uuid::now_v7();
+    seed_panic(
+        db_entities::sessions::ActiveModel {
+            id: sea_orm::Set(sid),
+            tenant_id: sea_orm::Set(tenant),
+            owner_user_id: sea_orm::Set(owner),
+            team_id: sea_orm::Set(team),
+            visibility: sea_orm::Set(db_entities::sessions::VISIBILITY_PRIVATE),
+            project_id: sea_orm::Set(project),
+            provider_id: sea_orm::Set(provider),
+            title: sea_orm::Set(Some("webfetch-会话锚探针".into())),
+            model_id: sea_orm::Set(Some(model)),
+            settings: sea_orm::Set(Some(serde_json::json!({
+                "providerId": provider.to_string(),
+                "modelId": model.to_string(),
+            }))),
+            source: sea_orm::Set(1),
+            fork_session_id: sea_orm::Set(None),
+            fork_ordinal: sea_orm::Set(None),
+            last_active_at: sea_orm::Set(chrono::Utc::now()),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+            updated_at: sea_orm::Set(chrono::Utc::now()),
+        }
+        .insert(db.conn())
+        .await,
+    );
+    Ok(sid)
 }
 
 fn probe_resolver(db: db_core::Database) -> Arc<llm::ModelResolver> {
@@ -161,6 +249,7 @@ async fn real_fetch_open_meteo() -> AppResult<()> {
     let out = bridge
         .fetch(
             &tenant.to_string(),
+            &uuid::Uuid::now_v7().to_string(),
             "http://api.open-meteo.com/v1/forecast?latitude=39.9&longitude=116.4&current=temperature_2m",
             "当前气温是多少？",
         )
@@ -178,6 +267,7 @@ async fn real_fetch_open_meteo() -> AppResult<()> {
     let again = bridge
         .fetch(
             &tenant.to_string(),
+            &uuid::Uuid::now_v7().to_string(),
             "http://api.open-meteo.com/v1/forecast?latitude=39.9&longitude=116.4&current=temperature_2m",
             "再答一次",
         )
@@ -198,7 +288,15 @@ async fn real_fetch_private_ip_rejected() -> AppResult<()> {
         "http://169.254.169.254/latest/meta-data/",
         "http://192.168.3.172/admin",
     ] {
-        let Err(err) = bridge.fetch(&tenant.to_string(), url, "p").await else {
+        let Err(err) = bridge
+            .fetch(
+                &tenant.to_string(),
+                &uuid::Uuid::now_v7().to_string(),
+                url,
+                "p",
+            )
+            .await
+        else {
             panic!("{url} 必须被 SSRF 门拦截");
         };
         tracing::info!(url, error = %err, "私网出站拦截");
@@ -226,6 +324,7 @@ async fn real_fetch_baidu_html_extraction() -> AppResult<()> {
     let out = bridge
         .fetch(
             &tenant.to_string(),
+            &uuid::Uuid::now_v7().to_string(),
             "https://www.baidu.com/",
             "页面标题是什么？",
         )
@@ -248,5 +347,144 @@ async fn real_fetch_baidu_html_extraction() -> AppResult<()> {
         "页面标题文本必须进入小模型 prompt（UA 反爬回归锁），实际 prompt 前 300 字：{}",
         &prompt_text[..prompt_text.len().min(300)]
     );
+    Ok(())
+}
+
+/// 生产三连败①真链复现（item178）：zh.wikipedia.org 全真抓取（normalize → DNS
+/// 门 → rustls 握手 → HTML→markdown 管线），小模型段 mock 应答。生产实录
+/// 07:45:45Z 的 tool.web_fetch.failed 因 record_payloads=false 只见占位符——
+/// 本用例直调桥抓底层全链：网络段若失败，Err 消息携带 webfetch_* 码 + reqwest
+/// 底层错误原文（可见性合同，见 real_fetch_error_chain_visibility）。
+/// 探针基线：宿主直连该站 200/~3s（诊断期实测），60s 超时/浏览器 UA 均充裕。
+#[tokio::test]
+#[ignore = "真机流程：触真实外网，手动 --ignored 运行"]
+async fn real_fetch_zh_wikipedia_full_chain() -> AppResult<()> {
+    let mock = Arc::new(llm::test_support::MockLlm::new(
+        "webfetch-probe",
+        vec![vec![adk_core::LlmResponse {
+            content: Some(adk_core::Content::new("model").with_text("维基百科首页")),
+            finish_reason: Some(adk_core::FinishReason::Stop),
+            ..adk_core::LlmResponse::default()
+        }]],
+    ));
+    llm::test_support::install_default(mock.clone());
+    let (db, tenant) = seeded_db().await?;
+    let bridge = WebFetchBridge::new(probe_resolver(db))?;
+    let out = bridge
+        .fetch(
+            &tenant.to_string(),
+            &uuid::Uuid::now_v7().to_string(),
+            "https://zh.wikipedia.org/wiki/Wikipedia:首页",
+            "这个页面的主题是什么？",
+        )
+        .await?;
+    tracing::info!(
+        status = out.status,
+        final_url = %out.final_url,
+        truncated = out.truncated,
+        result_head = %trunc_for_log(&out.result),
+        "zh.wikipedia.org 真链抓取成功"
+    );
+    assert_eq!(out.status, 200, "zh.wikipedia.org 公网可达");
+    assert_eq!(out.result, "维基百科首页", "mock 应答透传");
+    // 真页面文本必须流进小模型 prompt（网络段+转换管线全真验证；维基百科首页
+    // 自由百科全文必含"维基百科"字样）
+    let prompt_text: String = mock
+        .recorded()
+        .iter()
+        .flat_map(|req| req.contents.iter())
+        .flat_map(|c| c.parts.iter())
+        .map(|p| match p {
+            adk_core::Part::Text { text } => text.as_str(),
+            _ => "",
+        })
+        .collect();
+    assert!(
+        prompt_text.contains("维基百科"),
+        "zh.wikipedia.org 正文必须进入小模型 prompt，实际 prompt 前 300 字：{}",
+        &prompt_text[..prompt_text.len().min(300)]
+    );
+    Ok(())
+}
+
+/// 底层错误链可见性合同（item178 可见性腿的桥层断言）：DNS 死域必须 Err，且
+/// 错误消息点名主机 + 带码段 + 带底层原因。两条环境路径都合法（探针基线：
+/// 部署宿主走 TUN 透明代理 Fake-IP 解析，一切域名都有假应答）：
+/// - 正常解析器：NXDOMAIN → 门检 fail-closed（webfetch_egress_blocked + 解析失败文案）；
+/// - Fake-IP 宿主：门检放行、假地址连接失败（webfetch_fetch_failed + reqwest
+///   全链原因——桥层 error_chain 逐层渲染 source）。
+#[tokio::test]
+#[ignore = "真机流程：DNS 解析触真实解析器，归本文件统一 --ignored 手动跑"]
+async fn real_fetch_error_chain_visibility() -> AppResult<()> {
+    let (db, tenant) = seeded_db().await?;
+    let bridge = WebFetchBridge::new(probe_resolver(db))?;
+    let dead = "https://no-such-host-webfetch-probe.invalid/";
+    let Err(err) = bridge
+        .fetch(
+            &tenant.to_string(),
+            &uuid::Uuid::now_v7().to_string(),
+            dead,
+            "p",
+        )
+        .await
+    else {
+        panic!("DNS 死域必须 Err（fail-closed）");
+    };
+    let msg = err.to_string();
+    tracing::info!(error = %msg, "死域全链错误消息");
+    assert!(
+        msg.contains("no-such-host-webfetch-probe.invalid"),
+        "错误必须点名主机：{msg}"
+    );
+    assert!(
+        msg.contains("webfetch_egress_blocked") || msg.contains("webfetch_fetch_failed"),
+        "码段必须在场（门检拦或放行后连接败）：{msg}"
+    );
+    assert!(
+        msg.contains("DNS 解析失败") || msg.contains("请求失败"),
+        "底层原因必须在场（门检语义文案或请求失败全链）：{msg}"
+    );
+    // fetch_failed 路径（Fake-IP 宿主）：必须带 reqwest 连接层原因（裸 Display
+    // 只有 "error sending request for url"——source 链由桥层 error_chain 透出）
+    if msg.contains("webfetch_fetch_failed") {
+        assert!(
+            msg.contains("error sending request"),
+            "fetch_failed 路径必须带连接层底层原因：{msg}"
+        );
+    }
+    Ok(())
+}
+
+/// 会话锚回归锁（item178 真因腿）：租户**无**全局默认模型（生产 07:45:45Z
+/// 形态——会话必绑模型而旧桥恒传空会话锚，只认租户默认 → 每次必挂
+/// [webfetch_processing_failed] 模型解析失败）。修复后收尾小模型走会话自绑
+/// 供应商/模型（sessions.settings.providerId+modelId），本用例全真网络 + mock
+/// 模型钉死该路径。
+#[tokio::test]
+#[ignore = "真机流程：触真实外网，手动 --ignored 运行"]
+async fn real_fetch_session_model_without_tenant_default() -> AppResult<()> {
+    let mock = Arc::new(llm::test_support::MockLlm::new(
+        "webfetch-probe",
+        vec![vec![adk_core::LlmResponse {
+            content: Some(adk_core::Content::new("model").with_text("会话锚解析成功")),
+            finish_reason: Some(adk_core::FinishReason::Stop),
+            ..adk_core::LlmResponse::default()
+        }]],
+    ));
+    llm::test_support::install_default(mock.clone());
+    let (db, tenant, provider_id, model_id, team, owner) = seeded_db_opts(false).await?;
+    let session = seed_session_row(&db, tenant, owner, team, provider_id, model_id).await?;
+    let bridge = WebFetchBridge::new(probe_resolver(db))?;
+    let out = bridge
+        .fetch(
+            &tenant.to_string(),
+            &session.to_string(),
+            "https://zh.wikipedia.org/wiki/Wikipedia:首页",
+            "这个页面的主题是什么？",
+        )
+        .await?;
+    tracing::info!(status = out.status, session = %session, "会话锚三级解析真链成功");
+    assert_eq!(out.status, 200, "zh.wikipedia.org 公网可达");
+    assert_eq!(out.result, "会话锚解析成功", "会话模型路径 mock 应答透传");
     Ok(())
 }
