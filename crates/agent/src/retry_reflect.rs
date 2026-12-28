@@ -5,11 +5,16 @@
 //!
 //! 1. **构造与 kill switch**：[`build_retry_reflect_plugin`] 按配置段构造插件，
 //!    `enabled=false` 返回 `None`（两生产装配点跳过注册，行为与未采纳一致）。
-//! 2. **拒决感知包装**：上游按英文文案标记识别拒绝类失败；本平台的审批/门控
-//!    拒绝经 [`tools::gating`] `deny_err` 统一为 `ErrorCategory::Forbidden` +
-//!    `should_retry=false` 的结构化错误——包装层按 `outcome.error.is_rejection()`
-//!    直接放行（重复必再拒，交框架原生拒绝回执/审批 reason 回灌既有语义），比
-//!    文案启发式更准（我方 rule deny 文案 `rejected by rule:` 不在 upstream 标记表内）。
+//! 2. **拒决感知包装**：上游按英文文案标记识别拒绝类失败；本平台的拒绝类失败有
+//!    两种结构化形态，包装层按双判据直接放行（重复必再拒，交框架原生拒绝回执/
+//!    审批 reason 回灌既有语义），比文案启发式更准（我方 rule deny 文案
+//!    `rejected by rule:` 不在 upstream 标记表内）：
+//!    - `Forbidden` 拒绝（[`tools::gating`] `deny_err`：审批 deny 4 码 + 门控拒绝
+//!      3 码的包装形态，`is_rejection()=true`）；
+//!    - `*.denied` 错误码后缀（server-core `adk_tool_error_code` 的 Unavailable
+//!      形态：shell/web_fetch/browser_* 包装器的 rule/operator deny，历史错误码
+//!      `tool.shell.denied` 等对外契约不变——category 非拒绝但 code 即拒绝语义）。
+//!      两者取并集：`category.is_rejection() || code.ends_with(".denied")`。
 //! 3. **与既有重试面的边界（防双重重试）**：
 //!    - 模型传输层重试：adk-model client retry（默认开启）——HTTP 面，不经过本钩子；
 //!    - 工具重执行预算：框架 `tool_retry_budgets`/`default_retry_budget` 我方装配
@@ -77,12 +82,17 @@ impl EnhancedPlugin for RefusalAwareRetryReflect {
         ctx: Arc<dyn adk_core::CallbackContext>,
         plugin_ctx: &PluginContext,
     ) -> adk_core::Result<AfterToolCallResult> {
-        // 结构化拒绝判据：审批 deny 4 码 + 门控拒绝 3 码都经 `deny_err` 产出
-        // `Forbidden`（`is_rejection()=true`、`should_retry=false`）——重复必再拒，
-        // 注入反思只会制造无效重试轮；保持框架原生拒绝回执/审批回灌语义不变。
+        // 结构化拒绝双判据（并集）：① `Forbidden`——tools::gating `deny_err` 形态
+        // （审批 deny 4 码 + 门控拒绝 3 码的包装路径，`is_rejection()=true`）；
+        // ② `*.denied` 码后缀——server-core `adk_tool_error_code` 形态（shell/
+        // web_fetch/browser_* rule/operator deny 产 `Unavailable` 非拒绝类但错误码
+        // 即拒绝语义，文案 `rejected by rule:` 亦不在 upstream 标记表）——评审
+        // Medium 修复：单靠 ①+文案启发式会漏该形态，拒绝类失败被注入反思制造
+        // ≤max_retries 轮无效重试且规则原因泄漏到模型面。注入反思只会制造无效
+        // 重试轮；保持框架原生拒绝回执/审批回灌语义不变。
         if let Some(outcome) = ctx.tool_outcome()
             && let Some(error) = &outcome.error
-            && error.category.is_rejection()
+            && (error.category.is_rejection() || error.code.ends_with(".denied"))
         {
             tracing::info!(
                 tool_name = %tool.name(),

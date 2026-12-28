@@ -1,12 +1,15 @@
 //! retry-reflect 反思注入行为测试（item193 一档采纳；真装配管线——build_agent/
 //! build_runner 生产装配点 + MockLlm 脚本 + 探针工具，断言模型面函数回执）。
 //!
-//! 四用例锁定包语义 × 平台接线的交点：
+//! 六用例锁定包语义 × 平台接线的交点：
 //! 1. 成功路径不触发：工具成功结果原样透传（无 reflection 键，计数清零）；
 //! 2. 失败路径按包语义重试：可重试类失败（Unavailable）改写为反思提示；
 //! 3. 重试预算耗尽：max_retries=1 时第二次同参失败放行原错误（不再注入）；
-//! 4. 拒绝类不触发：平台拒决感知包装——Forbidden 拒绝（审批/门控 deny_err 形态）
-//!    保持原生脱敏回执，永不注入（重复必再拒）。
+//! 4. 拒绝类不触发（Forbidden 形态）：审批/门控 deny_err 形态保持原生脱敏回执；
+//! 5. 拒绝类不触发（Unavailable+*.denied 形态）：server-core adk_tool_error_code
+//!    产 Unavailable 非 Forbidden 且文案 `rejected by rule:` 不在 upstream 标记表
+//!    ——评审 Medium 修复锁定：按 code 后缀判据放行，规则原因不泄漏到模型面；
+//! 6. kill switch 关闭态（默认档）：同一失败脚本零改写——行为与未采纳一致。
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,6 +42,10 @@ enum Probe {
     /// 平台拒绝类失败（Forbidden + should_retry=false，tools::gating deny_err 同款
     /// 形态——拒决感知包装必须放行）。
     FailForbidden,
+    /// 规则拒绝的 Unavailable 形态（server-core `adk_tool_error_code` 同款，
+    /// lib.rs:4084：`Unavailable` + `tool.shell.denied` 码 + `rejected by rule:`
+    /// 文案——category 非拒绝、文案不在 upstream 标记表，唯 code 后缀可判）。
+    FailRuleDenyUnavailable,
 }
 
 /// 探针工具（effect 只读——不进幂等台账，失败即单次执行后回执）。
@@ -78,6 +85,14 @@ impl adk_core::Tool for ProbeTool {
                 should_retry: false,
                 ..RetryHint::default()
             })),
+            // server-core adk_tool_error_code 同款（lib.rs:4084）：Unavailable + 历史码
+            // + rule deny 文案（无 should_retry 覆写、文案不在 upstream 标记表）
+            Probe::FailRuleDenyUnavailable => Err(adk_core::AdkError::new(
+                ErrorComponent::Tool,
+                ErrorCategory::Unavailable,
+                "tool.shell.denied",
+                "Shell command rejected by rule: egress blocked",
+            )),
         }
     }
 }
@@ -311,7 +326,38 @@ async fn forbidden_denial_never_gets_reflection() {
     );
 }
 
-/// ⑤ kill switch 关闭态（默认档）：同一失败脚本零改写——行为与未采纳一致。
+/// ⑤ 规则拒绝 Unavailable 形态不触发（评审 Medium 修复锁定）：server-core
+/// `adk_tool_error_code`（lib.rs:4084）产 Unavailable 非 Forbidden、文案
+/// `rejected by rule:` 不在 upstream 标记表——修复前该形态被注入反思
+///（≤max_retries 轮无效重试 + 规则原因泄漏模型面），修复后按 `*.denied`
+/// code 后缀判据放行，保持原生脱敏回执。
+#[tokio::test(flavor = "multi_thread")]
+async fn rule_deny_unavailable_never_gets_reflection() {
+    let requests = run_scripted(
+        vec![fc_turn(), done_turn()],
+        Probe::FailRuleDenyUnavailable,
+        config::RetryReflectSection {
+            enabled: true,
+            max_retries: 3,
+        },
+    )
+    .await;
+    assert_eq!(requests.len(), 2, "两轮模型调用（调用+收尾）");
+    let responses = function_responses(&requests[1]);
+    assert_eq!(responses.len(), 1);
+    assert!(
+        responses[0].get("reflection").is_none(),
+        "Unavailable 形态规则拒绝永不注入反思（code 后缀判据放行）：{:?}",
+        responses[0]
+    );
+    assert!(
+        responses[0].get("error").is_some(),
+        "保持框架原生脱敏回执（规则原因不出模型面）：{:?}",
+        responses[0]
+    );
+}
+
+/// ⑥ kill switch 关闭态（默认档）：同一失败脚本零改写——行为与未采纳一致。
 #[tokio::test(flavor = "multi_thread")]
 async fn disabled_section_keeps_native_error_response() {
     let requests = run_scripted(
