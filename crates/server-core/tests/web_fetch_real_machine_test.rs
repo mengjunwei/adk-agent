@@ -411,6 +411,64 @@ async fn real_fetch_zh_wikipedia_full_chain() -> AppResult<()> {
     Ok(())
 }
 
+/// 事故同域名全链回归锁（2026-12-28 8080 栈溢出热修验收面）：www.bing.com 走
+/// TUN Fake-IP 放行直连（198.18/15 + 2001:2::/48 全解析落池 → 放行）→ rustls
+/// TLS → 207KB 级正文 → html→markdown 管线 → 收尾小模型（mock 应答）全链断言
+/// 成功。事故真因是 debug 构建深链 pool acquire 巨帧撞 1MiB worker 栈（非本
+/// 判定面递归——egress 门检直线代码，本用例兼作放行路径行为回归锁）；服务端
+/// 运行时栈预算修在 bins/server runtime 构建面（WORKER_STACK_SIZE 合同测试
+/// 锚定）。探针基线：本机 TUN 在位时 www.bing.com 必答 Fake-IP 池地址。
+#[tokio::test]
+#[ignore = "真机流程：触真实外网 + 本机 TUN Fake-IP 在位，手动 --ignored 运行"]
+async fn real_fetch_bing_fakeip_passthrough_full_chain() -> AppResult<()> {
+    let mock = Arc::new(llm::test_support::MockLlm::new(
+        "webfetch-probe",
+        vec![vec![adk_core::LlmResponse {
+            content: Some(adk_core::Content::new("model").with_text("必应主页")),
+            finish_reason: Some(adk_core::FinishReason::Stop),
+            ..adk_core::LlmResponse::default()
+        }]],
+    ));
+    llm::test_support::install_default(mock.clone());
+    let (db, tenant) = seeded_db().await?;
+    let bridge = WebFetchBridge::new(probe_resolver(db))?;
+    let out = bridge
+        .fetch(
+            &tenant.to_string(),
+            &uuid::Uuid::now_v7().to_string(),
+            "https://www.bing.com/",
+            "这个页面的主题是什么？",
+        )
+        .await?;
+    tracing::info!(
+        status = out.status,
+        final_url = %out.final_url,
+        truncated = out.truncated,
+        result_head = %trunc_for_log(&out.result),
+        "www.bing.com Fake-IP 放行全链抓取成功"
+    );
+    assert_eq!(out.status, 200, "www.bing.com 经 Fake-IP 放行直连可达");
+    assert_eq!(out.result, "必应主页", "mock 应答透传");
+    // 真页面文本必须流进小模型 prompt（放行连接 + 转换管线全真验证；必应首页
+    // 必含 Bing 字样——大小写不敏感断言以兼容区域化文案）
+    let prompt_text: String = mock
+        .recorded()
+        .iter()
+        .flat_map(|req| req.contents.iter())
+        .flat_map(|c| c.parts.iter())
+        .map(|p| match p {
+            adk_core::Part::Text { text } => text.as_str(),
+            _ => "",
+        })
+        .collect();
+    assert!(
+        prompt_text.to_ascii_lowercase().contains("bing"),
+        "www.bing.com 正文必须进入小模型 prompt，实际 prompt 前 300 字：{}",
+        &prompt_text[..prompt_text.len().min(300)]
+    );
+    Ok(())
+}
+
 /// 底层错误链可见性合同（item178 可见性腿的桥层断言）：DNS 死域必须 Err，且
 /// 错误消息点名主机 + 带码段 + 带底层原因。两条环境路径都合法（探针基线：
 /// 部署宿主走 TUN 透明代理 Fake-IP 解析，一切域名都有假应答）：

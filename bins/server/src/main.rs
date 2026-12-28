@@ -14,8 +14,59 @@ struct Args {
     profile: Option<String>,
 }
 
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
+/// tokio worker（含 blocking 池线程——两者共用 Builder::thread_stack_size）的
+/// 栈大小（2026-12-28 8080 栈溢出热修）。根因链（生产 dump 实锤）：
+/// `tokio-rt-worker has overflowed its stack`，异常点 = sqlx
+/// `PoolInner::acquire` 的巨型单帧调 `__chkstk` 越界——debug 构建（8080 部署
+/// 口径）下 async future 不做布局优化，sqlx acquire 把「信号量→pop_idle→
+/// check_idle→增量连接→SQLite connect 全路径」内联进**一个** async 帧并附加
+/// `crate::rt::timeout` 包裹，单帧数百 KB；native run 装配链（durable worker
+/// → executor → resolve_model/precompact/agent/runner）到首个会话库查询时
+/// 实测已深 ~394KB（探针 TEB 采样），二者相加穿破 Windows 1MiB 默认 worker
+/// 栈。release 构建帧退化后无此问题，但部署口径为 debug——与其逐点规避深链
+/// 上的 pool acquire（触碰面大且易回潮），直接给 worker 线程足够的栈预算：
+/// 8MiB = Linux rustc 主线程默认量级，lazy commit 无常驻内存代价，rt worker
+/// 与 blocking 池同时受益。953e4ee 之前该面仅 provider 探活触达（浅链），item
+/// 198（953e4ee）放行 fake-ip 后 web_fetch 小模型解析在工具最深点首次触达
+/// pool acquire，冷池/饱和池场景（QA 并发压测窗口）即撞线——事故时点与此吻合。
+pub const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+// 编译期预算合同（8080 栈溢出热修回归锁，比运行期断言更强——调低直接编不过）：
+// debug 构建下 native run 装配链实测 ~400KB 深（TEB 探针采样），叠加 sqlx
+// `Pool::acquire` 整循环内联巨型帧（数百 KB）必须留数倍裕量；改回
+// `#[tokio::main]` 默认 1MiB 即复现 2026-12-28 20:50 事故形态。
+const _: () = assert!(
+    WORKER_STACK_SIZE >= 4 * 1024 * 1024,
+    "worker 栈预算不可低于 4MiB：debug run 链 ~400KB + sqlx acquire 巨帧，     1MiB Windows 默认栈在深链首次 pool acquire 即溢出（事故 2026-12-28 20:50）"
+);
+
+/// 生产运行时构建：multi_thread + enable_all（`#[tokio::main]` 默认形态），
+/// 外加 worker 栈预算（见 [`WORKER_STACK_SIZE`]）。
+fn build_runtime() -> Result<tokio::runtime::Runtime, tokio::io::Error> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(WORKER_STACK_SIZE)
+        .build()
+}
+
+fn main() -> std::process::ExitCode {
+    let rt = match build_runtime() {
+        Ok(rt) => rt,
+        Err(e) => {
+            // stderr 直写（print_stderr 工作区禁用；此时尚无 tracing 订阅可用）
+            use std::io::Write as _;
+            let _ = std::io::stderr().write_all(
+                format!("tokio runtime 构建失败：{e}\n")
+                    .into_bytes()
+                    .as_slice(),
+            );
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> std::process::ExitCode {
     let args = Args::parse();
     let _ = telemetry::init(&telemetry::TelemetryConfig {
         otlp_endpoint: None,
