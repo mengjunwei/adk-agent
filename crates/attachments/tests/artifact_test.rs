@@ -426,3 +426,74 @@ fn ack_id_of(event: &wire::SseEvent) -> String {
         other => panic!("非产物事件 {other:?}"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// 期B D5 会话代操作读（read_in_session）：协作者跑属主会话读属主附件不再 403；
+// 越权面（无会话写权 / 附件属主≠会话属主）仍 403。
+// ---------------------------------------------------------------------------
+
+/// 追加第二个用户行（协作者）。
+async fn seed_second_user(db: &db_core::Database, _tenant: Uuid) -> Uuid {
+    use sea_orm::ActiveModelTrait;
+    let user = Uuid::now_v7();
+    db_entities::users::ActiveModel {
+        id: sea_orm::Set(user),
+        username: sea_orm::Set(Some(format!("collab-{}", user.simple()))),
+        password_hash: sea_orm::Set("x".into()),
+        display_name: sea_orm::Set("协作者".into()),
+        is_platform_admin: sea_orm::Set(false),
+        created_at: sea_orm::Set(chrono::Utc::now()),
+        disabled_at: sea_orm::Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("协作者插入失败: {e}"));
+    user
+}
+
+#[tokio::test]
+async fn read_in_session_allows_collaborator_with_write_access() {
+    let (svc, tenant, owner, db, _team) = setup_full().await;
+    let collab = seed_second_user(&db, tenant).await;
+    let png = b"\x89PNG\r\n\x1a\nd5".to_vec();
+    let dto = svc
+        .store(tenant, owner, None, "owner-shot.png", png.clone())
+        .await
+        .unwrap_or_else(|e| panic!("上传失败: {e}"));
+    let id = Uuid::parse_str(&dto.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
+
+    // 对照：直接 read（协作者非属主非管理员）→ 403
+    assert!(
+        svc.read(collab, false, id).await.is_err(),
+        "普通 read 对非属主仍拒绝"
+    );
+    // D5：会话可写协作者 + 附件属主==会话属主 → 放行
+    let (bytes, mime) = svc
+        .read_in_session(collab, false, id, owner, true)
+        .await
+        .unwrap_or_else(|e| panic!("代操作读应放行: {e}"));
+    assert_eq!(bytes, png);
+    assert_eq!(mime, "image/png");
+    // 无会话写权（观察者）→ 仍 403
+    assert!(
+        svc.read_in_session(collab, false, id, owner, false)
+            .await
+            .is_err(),
+        "无会话写权不放大"
+    );
+    // 附件属主 ≠ 会话属主且 ≠ 请求者（第三方附件挂不进会话读路径——不给枚举
+    // 放大面）：会话属主本人读协作者上传的第三方附件，经 read_in_session 仍 403
+    //（协作者读自己的附件走 requester==owner 分支，本就合法）
+    let third = seed_second_user(&db, tenant).await;
+    let third_file = svc
+        .store(tenant, third, None, "third-file.bin", b"x".to_vec())
+        .await
+        .unwrap_or_else(|e| panic!("第三方上传失败: {e}"));
+    let third_id = Uuid::parse_str(&third_file.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
+    assert!(
+        svc.read_in_session(owner, false, third_id, owner, true)
+            .await
+            .is_err(),
+        "附件属主≠会话属主≠请求者不放行"
+    );
+}

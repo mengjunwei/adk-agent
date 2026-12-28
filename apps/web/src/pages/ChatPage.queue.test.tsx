@@ -446,7 +446,7 @@ describe('ChatPage 本地消息队列（steer 改真实 FIFO 排队语义）', (
 
     await waitFor(() => expect(m.steerCalls()).toHaveLength(1));
     expect(m.steerCalls()[0]?.path).toBe('/api/sessions/s-1/steer');
-    expect(m.steerCalls()[0]?.json).toEqual({ content: '注入这条' });
+    expect(m.steerCalls()[0]?.json).toEqual({ content: '注入这条', attachments: [] });
     await waitFor(() => expect(queueTexts()).toEqual(['继续排队这条']));
     expect(info).toHaveBeenCalledWith('已注入当前轮（不打断运行）');
 

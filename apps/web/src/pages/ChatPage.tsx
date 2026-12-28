@@ -1012,8 +1012,23 @@ function ChatInner(props: { sessionId: string }) {
                 dropFiles={dropPayload}
                 // 本地消息队列（Zed MessageQueue 纪律）：运行中回车只入本地可见队列
                 //（localStorage 按 sessionId 持久化），不调 POST /steer；终态后按 FIFO
-                // 逐条作为新一轮发送（每条独立 user bubble，一条一轮不批排干）
-                onSteer={(text) => queueRegistry.enqueue(props.sessionId, text)}
+                // 逐条作为新一轮发送（每条独立 user bubble，一条一轮不批排干）。
+                // 期B B3 steer 多模态：带附件草稿的运行中提交 = 显式注入当前轮
+                //（POST /steer 携带 UploadAck.id，不打断运行）——附件是「本轮就要看」
+                // 的意图信号，不走下轮队列；纯文本保持排队语义
+                onSteer={(text, attachments) => {
+                  if (attachments?.length) {
+                    void run.steer(text, attachments).then(
+                      () => msg.info('已注入当前轮（不打断运行）'),
+                      (e: unknown) =>
+                        msg.error(
+                          `注入失败，消息已保留在输入框：${e instanceof Error ? e.message : '当前无活跃轮次'}`,
+                        ),
+                    );
+                    return;
+                  }
+                  queueRegistry.enqueue(props.sessionId, text);
+                }}
                 onCancel={() => {
                   run.cancel();
                   queueRegistry.noteLocalCancel(props.sessionId);

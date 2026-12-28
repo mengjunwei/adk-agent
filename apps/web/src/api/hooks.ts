@@ -368,7 +368,10 @@ function upsertToolEvent(items: UiItem[], ev: SseEvent): UiItem[] {
 export interface UseRunStreamResult {
   /** 发起 run：attachments 为已上传附件元数据（UploadAck 回执），空缺省兼容纯文本 run。 */
   start(prompt: string, attachments?: MessageAttachment[]): Promise<void>;
-  steer(text: string): Promise<void>;
+  /** steer 运行中补注（期B B3 多模态）：attachments 为已上传附件（携带 id 集随
+   *  SteerRequest.attachments 下发——UploadAck.id 引用，与 RunRequest 同形态）。
+   *  纯文本 steer 缺省兼容。 */
+  steer(text: string, attachments?: { id: string }[]): Promise<void>;
   cancel(): void;
   /** 外部代管 run 流（本地队列自动派发流）注入显示事件：与主流同一合帧/reducer 管线 */
   pushEvent(event: SseEvent): void;
@@ -630,9 +633,12 @@ export function useRunStream(
   );
 
   const steer = useCallback(
-    async (text: string) => {
-      // 请求体对齐 wire::dto::SteerRequest（phase3 定稿载荷字段为 content）
-      await client.httpFetch(`/api/sessions/${sessionId}/steer`, { json: { content: text } });
+    async (text: string, attachments?: { id: string }[]) => {
+      // 请求体对齐 wire::dto::SteerRequest（phase3 定稿载荷字段为 content；期B B3
+      // 加字段 attachments=UploadAck.id 引用——加字段非破坏，旧后端忽略）
+      await client.httpFetch(`/api/sessions/${sessionId}/steer`, {
+        json: { content: text, attachments: (attachments ?? []).map((a) => a.id) },
+      });
     },
     [client, sessionId],
   );

@@ -20,6 +20,7 @@ import {
   isOutcomeUnknownResponse,
   isPlaceholderConfirmation,
   modelSwitchOf,
+  userImageRefsOf,
 } from '@/utils/replayRows';
 import { estimateReasoningMs } from '@/utils/reasoning';
 import {
@@ -36,10 +37,13 @@ import {
 } from '@/utils/interaction';
 
 /**
- * 用户消息附件元数据（当轮实时链路）：run 请求携带 UploadAck.id，气泡附件区按
- * kind/mime 分流缩略图或文件胶囊。回放不含此元数据（登记限制）：附件落库仅以
- * codec 行 meta.parts 的 InlineData 重载荷形态存在（无 id/filename 轻量引用），
- * 附件显示仅当轮有效，刷新回放后只剩正文。
+ * 用户消息附件元数据（当轮实时链路 + 回放轻引用）：run 请求携带 UploadAck.id，
+ * 气泡附件区按 kind/mime 分流缩略图或文件胶囊。
+ * 期B B2 回放修复（正法）：归一化注锚后 codec 行 meta.parts 携带
+ * annotations.fileId 轻引用（executor.rs user_content_of 同源）——回放路径据
+ * fileId 惰性加载 /api/files/{id}（Bearer fetch → blob objectURL），刷新后图片
+ * 气泡不再丢失（B6 消除）。fileId 缺席 = 存量行（登记限制仅对旧行生效——附件
+ * 显示只剩正文，与旧形态一致）。
  */
 export interface MessageAttachment {
   /** UploadAck.id（run 请求 attachments 引用键） */
@@ -52,8 +56,11 @@ export interface MessageAttachment {
   kind: number;
   /** 本地 objectURL（composer 选文件时直读 File 生成，全部文件类型创建——图片
    * 预览缩略图 + 文档下载链接 <a download>；仅当轮有效，不指向 /api/files/{id}
-   * ——该端点需 Bearer 头，img/a 无法携带；回放路径不携带） */
+   * ——该端点需 Bearer 头，img/a 无法携带。回放路径无本字段，经 fileId 惰性加载） */
   url?: string;
+  /** attachments 行 UUID（期B B2 回放轻引用锚）：回放路径按此走 /api/files/{id}
+   * Bearer fetch 重建图片气泡；当轮实时路径无此字段（本地 objectURL 已可用） */
+  fileId?: string;
 }
 
 export interface MessageItem {
@@ -1298,7 +1305,18 @@ export function replayToItems(events: EventDto[]): UiItem[] {
           // worker 内部机制 user turn → 续跑轮取目标文本单行呈现、校验轮整行
           // 剥离；无可呈现内容（含空行）不渲染不冲刷挂起面
           const userText = stripUnattendedDirective(ev.text ?? '');
-          if (!userText.trim()) break;
+          // 期B B2 回放轻引用：codec 行 meta.parts 的 annotations.fileId 锚 →
+          // 图片附件元数据（气泡附件区经 fileId 惰性加载；存量行无锚为空数组）
+          const imageRefs = isCodecRowMeta(meta) ? userImageRefsOf(meta) : [];
+          const replayAttachments: MessageAttachment[] = imageRefs.map((r, i) => ({
+            id: r.fileId,
+            name: `图片 ${i + 1}`,
+            mime: r.mime,
+            size: r.size,
+            kind: 1,
+            fileId: r.fileId,
+          }));
+          if (!userText.trim() && replayAttachments.length === 0) break;
           // user 气泡前的挂起 thinking 无宿主（thinking 恒属于其后 assistant）——丢弃
           pendingThinking = null;
           items.push({
@@ -1308,6 +1326,7 @@ export function replayToItems(events: EventDto[]): UiItem[] {
             text: userText,
             // 落库行 createdAt 原值（审计 P3 #22）：轮次导航 title 时间段数据源
             timestamp: ev.createdAt,
+            ...(replayAttachments.length > 0 ? { attachments: replayAttachments } : {}),
           });
         } else if (ev.role === 2 && isCodecRowMeta(meta)) {
           // codec 形态的 assistant 行：parts 切片落位（同 tool_call codec 分支）

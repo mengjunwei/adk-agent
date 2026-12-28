@@ -484,7 +484,7 @@ async fn t9_cross_node_steer_via_shared_inbox_runner_steer_safe_point() {
     .await;
     let payload = "STEER-CROSS-NODE-PAYLOAD-99";
     let steer_id = control_b
-        .steer(tenant, owner, session, payload.to_string())
+        .steer(tenant, owner, session, payload.to_string(), Vec::new())
         .await
         .unwrap_or_else(|e| panic!("steer: {e}"));
     assert!(!steer_id.is_empty());

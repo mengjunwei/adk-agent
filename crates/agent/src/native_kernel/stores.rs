@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS adk_native_steer_inbox (\
     user_id TEXT NOT NULL, \
     session_id TEXT NOT NULL, \
     text TEXT NOT NULL, \
+    payload TEXT, \
     status TEXT NOT NULL, \
     created_at_us BIGINT NOT NULL, \
     dispatched_at_us BIGINT, \
@@ -150,18 +151,26 @@ const MARKER_CREATED_INDEX_DDL: &str = "\
 CREATE INDEX IF NOT EXISTS adk_native_terminal_marks_created \
     ON adk_native_terminal_marks (created_at_us)";
 
-const EXTRA_STEER_COLUMN_NAMES: [&str; 3] =
-    ["dispatched_at_us", "dispatched_run_id", "marker_steer_id"];
-const SQLITE_ADD_COLUMN_SQL: [&str; 3] = [
+const EXTRA_STEER_COLUMN_NAMES: [&str; 4] = [
+    "dispatched_at_us",
+    "dispatched_run_id",
+    "marker_steer_id",
+    "payload",
+];
+const SQLITE_ADD_COLUMN_SQL: [&str; 4] = [
     "ALTER TABLE adk_native_steer_inbox ADD COLUMN dispatched_at_us BIGINT",
     "ALTER TABLE adk_native_steer_inbox ADD COLUMN dispatched_run_id TEXT",
     "ALTER TABLE adk_native_steer_inbox ADD COLUMN marker_steer_id TEXT",
+    // 期B B3 steer 多模态：附件载荷（JSON，含 base64 字节——与 durable run input
+    // 同形态，跨节点/崩溃恢复不丢图）。存量库经补列机制无损演进。
+    "ALTER TABLE adk_native_steer_inbox ADD COLUMN payload TEXT",
 ];
 #[cfg(feature = "postgres")]
-const PG_ADD_COLUMN_SQL: [&str; 3] = [
+const PG_ADD_COLUMN_SQL: [&str; 4] = [
     "ALTER TABLE adk_native_steer_inbox ADD COLUMN IF NOT EXISTS dispatched_at_us BIGINT",
     "ALTER TABLE adk_native_steer_inbox ADD COLUMN IF NOT EXISTS dispatched_run_id TEXT",
     "ALTER TABLE adk_native_steer_inbox ADD COLUMN IF NOT EXISTS marker_steer_id TEXT",
+    "ALTER TABLE adk_native_steer_inbox ADD COLUMN IF NOT EXISTS payload TEXT",
 ];
 
 /// 终态标记表增量列（M-P1-1 `session_id` 定位 + `completed_at_us` 区分「抢占中」与「行/帧均已完成」）。
@@ -193,6 +202,75 @@ pub(crate) struct PendingSteer {
     pub steer_id: String,
     pub text: String,
     pub marker_steer_id: Option<String>,
+    /// steer 多模态附件（期B B3）：`payload` 列 JSON 的反序列化产物；存量行/纯
+    /// 文本 steer 为空——桥投递时据此拼 Content 的图片 part 与 follow-up 的
+    /// RunInput.attachments。
+    pub attachments: Vec<attachments::AttachmentInput>,
+}
+
+/// steer 附件载荷编码（期B B3）：`[{id, filename, mime_type, bytes_b64}]` JSON——
+/// 与 durable run input 的附件形态逐字段一致（`run_input_to_json` 同构），崩溃
+/// 恢复/跨节点投递不丢图。空集返回 None（列存 NULL）。
+pub(crate) fn steer_attachments_payload(atts: &[attachments::AttachmentInput]) -> Option<String> {
+    if atts.is_empty() {
+        return None;
+    }
+    use base64::Engine as _;
+    let arr: Vec<serde_json::Value> = atts
+        .iter()
+        .map(|a| {
+            serde_json::json!({
+                "id": a.id,
+                "filename": a.filename,
+                "mime_type": a.mime_type,
+                "bytes_b64": base64::engine::general_purpose::STANDARD.encode(&a.bytes),
+            })
+        })
+        .collect();
+    Some(serde_json::Value::Array(arr).to_string())
+}
+
+/// steer 附件载荷解码（容忍畸形条目：跳过解析失败的元素，不致命——文本仍投递）。
+pub(crate) fn steer_attachments_from_payload(
+    payload: &str,
+) -> Option<Vec<attachments::AttachmentInput>> {
+    let arr = serde_json::from_str::<serde_json::Value>(payload)
+        .ok()?
+        .as_array()?
+        .to_vec();
+    use base64::Engine as _;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(id) = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| uuid::Uuid::parse_str(s).ok())
+        else {
+            continue;
+        };
+        let filename = item
+            .get("filename")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let mime_type = item
+            .get("mime_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let bytes = item
+            .get("bytes_b64")
+            .and_then(|v| v.as_str())
+            .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
+            .unwrap_or_default();
+        out.push(attachments::AttachmentInput {
+            id,
+            filename,
+            mime_type,
+            bytes,
+        });
+    }
+    Some(out)
 }
 
 pub(crate) struct StaleSteer {
@@ -378,6 +456,7 @@ impl SteerInboxStore {
         user_id: uuid::Uuid,
         session_id: uuid::Uuid,
         text: &str,
+        payload: Option<&str>,
     ) -> AppResult<String> {
         let steer_id = uuid::Uuid::now_v7().to_string();
         let now_us = Utc::now().timestamp_micros();
@@ -385,8 +464,8 @@ impl SteerInboxStore {
         let user = user_id.to_string();
         let sid = session_id.to_string();
         const SQL: &str = "INSERT INTO adk_native_steer_inbox \
-             (steer_id, app_name, user_id, session_id, text, status, created_at_us) \
-             VALUES ($1, $2, $3, $4, $5, 'pending', $6)";
+             (steer_id, app_name, user_id, session_id, text, payload, status, created_at_us) \
+             VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7)";
         match self {
             Self::Sqlite(pool) => {
                 sqlx::query(SQL)
@@ -395,6 +474,7 @@ impl SteerInboxStore {
                     .bind(&user)
                     .bind(&sid)
                     .bind(text)
+                    .bind(payload)
                     .bind(now_us)
                     .execute(pool)
                     .await
@@ -408,6 +488,7 @@ impl SteerInboxStore {
                     .bind(&user)
                     .bind(&sid)
                     .bind(text)
+                    .bind(payload)
                     .bind(now_us)
                     .execute(pool)
                     .await
@@ -429,10 +510,10 @@ impl SteerInboxStore {
         dispatched_run_ref: &str,
     ) -> AppResult<Vec<PendingSteer>> {
         const SELECT_SQL: &str = "\
-            SELECT steer_id, text, marker_steer_id FROM adk_native_steer_inbox \
+            SELECT steer_id, text, marker_steer_id, payload FROM adk_native_steer_inbox \
             WHERE app_name = $1 AND user_id = $2 AND session_id = $3 AND status = 'pending' \
             ORDER BY created_at_us LIMIT 16";
-        let rows: Vec<(String, String, Option<String>)> = match self {
+        let rows: Vec<(String, String, Option<String>, Option<String>)> = match self {
             Self::Sqlite(pool) => sqlx::query_as(SELECT_SQL)
                 .bind(app_name)
                 .bind(user_id)
@@ -454,7 +535,7 @@ impl SteerInboxStore {
              SET status = 'dispatched', dispatched_at_us = $1, dispatched_run_id = $2 \
              WHERE steer_id = $3 AND status = 'pending'";
         let mut out = Vec::with_capacity(rows.len());
-        for (steer_id, text, marker_steer_id) in rows {
+        for (steer_id, text, marker_steer_id, payload) in rows {
             let n = match self {
                 Self::Sqlite(pool) => sqlx::query(CLAIM_SQL)
                     .bind(now_us)
@@ -479,6 +560,10 @@ impl SteerInboxStore {
                     steer_id,
                     text,
                     marker_steer_id,
+                    attachments: payload
+                        .as_deref()
+                        .and_then(steer_attachments_from_payload)
+                        .unwrap_or_default(),
                 });
             }
         }
@@ -566,10 +651,10 @@ impl SteerInboxStore {
         session_id: &str,
     ) -> AppResult<Vec<PendingSteer>> {
         const SELECT_SQL: &str = "\
-            SELECT steer_id, text, marker_steer_id FROM adk_native_steer_inbox \
+            SELECT steer_id, text, marker_steer_id, payload FROM adk_native_steer_inbox \
             WHERE app_name = $1 AND user_id = $2 AND session_id = $3 AND status = 'pending' \
             ORDER BY created_at_us LIMIT 16";
-        let rows: Vec<(String, String, Option<String>)> = match self {
+        let rows: Vec<(String, String, Option<String>, Option<String>)> = match self {
             Self::Sqlite(pool) => sqlx::query_as(SELECT_SQL)
                 .bind(app_name)
                 .bind(user_id)
@@ -591,7 +676,7 @@ impl SteerInboxStore {
              SET status = 'dispatched', dispatched_at_us = $1, dispatched_run_id = NULL \
              WHERE steer_id = $2 AND status = 'pending'";
         let mut out = Vec::with_capacity(rows.len());
-        for (steer_id, text, marker_steer_id) in rows {
+        for (steer_id, text, marker_steer_id, payload) in rows {
             let n = match self {
                 Self::Sqlite(pool) => sqlx::query(CLAIM_SQL)
                     .bind(now_us)
@@ -614,6 +699,10 @@ impl SteerInboxStore {
                     steer_id,
                     text,
                     marker_steer_id,
+                    attachments: payload
+                        .as_deref()
+                        .and_then(steer_attachments_from_payload)
+                        .unwrap_or_default(),
                 });
             }
         }

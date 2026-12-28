@@ -330,13 +330,15 @@ async fn toolset_fingerprint(toolset: &Arc<dyn adk_core::Toolset>) -> String {
 
 /// 视觉依赖工具名单（item 186 期A 工具注册门）：产出「模型可见图片」的工具仅对
 /// 视觉模型注册——非视觉模型下工具缺席，模型自然不调用（比运行期拒绝省一轮
-/// token），浏览器截图类工具不在此列（其 path 输出对非视觉模型仍有用，图像注入
-/// 面（期B）自带 vision 判定）。
+/// token）。浏览器截图类工具不在此列（其 path 输出对非视觉模型仍有用），其结果
+/// 的图像注入面（期B B1）由视觉防线 callback 在请求面静默摘除（agent::vision）。
 const VISION_DEPENDENT_TOOLS: [&str; 1] = ["screenshot"];
 
 /// 非视觉模型的视觉工具过滤视图：透传内层工具集、按名单剔除视觉依赖工具。
 /// `process_llm_request`/`close` 透传内层（工具协议注入与连接生命周期不受过滤影响）；
 /// 指纹面（toolset_fingerprint 枚举 tools()）自动反映过滤后名单——缓存 key 随之分化。
+/// browser_screenshot 等保留工具的结果图像由防线 callback 摘除（不在工具层装饰——
+/// Tool trait 面太宽，装饰器转发面易漂移）。
 struct VisionGatedToolset {
     inner: Arc<dyn adk_core::Toolset>,
 }
@@ -770,8 +772,30 @@ impl NativeExecutor {
             })
             .collect();
         // parity：附件归一化与历史 service.rs 同一入口（legacy 面已退役，此处唯一）。
+        // 期B B2 正法注锚：图片附件的 InlineData part 带 uri 锚
+        //（adk-attachment://{fileId}）+ annotations 轻引用 {fileId,mime,size}——
+        // codec 行 meta.parts 随行落库，前端回放按 fileId 走 /api/files/{id} 惰性
+        // 加载（刷新后图片气泡不再丢，B6 消除）。锚面与镜像 ImageRef::to_part 的
+        // annotations 形态同构；uri/annotations 为 adk 内部元数据，三 provider
+        // convert 对 image InlineData 均不外发（镜像源码逐型核对），模型可见面零变化。
         for a in &input.attachments {
-            let norm = self.deps.attachments.normalize(a).await?;
+            let mut norm = self.deps.attachments.normalize(a).await?;
+            if a.mime_type.to_ascii_lowercase().starts_with("image/") {
+                let anchor = serde_json::json!({
+                    "fileId": a.id.to_string(),
+                    "mime": a.mime_type,
+                    "size": a.bytes.len(),
+                });
+                for part in &mut norm {
+                    if let Part::InlineData {
+                        uri, annotations, ..
+                    } = part
+                    {
+                        *uri = Some(format!("adk-attachment://{}", a.id));
+                        *annotations = Some(anchor.clone());
+                    }
+                }
+            }
             parts.extend(norm);
         }
         Ok(Content {
@@ -1850,7 +1874,7 @@ impl SteerBridge {
                     }
                 }
                 let text = item.text.trim().to_string();
-                if text.is_empty() {
+                if text.is_empty() && item.attachments.is_empty() {
                     let _ = self
                         .stores
                         .steer
@@ -1859,7 +1883,14 @@ impl SteerBridge {
                     continue;
                 }
                 match self
-                    .enqueue_followup_run(&item.steer_id, tenant_id, owner_id, session_id, &text)
+                    .enqueue_followup_run(
+                        &item.steer_id,
+                        tenant_id,
+                        owner_id,
+                        session_id,
+                        &text,
+                        item.attachments.clone(),
+                    )
                     .await
                 {
                     Ok(()) => converted += 1,
@@ -1912,10 +1943,10 @@ impl SteerBridge {
                     .await;
                 continue;
             }
-            match runner
-                .steer(identity, Content::new("user").with_text(item.text.clone()))
-                .await
-            {
+            // 期B B3 steer 多模态：文本 + 归一化附件合成投递 Content（非视觉模型的
+            // 漏网图由 build_agent 视觉防线 Skip 收口——期A 防线职责面）。
+            let content = self.steer_content(&item.text, &item.attachments).await;
+            match runner.steer(identity, content).await {
                 Ok(receipt) => {
                     let marker_id = receipt.steer_id().to_string();
                     let _ = self
@@ -1927,6 +1958,7 @@ impl SteerBridge {
                     let identity_c = identity.clone();
                     let steer_row_id = item.steer_id.clone();
                     let raw_text = item.text.clone();
+                    let raw_atts = item.attachments.clone();
                     // 关键：outcome 等待任务绝不随 attempt 桥接 stop 取消——run 结束恰是
                     // SteeringInbox::close() 发出 `SteerOutcome::Returned` 的时刻，若随桥停掉
                     // 会丢掉 Returned 消息；用 60s 有界超时兜底防永久悬挂。
@@ -1948,6 +1980,7 @@ impl SteerBridge {
                                         &identity_c,
                                         &content,
                                         &raw_text,
+                                        raw_atts,
                                     )
                                     .await;
                             }
@@ -1966,11 +1999,13 @@ impl SteerBridge {
                     });
                 }
                 Err(e) if e.code == "agent.steer.no_active_run" => {
+                    let content = Content::new("user").with_text(item.text.clone());
                     self.handle_returned(
                         &item.steer_id,
                         identity,
-                        &Content::new("user").with_text(item.text.clone()),
+                        &content,
                         &item.text,
+                        item.attachments.clone(),
                     )
                     .await;
                 }
@@ -1982,12 +2017,37 @@ impl SteerBridge {
         }
     }
 
+    /// steer 投递 Content 合成（期B B3）：非空文本 → Text part；附件逐个归一化
+    /// （与 run 侧 user_content_of 同一 normalizer——降采样/10MB 硬限一致）。纯图
+    /// steer（无字）合法。归一化失败（如损坏图）→ 降级投递文本部分并 warn（不丢
+    /// steer 主文；附件失败详情进日志）。
+    async fn steer_content(&self, text: &str, atts: &[attachments::AttachmentInput]) -> Content {
+        let mut content = Content::new("user");
+        if !text.trim().is_empty() {
+            content = content.with_text(text.to_string());
+        }
+        for a in atts {
+            match self.deps.attachments.normalize(a).await {
+                Ok(parts) => content.parts.extend(parts),
+                Err(e) => {
+                    tracing::warn!(
+                        attachment_id = %a.id,
+                        error = %e,
+                        "steer 附件归一化失败，跳过该附件（文本仍投递）"
+                    );
+                }
+            }
+        }
+        content
+    }
+
     async fn handle_returned(
         &self,
         steer_id: &str,
         identity: &adk_core::AdkIdentity,
         content: &Content,
         fallback_text: &str,
+        atts: Vec<attachments::AttachmentInput>,
     ) {
         let text = if content.parts.is_empty() {
             fallback_text.to_string()
@@ -1999,7 +2059,7 @@ impl SteerBridge {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && atts.is_empty() {
             let _ = self
                 .stores
                 .steer
@@ -2015,7 +2075,7 @@ impl SteerBridge {
             return;
         };
         match self
-            .enqueue_followup_run(steer_id, tenant_id, owner_id, session_id, text.trim())
+            .enqueue_followup_run(steer_id, tenant_id, owner_id, session_id, text.trim(), atts)
             .await
         {
             Ok(()) => {}
@@ -2038,6 +2098,7 @@ impl SteerBridge {
         owner_id: Uuid,
         session_id: Uuid,
         text: &str,
+        atts: Vec<attachments::AttachmentInput>,
     ) -> AppResult<()> {
         let team_row = self
             .deps
@@ -2060,7 +2121,9 @@ impl SteerBridge {
                 role: "user".into(),
                 text: text.to_string(),
             }],
-            attachments: Vec::new(),
+            // 期B B3：steer 附件随 follow-up run 走完整 run 链（入口门/防线/归一化
+            // 全部同一口径——崩溃恢复字节已随 durable input base64 复原）。
+            attachments: atts,
             model_override: None,
             thinking: false,
         };

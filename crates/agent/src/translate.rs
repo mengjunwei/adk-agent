@@ -8,6 +8,7 @@
 use std::sync::OnceLock;
 
 use adk_core::{Event, EventTextDeltas};
+use base64::Engine as _;
 use transcript::{EventKind, EventRole, NewSessionEvent};
 use util::ErrorEnvelope;
 use wire::SseEvent;
@@ -155,6 +156,36 @@ pub fn plan(
             )),
         });
     }
+    // 工具结果图像视图（item 186 期B B1）：FunctionResponse.inline_data 的首图
+    // → (mime, base64)——回填进 SSE/落库副本的 `base64` 字段供前端工具卡渲染
+    //（screenshotImageOf 数据源，O6 数据源不变）。**模型可见面不经过此回填**：
+    // 框架 Content 里的 FunctionResponse part 保持轻量 response + inline_data，
+    // provider convert 原生承载图像（Anthropic ToolResult Image 块 / OpenAI
+    // with_images 展开），base64 文本永不进模型上下文（B4 消除的核心）。
+    let mut tool_images: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    if let Some(content) = &effective.llm_response.content {
+        for part in &content.parts {
+            let adk_core::Part::FunctionResponse {
+                id,
+                function_response,
+                ..
+            } = part
+            else {
+                continue;
+            };
+            let Some(img) = function_response
+                .inline_data
+                .iter()
+                .find(|d| d.mime_type.to_ascii_lowercase().starts_with("image/"))
+            else {
+                continue;
+            };
+            let key = id.clone().unwrap_or_else(|| function_response.name.clone());
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&img.data);
+            tool_images.insert(key, (img.mime_type.clone(), b64));
+        }
+    }
     for res in effective.tool_results() {
         let result_id = res.call_id.unwrap_or(res.name).to_string();
         // is_error 由 response 形态判定：带非 null "error" 键视为失败；确认挂起响应
@@ -167,6 +198,24 @@ pub fn plan(
             .map(|v| !v.is_null())
             .unwrap_or(false)
             && !adk_core::is_confirmation_pending(res.response);
+        // 前端可见面回填（SSE 帧与落库 meta.response 同源同形）：screenshot 等多模态
+        // 工具的轻量 JSON + base64 视图——工具卡图片渲染数据源不变（模型可见面分离，
+        // 见上方 tool_images 注释）。无图结果原值透传零改动。
+        let ui_response = match tool_images
+            .get(&result_id)
+            .or_else(|| tool_images.get(res.name))
+        {
+            Some((mime, b64)) => {
+                let mut v = res.response.clone();
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("base64".into(), serde_json::Value::String(b64.clone()));
+                    obj.entry("mimeType")
+                        .or_insert_with(|| serde_json::Value::String(mime.clone()));
+                }
+                v
+            }
+            None => res.response.clone(),
+        };
         out.push(Outbound {
             sse: Some(SseEvent::ToolCallFinished {
                 call_id: result_id.clone(),
@@ -175,12 +224,12 @@ pub fn plan(
                 summary: summarize(res.response),
                 // response 原值随事件下发（实时态工具卡结构化渲染——diff 视图/
                 // exit 码/screenshot；与落库 meta.response 同源原值）
-                response: res.response.clone(),
+                response: ui_response.clone(),
             }),
             row: Some(row_json(
                 EventKind::TOOL_RESULT,
                 res.name,
-                serde_json::json!({ "callId": result_id, "response": res.response, "isError": is_error }),
+                serde_json::json!({ "callId": result_id, "response": ui_response, "isError": is_error }),
             )),
         });
     }

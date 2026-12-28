@@ -714,6 +714,7 @@ async fn purge_business_rollback_preserves_terminal_state_for_surviving_session(
             owner,
             session,
             "rollback-must-keep-this-steer".into(),
+            Vec::new(),
         )
         .await
         .unwrap_or_else(|e| panic!("enqueue steer: {e}"));

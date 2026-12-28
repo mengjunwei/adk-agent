@@ -177,6 +177,44 @@ impl ArtifactService {
         Ok((bytes, m.mime))
     }
 
+    /// 会话代操作读（item 186 期B D5 处置——**选择修复**，理由见下）：协作者对
+    /// 可写会话发起 run/steer 时，读**会话属主上传**的附件不再 403。
+    ///
+    /// 授权语义：`requester` 对该会话有写权（can_write——编辑者/属主/平台管理员，
+    /// 与 POST /run 同一判定，调用方传入）且附件属主 == 会话属主 → 放行。定夺
+    /// 理由（对照登记的另一个选项「仅文档化不修」）：协作场景的图片会话是真实
+    /// 用例（编辑者代属主跑「看这张图」），403 断链是功能缺陷非安全边界——附件
+    /// 已在会话上下文中被消费（run 的 user turn 里携带），读权跟随会话写权是
+    /// 最小授权扩展；跨会话/跨属主任意读仍然拒绝（attachment owner ≠ session
+    /// owner 一律 403，不给 id 枚举任何放大面）。删除/管理面（[`Self::delete`]
+    /// / [`Self::delete_checked`]）**不**受此扩展影响——代操作读是消费权，不是
+    /// 所有权。
+    pub async fn read_in_session(
+        &self,
+        requester: Uuid,
+        is_platform_admin: bool,
+        attachment_id: Uuid,
+        session_owner_user_id: Uuid,
+        session_can_write: bool,
+    ) -> AppResult<(Vec<u8>, String)> {
+        let m = db_entities::attachments::Entity::find_by_id(attachment_id)
+            .one(self.db.conn())
+            .await
+            .map_err(db_err)?
+            .ok_or(AppError::NotFound)?;
+        let authorized = m.owner_user_id == requester
+            || is_platform_admin
+            || (session_can_write && m.owner_user_id == session_owner_user_id);
+        if !authorized {
+            return Err(AppError::Forbidden);
+        }
+        let bytes = self.storage.get(&m.object_key).await?.to_vec();
+        if Sha256::digest(&bytes)[..] != m.digest[..] {
+            return Err(AppError::ObjectStore("对象摘要不一致（9102 路径）".into()));
+        }
+        Ok((bytes, m.mime))
+    }
+
     /// 删除（硬删纪律）：先删行后删对象。**行 = 删除事实的唯一事实源**——行删
     /// 成功后对象删除失败不回滚不让请求失败（`tracing::warn` 落 key 留痕）：残留
     /// 孤儿对象由 GC scan_orphans/purge 兜底回收（attachments 行已消失，对象 key

@@ -63,6 +63,8 @@ pub mod board_dispatch;
 #[cfg(feature = "cluster")]
 pub mod cluster_setup;
 pub mod native_setup;
+#[cfg(feature = "screenshot")]
+pub mod screenshot;
 pub mod tool_hooks;
 pub mod web_fetch;
 
@@ -2740,6 +2742,11 @@ fn build_builtin_toolset(
         web_fetch,
         approvals: Some(approvals),
         tool_results: Some(tool_results),
+        // screenshot 宿主捕获（item 186 期B，feature "screenshot"）：xcap 捕获器
+        // 注入——feature 关 → None → screenshot 工具不注册（三重沉睡的第三重：
+        // 注册面随 feature 与捕获器在场而唤醒）
+        #[cfg(feature = "screenshot")]
+        capturer: crate::screenshot::capturer_if_enabled(),
     });
     let _ = storage; // 附件/产物域工具（V1 上传走 http 代理读，执行层不消费 storage）
     registry
@@ -2778,6 +2785,8 @@ fn build_builtin_toolset(
         web_fetch,
         approvals: Some(approvals),
         tool_results: None,
+        #[cfg(feature = "screenshot")]
+        capturer: crate::screenshot::capturer_if_enabled(),
     });
     let _ = storage;
     registry
@@ -3868,8 +3877,10 @@ Do not copy or re-encode binary content; just report the file path.",
         "browser_screenshot",
         "Take a screenshot of the current page or an element. The PNG is saved \
 server-side in the workspace and the result returns its file path and byte \
-size — there is no base64 payload; `save_to_artifacts`/`artifact_name` are \
-unnecessary (the returned file path is the artifact). Just report the path.",
+size; the screenshot image is also attached to the result, so vision-capable \
+models can view it directly — refer to the attached image instead of the \
+path when you can see it. `save_to_artifacts`/`artifact_name` are unnecessary \
+(the returned file path is the artifact).",
     ),
 ];
 
@@ -4024,6 +4035,18 @@ impl adk_core::Tool for BinaryArtifactTool {
         obj.remove(field);
         obj.insert("path".into(), serde_json::json!(path.display().to_string()));
         obj.insert("bytes".into(), serde_json::json!(bytes.len()));
+        // 期B B1（工具图片通道）：截图产物按框架多模态约定注入 inline_data——
+        // 视觉模型直接「看见」截图（provider convert 原生承载），非视觉模型下由
+        // 视觉防线 callback 静默摘除（agent::vision，纯 JSON 形态不变）。预算：
+        // >4MB 只落盘不注入（截屏限幅教训——PDF base64 灌上下文 1.9 万 token 的
+        // 同源事故面；图片 token 成本另计，超预算视为「大截图」走 path 语义）。
+        // PDF（print_to_pdf）不注入——文本化/转述路径语义保留。
+        if ext == "png" && bytes.len() <= 4 * 1024 * 1024 {
+            return Ok(serde_json::json!({
+                "response": obj,
+                "inline_data": [{ "mime_type": "image/png", "data": bytes }],
+            }));
+        }
         Ok(serde_json::Value::Object(obj))
     }
 }
@@ -5029,6 +5052,64 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// 期B B1 截图注入回归锁：browser_screenshot 落盘行为保留（path/bytes）+
+    /// 按框架多模态约定注入 inline_data（from_tool_result 摘出 → 视觉模型直接
+    /// 看图，response 键为轻量 JSON 无 base64 文本——B4 消除）。PDF 不注入。
+    #[tokio::test]
+    async fn binary_artifact_screenshot_injects_inline_image() {
+        use base64::Engine as _;
+        struct StubPng;
+        #[async_trait::async_trait]
+        impl adk_core::Tool for StubPng {
+            fn name(&self) -> &str {
+                "browser_screenshot"
+            }
+            fn description(&self) -> &str {
+                "stub"
+            }
+            async fn execute(
+                &self,
+                _ctx: Arc<dyn adk_core::ToolContext>,
+                _args: serde_json::Value,
+            ) -> adk_core::Result<serde_json::Value> {
+                let b64 =
+                    base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\npixel");
+                Ok(serde_json::json!({ "success": true, "base64_image": b64 }))
+            }
+        }
+        let root =
+            std::env::temp_dir().join(format!("adk-artifact-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("临时目录失败：{e}"));
+        let tool = super::BinaryArtifactTool {
+            inner: Arc::new(StubPng),
+            workspace_root: root.clone(),
+        };
+        use adk_core::Tool as _;
+        let ctx = AskCtx::new(uuid::Uuid::now_v7(), uuid::Uuid::now_v7(), "call-png");
+        let out = tool
+            .execute(ctx, serde_json::json!({}))
+            .await
+            .unwrap_or_else(|e| panic!("装饰执行失败：{e}"));
+        // from_tool_result 口径自证：图像摘出、response 为轻量 JSON（无 base64 正文）
+        let frd = adk_core::FunctionResponseData::from_tool_result("browser_screenshot", out);
+        assert_eq!(frd.inline_data.len(), 1, "图像随 inline_data 摘出");
+        assert_eq!(frd.inline_data[0].mime_type, "image/png");
+        assert!(
+            frd.response.get("path").is_some() && frd.response.get("base64").is_none(),
+            "path 保留且模型可见面无 base64：{}",
+            frd.response
+        );
+        let path = frd
+            .response
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("落盘读取失败：{e}"));
+        assert_eq!(bytes, b"\x89PNG\r\n\x1a\npixel", "落盘字节一致");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// 字符串预算回归锁：浏览器无上限文本面（extract_text 等）进上下文前必须
     /// 过 OutputGovernor 截断——大页全量文本是同类卡死隐患（模型回灌/回写大字节）。
     #[tokio::test]
@@ -5126,8 +5207,8 @@ mod tests {
         );
         let shot = desc_of("browser_screenshot");
         assert!(
-            shot.contains("no base64 payload"),
-            "screenshot 描述必须勘误：{shot}"
+            shot.contains("attached to the result") && !shot.contains("return as base64"),
+            "screenshot 描述必须勘误（落盘路径 + 图像随结果注入视觉模型）：{shot}"
         );
         let cookie = desc_of("browser_add_cookie");
         assert!(

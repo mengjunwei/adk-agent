@@ -202,6 +202,11 @@ pub struct RunRequest {
 #[ts(export, rename_all = "camelCase")]
 pub struct SteerRequest {
     pub content: String,
+    /// 运行中补图（item 186 期B B3 steer 多模态）：UploadAck.id 引用列表（与
+    /// RunRequest.attachments 同形态——上传先行、run 引用 id）。加字段非破坏
+    /// 不 bump PROTOCOL_VERSION（旧客户端缺字段 → serde default 空数组）。
+    #[serde(default)]
+    pub attachments: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
