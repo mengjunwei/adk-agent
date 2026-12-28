@@ -68,6 +68,8 @@ pub mod screenshot;
 pub mod tool_hooks;
 #[cfg(feature = "vision")]
 pub mod vision_guard;
+#[cfg(feature = "vision")]
+pub mod vision_tools;
 pub mod web_fetch;
 
 /// solo profile 装配（main 现状 serve 装配流程原样移入，含计划 5 已合并的审批/
@@ -442,13 +444,49 @@ pub(crate) async fn build_domain_services(
     } else {
         None
     };
-    let builtin_registry = build_builtin_toolset(
+    // 附件服务（item 150 产物域 + 期C2 视觉工具集字节通道）：上提到 builtin
+    // 工具装配之前——vision_describe/crop/redact/annotate 经同一实例读源图与
+    // 重入库产物（web 域上传/代理读共享）。
+    #[cfg(feature = "attachments")]
+    let artifacts = Some(Arc::new(attachments::artifact::ArtifactService::new(
         storage.clone(),
-        approval_gate.clone(),
-        Some(Arc::clone(&window_slot)),
-        web_fetch,
-        tool_results_store.clone(),
-    );
+        db.as_ref().clone(),
+    )));
+    // 期C2 视觉工具集依赖（feature `vision` + `[vision].enabled` 双层在场才装配；
+    // 域关闭 = None = 四工具缺席）。出站门独立默认 allow 实例（与 native_setup
+    // guardrail 工厂的 gate 同规则不同实例——release 状态各自承载，统一收口登记
+    // 后续演进）。
+    #[cfg(feature = "vision")]
+    let vision_tool_deps: Option<Arc<vision_tools::VisionToolDeps>> = if cfg.vision.enabled {
+        let artifacts = artifacts.clone().unwrap_or_else(|| {
+            panic!("vision 工具集依赖 attachments 能力（feature attachments 必须在场）")
+        });
+        Some(Arc::new(vision_tools::VisionToolDeps::new(
+            artifacts,
+            resolver.clone(),
+            db.as_ref().clone(),
+        )))
+    } else {
+        None
+    };
+    // 视觉工具注册（期C2）：describe（远程视觉模型 governed describe）/crop/
+    // redact/annotate（DeterministicEditor 纯像素）——域关闭零注册。mut 随
+    // feature 面才被消费（default 面注册调用缺席 → allow 兜 unused_mut）。
+    #[allow(unused_mut)]
+    let builtin_registry = {
+        let mut reg = build_builtin_toolset(
+            storage.clone(),
+            approval_gate.clone(),
+            Some(Arc::clone(&window_slot)),
+            web_fetch,
+            tool_results_store.clone(),
+        );
+        #[cfg(feature = "vision")]
+        if let Some(deps) = &vision_tool_deps {
+            vision_tools::register_vision_tools(&mut reg, Arc::clone(deps));
+        }
+        reg
+    };
     // skill allowed-tools 解析快照（skill feature，二期 P2 Task 5）：平台静态工具面
     // 装配期同实例枚举（零重建——code 工具 FileLocks 锁表与主工具面同源）；采集
     // 边界见 skill 装配段模块注释与 [`builtin_tool_snapshot`]。
@@ -604,13 +642,9 @@ pub(crate) async fn build_domain_services(
         .with_tool_results(tool_results_store),
     );
     team_toolsets.start_invalidation_subscription(bus.clone(), shutdown.clone());
-    #[cfg(feature = "attachments")]
-    let artifacts = Some(Arc::new(attachments::artifact::ArtifactService::new(
-        storage.clone(),
-        db.as_ref().clone(),
-    )));
     // 框架标准件出口（item 150）：同一 artifacts 实例的 trait 适配桥——新增注入
-    // 点，不改变任何现有消费路径。
+    // 点，不改变任何现有消费路径。（artifacts 构造已上提至 builtin 工具装配前——
+    // 期C2 视觉工具集共享同一实例）
     #[cfg(feature = "attachments")]
     let adk_artifacts: Option<Arc<dyn adk_artifact::ArtifactService>> =
         artifacts.as_ref().map(|svc| {

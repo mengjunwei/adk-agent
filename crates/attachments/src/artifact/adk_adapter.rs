@@ -219,6 +219,13 @@ fn db_err(e: sea_orm::DbErr) -> AppError {
 /// AppError → 框架 AdkError 映射（细节不透出纪律与 ErrorEnvelope 同口径：
 /// Database/ObjectStore/Internal 等基础设施细节收敛 Internal；调用方数据错误保留消息）。
 fn map_err(e: AppError) -> AdkError {
+    // 基础设施细节不透出，但根因留日志（MediaStore/编辑产物链路排障锚）
+    if matches!(
+        e,
+        AppError::Database(_) | AppError::ObjectStore(_) | AppError::Internal(_)
+    ) {
+        tracing::debug!(error = %e, "adk_adapter 存储操作失败（细节收敛 Internal）");
+    }
     let (category, message) = match &e {
         AppError::NotFound => (ErrorCategory::NotFound, "artifact not found".to_string()),
         AppError::Forbidden => (

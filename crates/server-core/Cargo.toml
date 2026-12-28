@@ -56,7 +56,10 @@ screenshot = ["tools/screenshot", "dep:xcap", "dep:image"]
 # Experimental 标注锁版策略）；运行时 kill switch = [vision].enabled 配置开关
 #（双层自洽——skill 同款）。guardrail 默认 allow 只记审计，与镜像默认一致；
 # 零本地推理（owner 2026-12-28）：严禁混入 onnx/ocr/sam 等本地推理 feature。
-vision = ["dep:adk-vision", "adk-vision/guardrail"]
+# + cloud 面（LlmDescriber——描述后端恒远程视觉模型；拉 adk-model 已有依赖）
+# + dep:adk-artifact（MediaStore 桥——经 attachments 的 AdkArtifactAdapter 接
+#   我方产物存储，编辑产物 artifact 化）
+vision = ["dep:adk-vision", "adk-vision/guardrail", "adk-vision/cloud", "dep:adk-artifact"]
 # 平台后端由 sandbox crate 的 cfg(target_os) 薄路由选择（target-specific 依赖），此处转发开关
 sandbox = ["approval/sandbox"]
 sandbox-linux = ["sandbox"]
@@ -81,6 +84,7 @@ tools.workspace = true              # ToolRegistry/OutputGovernor/ApprovalStore�
 attachments.workspace = true        # AttachmentNormalizer（AgentDeps）
 mcp.workspace = true                # L2 mcp 装配（build_toolset/build_all，契约 F）
 adk-core.workspace = true           # Arc<dyn Toolset> 具名
+adk-tool.workspace = true           # FunctionTool（vision 工具集，期C2）
 adk-session = { workspace = true, features = ["sqlite"] } # scheduler 触发层 SqliteScheduleStore（二期 P2）
 async-trait.workspace = true        # 本地 Toolset 聚合器 trait impl
 agent.workspace = true              # 契约 A/B（AgentService/AgentDeps/StoreSessionLease）
@@ -121,6 +125,10 @@ url.workspace = true                # web_fetch URL 解析/重定向 join
 regex.workspace = true              # web_fetch HTML→markdown 正则管线（ZCode NYa 移植）
 
 [dev-dependencies]
+# vision 工具集测试（vision_tools.rs tests）：测试内现场编码 PNG/读裁剪维度 +
+# 组织基库夹具（fixtures/test-support）
+image.workspace = true
+db-entities = { workspace = true, features = ["test-support"] }
 # shell Ask 事件流路径测试（src 内嵌 #[cfg(test)]）：SQLite 夹具（adjudicate 查
 # shell_rules/approval_rules 表）+ 迁移建全表
 db-core = { workspace = true, features = ["test-support"] }

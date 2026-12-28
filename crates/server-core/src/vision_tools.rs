@@ -1,0 +1,878 @@
+//! 视觉工具集（item 186 期C2，feature `vision`）：vision_describe / vision_crop /
+//! vision_redact / vision_annotate 四工具——图像问答与确定性编辑与主对话解耦。
+//!
+//! 装配（镜像三件套的 V1 对应面）：
+//! - 描述后端 = **会话当前视觉模型**（调用期经 ModelResolver 解析会话模型，
+//!   vision 建档才服务）——LlmDescriber remote 面（cloud feature），走 governed
+//!   path：VisionRuntime + 共享出站门（默认 allow 规则，与 guardrail 同款——
+//!   放行/拒收策略与审计由 EgressGate 一处裁决）。
+//! - 确定性编辑（crop/redact/annotate）= adk-vision `DeterministicEditor`
+//!   （零模型纯像素）经 VisionRuntime 本地 editor 路由——编辑产物经 MediaStore
+//!   （我方 AdkArtifactAdapter 桥——附件即产物存储）artifact 化后重入库为
+//!   新附件（UploadAck.fileId——前端产物卡/回放直接消费）。
+//! - 权限：附件字节读取走与 run/steer 同一属主判定（工具上下文 user_id =
+//!   run 属主——owner 自跑读自身附件；协作者代操作经会话属主身份语义覆盖）。
+//!
+//! 零本地推理（owner 2026-12-28）：描述后端恒远程 provider；编辑为纯像素操作
+//! （DeterministicEditor 无模型）。审批带图证据面（approval_evidence）登记后续演进。
+use std::sync::Arc;
+
+use adk_core::{Tool, ToolContext, ToolEffect};
+use adk_tool::FunctionTool;
+use adk_vision::{
+    BBox, DecodeLimits, DescribeSpec, EditOp, EgressGate, LlmDescriber, MediaScope, MediaStore,
+    Overlay, Rgba, SourceImage, VisionCx, VisionRuntime,
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use attachments::artifact::ArtifactService;
+
+/// 编辑工具产物 PNG 编码上限（与 screenshot inline 预算同档；确定性编辑产物
+/// 通常小于源图——超限拒绝并指路缩小裁剪/区域）。
+const EDIT_OUTPUT_BUDGET_BYTES: usize = 4 * 1024 * 1024;
+
+/// 视觉工具集装配依赖（server-core vision feature 装配段构造）。
+pub(crate) struct VisionToolDeps {
+    /// 附件字节读取与产物重入库（run/steer 同一 ArtifactService 实例）。
+    pub artifacts: Arc<ArtifactService>,
+    /// 框架产物 trait 桥（MediaStore 的 artifact 后端——编辑产物 artifact 化）。
+    pub adk_artifacts: Arc<dyn adk_artifact::ArtifactService>,
+    /// 出站门（描述工具出站图经此放行——默认 allow_private_networks 只记内存
+    /// receipt；与 guardrail 工厂 gate 同规则不同实例，统一收口登记后续演进）。
+    pub gate: Arc<EgressGate>,
+    /// 会话模型解析（描述后端 = 会话当前模型，vision 建档才服务）。
+    pub resolver: Arc<llm::ModelResolver>,
+}
+
+impl VisionToolDeps {
+    /// 装配构造（默认 allow 规则出站门——C1 定稿同款，收紧规则由配置面演进）。
+    pub(crate) fn new(
+        artifacts: Arc<ArtifactService>,
+        resolver: Arc<llm::ModelResolver>,
+        db: db_core::Database,
+    ) -> Self {
+        let gate = Arc::new(EgressGate::new(
+            adk_core::egress::EgressPolicy::allow_private_networks(),
+            adk_vision::EgressConfig::default(),
+            Arc::new(adk_vision::InMemoryEgressRecorder::new()),
+        ));
+        let adk_artifacts: Arc<dyn adk_artifact::ArtifactService> =
+            Arc::new(attachments::artifact::adk_adapter::AdkArtifactAdapter::new(
+                Arc::clone(&artifacts),
+                db.clone(),
+            ));
+        Self {
+            artifacts,
+            adk_artifacts,
+            gate,
+            resolver,
+        }
+    }
+}
+
+/// base_url → 主机段（与 agent 侧 host_of_base_url 同口径；server-core 本地副本
+/// 避免跨 crate 泄漏内部 helper）。
+fn host_of(base_url: &str) -> String {
+    let after_scheme = base_url.split("://").nth(1).unwrap_or(base_url);
+    let host_port = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    let host = host_port.rsplit_once(':').map_or(host_port, |(h, _)| h);
+    if host_port.matches(':').count() > 1 {
+        host_port.to_string()
+    } else {
+        host.to_string()
+    }
+}
+
+fn adk_tool_error(code: &'static str, message: String) -> adk_core::AdkError {
+    adk_core::AdkError::new(
+        adk_core::ErrorComponent::Tool,
+        adk_core::ErrorCategory::InvalidInput,
+        code,
+        message,
+    )
+}
+
+/// 工具上下文 → (tenant, user, session) 三元组（附件寻址与 VisionCx 媒体作用域）。
+fn ids_of(ctx: &Arc<dyn ToolContext>) -> (Uuid, Uuid, Uuid) {
+    let tenant = Uuid::parse_str(ctx.app_name()).unwrap_or_else(|_| Uuid::nil());
+    let user = Uuid::parse_str(ctx.user_id()).unwrap_or_else(|_| Uuid::nil());
+    let session = Uuid::parse_str(ctx.session_id()).unwrap_or_else(|_| Uuid::nil());
+    (tenant, user, session)
+}
+
+/// 媒体作用域 cx（app/user/session —— MediaStore artifact 归属与编辑存储定位）。
+fn vision_cx(ctx: &Arc<dyn ToolContext>) -> VisionCx {
+    let (tenant, user, session) = ids_of(ctx);
+    VisionCx::current().with_media_scope(MediaScope::new(
+        tenant.to_string(),
+        user.to_string(),
+        session.to_string(),
+    ))
+}
+
+/// 会话视觉模型解析（vision 建档才服务；非视觉会话 → 工具错误指路换视觉模型
+/// ——与入口门文案同语义。零本地推理：恒远程 provider）。
+async fn describer_llm(
+    deps: &VisionToolDeps,
+    ctx: &Arc<dyn ToolContext>,
+) -> adk_core::Result<(Arc<dyn adk_core::Llm>, String)> {
+    let (tenant, _user, session) = ids_of(ctx);
+    let resolved = deps
+        .resolver
+        .resolve(tenant, None, session)
+        .await
+        .map_err(|e| adk_tool_error("tool.vision.model_unavailable", e.to_string()))?;
+    if !resolved.vision.conservative_bool() {
+        return Err(adk_tool_error(
+            "tool.vision.model_unavailable",
+            "当前模型不支持图片输入：请换用视觉模型后再调用视觉工具".into(),
+        ));
+    }
+    let host = host_of(&resolved.base_url);
+    let llm = llm::ProviderFactory::build(&resolved)
+        .map_err(|e| adk_tool_error("tool.vision.model_unavailable", e.to_string()))?;
+    Ok((llm, host))
+}
+
+/// 描述/编辑共用运行时（每调用构建——构造轻量：builder + 路由注册；跨调用
+/// 状态只有出站门 receipt 与 MediaStore，二者按依赖注入持久）。
+fn runtime_for(
+    deps: &VisionToolDeps,
+    llm: Option<(Arc<dyn adk_core::Llm>, String)>,
+) -> adk_core::Result<VisionRuntime> {
+    let mut b = VisionRuntime::builder()
+        .editor(Arc::new(adk_vision::DeterministicEditor::new()))
+        .shared_egress_gate(Arc::clone(&deps.gate))
+        .media_store(MediaStore::new(Arc::clone(&deps.adk_artifacts)));
+    if let Some((llm, host)) = llm {
+        let describer = LlmDescriber::remote_with_hosts(llm, [host])
+            .map_err(|e| adk_tool_error("tool.vision.describer_failed", e.to_string()))?;
+        b = b.remote_describer(Arc::new(describer));
+    }
+    b.build()
+        .map_err(|e| adk_tool_error("tool.vision.runtime_failed", e.to_string()))
+}
+
+async fn load_source_image(
+    deps: &VisionToolDeps,
+    ctx: &Arc<dyn ToolContext>,
+    file_id: &str,
+) -> adk_core::Result<SourceImage> {
+    let id = Uuid::parse_str(file_id)
+        .map_err(|e| adk_tool_error("tool.vision.invalid_file", format!("fileId 非法：{e}")))?;
+    let (_tenant, user, _session) = ids_of(ctx);
+    // 附件读取：属主直读；D5 代操作（协作者跑属主会话）经会话属主身份兜底——
+    // user_id 即 run 属主，read_in_session 语义与 load_attachments 同款。
+    let (bytes, _mime) = match deps.artifacts.read(user, false, id).await {
+        Ok(v) => v,
+        Err(util::AppError::Forbidden) => deps
+            .artifacts
+            .read_in_session(user, false, id, user, true)
+            .await
+            .map_err(|e| adk_tool_error("tool.vision.read_failed", e.to_string()))?,
+        Err(e) => return Err(adk_tool_error("tool.vision.read_failed", e.to_string())),
+    };
+    SourceImage::decode(&bytes, &DecodeLimits::default())
+        .map_err(|e| adk_tool_error("tool.vision.decode_failed", e.to_string()))
+}
+
+/// vision_describe：图像问答（governed describe——图像经出站门放行，规则与审计
+/// 一处裁决；区域定位按后端适配器能力，无适配器时框架拒答区域不瞎猜坐标系）。
+pub(crate) fn vision_describe_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
+    Arc::new(
+        FunctionTool::new(
+            "vision_describe",
+            "Ask a vision model about an uploaded image (independent of the main \
+             conversation). Args: fileId (the image), prompt (the question or \
+             instruction). Returns the answer text.",
+            move |ctx: Arc<dyn ToolContext>, args: Value| {
+                let deps = Arc::clone(&deps);
+                async move {
+                    let file_id = args
+                        .get("fileId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let prompt = args
+                        .get("prompt")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    if file_id.is_empty() || prompt.is_empty() {
+                        return Err(adk_tool_error(
+                            "tool.vision.invalid_arguments",
+                            "fileId 与 prompt 必填".into(),
+                        ));
+                    }
+                    // 模型能力门先行（非视觉会话直接指路，不读图）；随后 governed
+                    // describe（出站门放行 + 远程视觉模型）。
+                    let llm_host = describer_llm(&deps, &ctx).await?;
+                    let source = load_source_image(&deps, &ctx, &file_id).await?;
+                    let runtime = runtime_for(&deps, Some(llm_host))?;
+                    let cx = vision_cx(&ctx);
+                    let spec = DescribeSpec::new(prompt);
+                    let out = runtime
+                        .describe(&cx, &[&source], &spec)
+                        .await
+                        .map_err(|e| {
+                            adk_tool_error("tool.vision.describe_failed", e.to_string())
+                        })?;
+                    let text = out
+                        .value
+                        .text
+                        .clone()
+                        .unwrap_or_else(|| "（描述无文本结果）".into());
+                    Ok(json!({ "answer": text }))
+                }
+            },
+        )
+        .with_read_only(true)
+        .with_effect(ToolEffect::ReadOnly),
+    )
+}
+
+/// 编辑产物尾段：Edited.source（编辑后像素）→ PNG → 附件重入库 → 结果 JSON
+/// （fileId 供前端产物卡/后续视觉工具链式处理；归属=工具上下文三元组——
+/// owner 可经 /api/files/{fileId} 属主读取）。
+async fn store_edited(
+    deps: &VisionToolDeps,
+    ctx: &Arc<dyn ToolContext>,
+    label: &str,
+    edited_source: &SourceImage,
+) -> adk_core::Result<Value> {
+    let png = edited_source
+        .pixels()
+        .encode_png()
+        .map_err(|e| adk_tool_error("tool.vision.encode_failed", e.to_string()))?;
+    if png.len() > EDIT_OUTPUT_BUDGET_BYTES {
+        return Err(adk_tool_error(
+            "tool.vision.encode_failed",
+            format!(
+                "编辑产物超过 {0}MB 上限：请缩小裁剪/区域",
+                EDIT_OUTPUT_BUDGET_BYTES / (1024 * 1024)
+            ),
+        ));
+    }
+    let (tenant, user, session) = ids_of(ctx);
+    let digest = *edited_source.digest().as_bytes();
+    let mut digest_hex = String::with_capacity(64);
+    for b in &digest {
+        digest_hex.push_str(&format!("{b:02x}"));
+    }
+    let ack = deps
+        .artifacts
+        .store(
+            tenant,
+            user,
+            (session != Uuid::nil()).then_some(session),
+            &format!("vision-{label}-{}.png", Uuid::now_v7().simple()),
+            png,
+        )
+        .await
+        .map_err(|e| adk_tool_error("tool.vision.store_failed", e.to_string()))?;
+    Ok(json!({
+        "fileId": ack.id,
+        "mime": ack.mime,
+        "size": ack.size,
+        "digest": format!("sha256:{digest_hex}"),
+        "note": "编辑产物已入库为新附件，可经 /api/files/{fileId} 读取或继续视觉工具处理",
+    }))
+}
+
+/// bbox 参数解析（{x0,y0,x1,y1} 源像素浮点；非法即工具错误——模型可自纠重发）。
+fn bbox_of(v: &Value, label: &str) -> adk_core::Result<BBox> {
+    let read = |k: &str| -> adk_core::Result<f64> {
+        v.get(k).and_then(Value::as_f64).ok_or_else(|| {
+            adk_tool_error(
+                "tool.vision.invalid_arguments",
+                format!("{label}.{k} 必填（数字，源像素坐标）"),
+            )
+        })
+    };
+    let (x0, y0, x1, y1) = (read("x0")?, read("y0")?, read("x1")?, read("y1")?);
+    Ok(BBox::new(x0 as f32, y0 as f32, x1 as f32, y1 as f32))
+}
+
+async fn run_edit(
+    deps: &VisionToolDeps,
+    ctx: &Arc<dyn ToolContext>,
+    file_id: &str,
+    op: EditOp,
+    label: &'static str,
+) -> adk_core::Result<Value> {
+    let source = load_source_image(deps, ctx, file_id).await?;
+    let runtime = runtime_for(deps, None)?;
+    let cx = vision_cx(ctx);
+    let out = runtime
+        .edit(&cx, &source, &op, &adk_vision::CallOptions::default())
+        .await
+        .map_err(|e| adk_tool_error("tool.vision.edit_failed", e.to_string()))?;
+    // 溯源（镜像 Provenance::Derived 同构——产物 digest 进结果；ArtifactRef 挂
+    // MediaStore 版本面，artifact:// uri 演进随 MediaStore 归并登记）
+    store_edited(deps, ctx, label, &out.value.source).await
+}
+
+fn file_id_of(args: &Value) -> adk_core::Result<String> {
+    let file_id = args
+        .get("fileId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if file_id.is_empty() {
+        return Err(adk_tool_error(
+            "tool.vision.invalid_arguments",
+            "fileId 必填".into(),
+        ));
+    }
+    Ok(file_id)
+}
+
+fn regions_of(args: &Value) -> adk_core::Result<Vec<BBox>> {
+    let arr = args
+        .get("regions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            adk_tool_error(
+                "tool.vision.invalid_arguments",
+                "regions 必填（[{x0,y0,x1,y1}, …]）".into(),
+            )
+        })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for r in arr {
+        out.push(bbox_of(r, "region")?);
+    }
+    Ok(out)
+}
+
+/// vision_crop：裁剪（源像素 bbox）。
+pub(crate) fn vision_crop_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
+    Arc::new(
+        FunctionTool::new(
+            "vision_crop",
+            "Crop an uploaded image to a box. Args: fileId, bbox {x0,y0,x1,y1} \
+             (source pixels). Returns the new attachment's fileId.",
+            move |ctx: Arc<dyn ToolContext>, args: Value| {
+                let deps = Arc::clone(&deps);
+                async move {
+                    let file_id = file_id_of(&args)?;
+                    let bbox = bbox_of(
+                        args.get("bbox").ok_or_else(|| {
+                            adk_tool_error("tool.vision.invalid_arguments", "bbox 必填".into())
+                        })?,
+                        "bbox",
+                    )?;
+                    run_edit(&deps, &ctx, &file_id, EditOp::Crop { bbox }, "crop").await
+                }
+            },
+        )
+        .with_read_only(true)
+        .with_effect(ToolEffect::ReadOnly),
+    )
+}
+
+/// vision_redact：区域填黑（不可逆 redaction）。
+pub(crate) fn vision_redact_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
+    Arc::new(
+        FunctionTool::new(
+            "vision_redact",
+            "Redact regions of an uploaded image by filling them solid black \
+             (irreversible). Args: fileId, regions: [{x0,y0,x1,y1}, …]. Returns \
+             the new attachment's fileId.",
+            move |ctx: Arc<dyn ToolContext>, args: Value| {
+                let deps = Arc::clone(&deps);
+                async move {
+                    let file_id = file_id_of(&args)?;
+                    let op = EditOp::Redact {
+                        regions: regions_of(&args)?,
+                        color: Rgba([0, 0, 0, 255]),
+                    };
+                    run_edit(&deps, &ctx, &file_id, op, "redact").await
+                }
+            },
+        )
+        .with_read_only(true)
+        .with_effect(ToolEffect::ReadOnly),
+    )
+}
+
+/// vision_annotate：框选标注（bbox 描框，红线 3px——框内像素不变）。
+pub(crate) fn vision_annotate_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
+    Arc::new(
+        FunctionTool::new(
+            "vision_annotate",
+            "Draw red box outlines over regions of an uploaded image (pixels \
+             inside unchanged). Args: fileId, regions: [{x0,y0,x1,y1}, …]. \
+             Returns the new attachment's fileId.",
+            move |ctx: Arc<dyn ToolContext>, args: Value| {
+                let deps = Arc::clone(&deps);
+                async move {
+                    let file_id = file_id_of(&args)?;
+                    let overlays = regions_of(&args)?
+                        .into_iter()
+                        .map(|bbox| Overlay::Box {
+                            bbox,
+                            color: Rgba([220, 38, 38, 255]),
+                            thickness: 3,
+                        })
+                        .collect();
+                    run_edit(
+                        &deps,
+                        &ctx,
+                        &file_id,
+                        EditOp::Annotate { overlays },
+                        "annotate",
+                    )
+                    .await
+                }
+            },
+        )
+        .with_read_only(true)
+        .with_effect(ToolEffect::ReadOnly),
+    )
+}
+
+/// 装配入口：四工具注册（feature `vision` + `[vision].enabled` 双层在场才注册；
+/// 域关闭零注册——工具缺席模型自然不调用）。
+pub(crate) fn register_vision_tools(reg: &mut tools::ToolRegistry, deps: Arc<VisionToolDeps>) {
+    reg.register(vision_describe_tool(Arc::clone(&deps)));
+    reg.register(vision_crop_tool(Arc::clone(&deps)));
+    reg.register(vision_redact_tool(Arc::clone(&deps)));
+    reg.register(vision_annotate_tool(deps));
+}
+
+#[cfg(all(test, feature = "vision"))]
+mod tests {
+    use super::*;
+    use adk_core::{CallbackContext, Content, ReadonlyContext};
+    use base64::Engine as _;
+    use sea_orm::{ActiveModelTrait, Set};
+    use std::sync::Arc as StdArc;
+
+    /// 工具上下文占位（app/user/session 三元组寻址——vision 工具据此读附件与
+    /// 解析会话模型）。
+    struct TestToolCtx {
+        app: String,
+        user: String,
+        session: String,
+    }
+    impl ReadonlyContext for TestToolCtx {
+        fn invocation_id(&self) -> &str {
+            "t"
+        }
+        fn agent_name(&self) -> &str {
+            "t"
+        }
+        fn user_id(&self) -> &str {
+            &self.user
+        }
+        fn app_name(&self) -> &str {
+            &self.app
+        }
+        fn session_id(&self) -> &str {
+            &self.session
+        }
+        fn branch(&self) -> &str {
+            ""
+        }
+        fn user_content(&self) -> &Content {
+            static EMPTY: std::sync::OnceLock<Content> = std::sync::OnceLock::new();
+            EMPTY.get_or_init(|| Content::new("user"))
+        }
+    }
+    impl CallbackContext for TestToolCtx {
+        fn artifacts(&self) -> Option<StdArc<dyn adk_core::Artifacts>> {
+            None
+        }
+    }
+    #[async_trait::async_trait]
+    impl ToolContext for TestToolCtx {
+        fn function_call_id(&self) -> &str {
+            "t-call"
+        }
+        fn actions(&self) -> adk_core::EventActions {
+            adk_core::EventActions::default()
+        }
+        fn set_actions(&self, _actions: adk_core::EventActions) {}
+        async fn search_memory(
+            &self,
+            _query: &str,
+        ) -> adk_core::Result<Vec<adk_core::MemoryEntry>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn png_bytes(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(w, h, image::Rgba(rgba))
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .unwrap_or_else(|e| panic!("png 编码: {e}"));
+        buf.into_inner()
+    }
+
+    /// 夹具：临时库 + 真 DbModelSource（vision 建档模型）+ ArtifactService
+    ///（local 对象存储系统临时目录）+ 全局 mock 视觉模型。
+    async fn fixture() -> (
+        Arc<VisionToolDeps>,
+        Uuid,
+        Uuid,
+        Uuid,
+        Arc<llm::test_support::MockLlm>,
+        std::path::PathBuf,
+    ) {
+        struct KProvider;
+        impl util::crypto::KeyProvider for KProvider {
+            fn master_key(&self) -> util::AppResult<[u8; 32]> {
+                Ok([7u8; 32])
+            }
+        }
+        let dir =
+            std::env::temp_dir().join(format!("adk-vision-tools-{}", Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let dsn = format!(
+            "sqlite://{}?mode=rwc",
+            dir.join("t.db").display().to_string().replace('\\', "/")
+        );
+        let db = db_core::Database::connect(&config::DatabaseSection {
+            backend: "sqlite".into(),
+            dsn,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("db: {e}"));
+        db_migration::migrate(&db)
+            .await
+            .unwrap_or_else(|e| panic!("migrate: {e}"));
+        // 组织基座行（FK 父链：providers.owner_user_id → users）
+        let org = db_entities::fixtures::seed_org_new(db.conn(), false).await;
+        let tenant = org.tenant;
+        let user = org.owner;
+        // 会话行（attachments.session_id FK + MediaScope 定位——项目/供应商锚齐）
+        let project =
+            db_entities::fixtures::seed_project(db.conn(), org.tenant, org.team, org.owner).await;
+        let provider_row =
+            db_entities::fixtures::seed_provider(db.conn(), org.tenant, org.team, org.owner).await;
+        let session = Uuid::now_v7();
+        let now = chrono::Utc::now();
+        db_entities::sessions::ActiveModel {
+            id: Set(session),
+            tenant_id: Set(tenant),
+            owner_user_id: Set(user),
+            team_id: Set(org.team),
+            visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+            project_id: Set(project),
+            provider_id: Set(provider_row),
+            title: Set(Some("vision-tools-test".into())),
+            model_id: Set(None),
+            settings: Set(None),
+            source: Set(1),
+            fork_session_id: Set(None),
+            fork_ordinal: Set(None),
+            last_active_at: Set(now),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("session 行: {e}"));
+        // 建档：provider（真信封密钥）+ vision 模型（租户默认）
+        let provider_id = Uuid::now_v7();
+        let sealed = util::crypto::envelope::seal(
+            &[7u8; 32],
+            b"sk-vision-tools",
+            &llm::api_key_aad(tenant, provider_id),
+        )
+        .unwrap_or_else(|e| panic!("seal: {e}"));
+        db_entities::llm_providers::ActiveModel {
+            id: Set(provider_id),
+            tenant_id: Set(tenant),
+            name: Set("vision-tools-prov".into()),
+            protocol: Set(1),
+            base_url: Set("https://vision-mock.example.test/v1".into()),
+            api_key_enc: Set(Some(sealed)),
+            key_suffix: Set(None),
+            enabled: Set(true),
+            team_id: Set(org.team),
+            visibility: Set(1),
+            owner_user_id: Set(user),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("prov: {e}"));
+        let model_id = Uuid::now_v7();
+        db_entities::llm_models::ActiveModel {
+            id: Set(model_id),
+            tenant_id: Set(tenant),
+            provider_id: Set(provider_id),
+            model_key: Set("vision-mock".into()),
+            display_name: Set("视觉 mock".into()),
+            capabilities: Set(Some(serde_json::json!({
+                "context_window": 64_000u64,
+                "vision": true,
+                "thinking": true,
+            }))),
+            default_chat_model_id: Set(Some(model_id)),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("model: {e}"));
+
+        let artifacts = Arc::new(ArtifactService::new(
+            transcript::storage::ObjectStorage::new(&config::StorageSection {
+                backend: "local".into(),
+                endpoint: dir.join("obj").display().to_string(),
+                bucket: String::new(),
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("storage: {e}")),
+            db.clone(),
+        ));
+        let resolver = Arc::new(llm::ModelResolver::new(Arc::new(llm::DbModelSource::new(
+            db.clone(),
+            Arc::new(KProvider),
+        ))));
+        let mock = Arc::new(llm::test_support::MockLlm::new(
+            "vision-mock",
+            vec![vec![{
+                let mut r = adk_core::LlmResponse::new(
+                    Content::new("model").with_text("图中是一个纯色方块"),
+                );
+                r.turn_complete = true;
+                r
+            }]],
+        ));
+        llm::test_support::install_default(mock.clone() as Arc<dyn adk_core::Llm>);
+        let deps = Arc::new(VisionToolDeps::new(artifacts, resolver, db));
+        (deps, tenant, user, session, mock, dir)
+    }
+
+    /// 三段串行（install_default 全局 mock 跨用例互斥——并行装各自 mock 会竞态
+    /// 覆盖，ChatPage 流测试同款教训）：describe 正链 → crop 产物链 → 非视觉拒绝。
+    #[tokio::test]
+    async fn vision_tools_governed_paths() {
+        vision_describe_answers_via_governed_runtime().await;
+        vision_crop_produces_stored_derived_attachment().await;
+        vision_tools_refuse_non_vision_session_model().await;
+    }
+
+    async fn vision_describe_answers_via_governed_runtime() {
+        let (deps, tenant, user, session, mock, dir) = fixture().await;
+        let png = png_bytes(4, 4, [10, 20, 30, 255]);
+        let ack = deps
+            .artifacts
+            .store(tenant, user, None, "src.png", png)
+            .await
+            .unwrap_or_else(|e| panic!("上传: {e}"));
+        let tool = vision_describe_tool(Arc::clone(&deps));
+        let ctx: StdArc<dyn ToolContext> = StdArc::new(TestToolCtx {
+            app: tenant.to_string(),
+            user: user.to_string(),
+            session: session.to_string(),
+        });
+        let out = tool
+            .execute(
+                ctx,
+                serde_json::json!({ "fileId": ack.id, "prompt": "图里是什么？" }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("describe 执行: {e}"));
+        assert_eq!(out["answer"], "图中是一个纯色方块", "描述回答: {out}");
+        assert_eq!(mock.recorded().len(), 1, "一次模型调用");
+        // 出站面自证：模型请求携带 InlineData（放行后的图）+ 轻量 prompt
+        let req = &mock.recorded()[0];
+        let has_image = req.contents.iter().any(|c| {
+            c.parts
+                .iter()
+                .any(|p| matches!(p, adk_core::Part::InlineData { mime_type, .. } if mime_type.starts_with("image/")))
+        });
+        assert!(has_image, "描述请求携带图像 InlineData");
+        llm::test_support::reset_default();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn vision_crop_produces_stored_derived_attachment() {
+        let (deps, tenant, user, session, _mock, dir) = fixture().await;
+        let png = png_bytes(8, 6, [1, 2, 3, 255]);
+        let ack = deps
+            .artifacts
+            .store(tenant, user, Some(session), "src.png", png)
+            .await
+            .unwrap_or_else(|e| panic!("上传: {e}"));
+        let tool = vision_crop_tool(Arc::clone(&deps));
+        let ctx: StdArc<dyn ToolContext> = StdArc::new(TestToolCtx {
+            app: tenant.to_string(),
+            user: user.to_string(),
+            session: session.to_string(),
+        });
+        let out = tool
+            .execute(
+                ctx,
+                serde_json::json!({
+                    "fileId": ack.id,
+                    "bbox": { "x0": 0.0, "y0": 0.0, "x1": 4.0, "y1": 6.0 },
+                }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("crop 执行: {e}"));
+        let file_id = out["fileId"].as_str().unwrap_or_default().to_string();
+        assert!(!file_id.is_empty(), "crop 产出新 fileId: {out}");
+        let new_id = Uuid::parse_str(&file_id).unwrap_or_else(|e| panic!("uuid: {e}"));
+        let (bytes, mime) = deps
+            .artifacts
+            .read(user, false, new_id)
+            .await
+            .unwrap_or_else(|e| panic!("产物读回: {e}"));
+        assert_eq!(mime, "image/png");
+        // 裁剪维度 = bbox（4×6）
+        let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()
+            .unwrap_or_else(|e| panic!("格式: {e}"))
+            .into_dimensions()
+            .unwrap_or_else(|e| panic!("dims: {e}"));
+        assert_eq!((w, h), (4, 6), "裁剪维度：{w}×{h}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn vision_tools_refuse_non_vision_session_model() {
+        struct KProvider;
+        impl util::crypto::KeyProvider for KProvider {
+            fn master_key(&self) -> util::AppResult<[u8; 32]> {
+                Ok([7u8; 32])
+            }
+        }
+        let dir =
+            std::env::temp_dir().join(format!("adk-vision-tools-nv-{}", Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let dsn = format!(
+            "sqlite://{}?mode=rwc",
+            dir.join("t.db").display().to_string().replace('\\', "/")
+        );
+        let db = db_core::Database::connect(&config::DatabaseSection {
+            backend: "sqlite".into(),
+            dsn,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("db: {e}"));
+        db_migration::migrate(&db)
+            .await
+            .unwrap_or_else(|e| panic!("migrate: {e}"));
+        let org = db_entities::fixtures::seed_org_new(db.conn(), false).await;
+        let tenant = org.tenant;
+        let user = org.owner;
+        // 会话行（attachments.session_id FK + MediaScope 定位——项目/供应商锚齐）
+        let project =
+            db_entities::fixtures::seed_project(db.conn(), org.tenant, org.team, org.owner).await;
+        let provider_row =
+            db_entities::fixtures::seed_provider(db.conn(), org.tenant, org.team, org.owner).await;
+        let session = Uuid::now_v7();
+        let now = chrono::Utc::now();
+        db_entities::sessions::ActiveModel {
+            id: Set(session),
+            tenant_id: Set(tenant),
+            owner_user_id: Set(user),
+            team_id: Set(org.team),
+            visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+            project_id: Set(project),
+            provider_id: Set(provider_row),
+            title: Set(Some("vision-tools-test".into())),
+            model_id: Set(None),
+            settings: Set(None),
+            source: Set(1),
+            fork_session_id: Set(None),
+            fork_ordinal: Set(None),
+            last_active_at: Set(now),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("session 行: {e}"));
+        let provider_id = Uuid::now_v7();
+        let sealed = util::crypto::envelope::seal(
+            &[7u8; 32],
+            b"sk-nv",
+            &llm::api_key_aad(tenant, provider_id),
+        )
+        .unwrap_or_else(|e| panic!("seal: {e}"));
+        db_entities::llm_providers::ActiveModel {
+            id: Set(provider_id),
+            tenant_id: Set(tenant),
+            name: Set("nv-prov".into()),
+            protocol: Set(1),
+            base_url: Set("https://nv.example.test/v1".into()),
+            api_key_enc: Set(Some(sealed)),
+            key_suffix: Set(None),
+            enabled: Set(true),
+            team_id: Set(org.team),
+            visibility: Set(1),
+            owner_user_id: Set(user),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("prov: {e}"));
+        let model_id = Uuid::now_v7();
+        db_entities::llm_models::ActiveModel {
+            id: Set(model_id),
+            tenant_id: Set(tenant),
+            provider_id: Set(provider_id),
+            model_key: Set("text-only".into()),
+            display_name: Set("纯文本".into()),
+            capabilities: Set(Some(serde_json::json!({
+                "context_window": 64_000u64,
+                "vision": false,
+                "thinking": false,
+            }))),
+            default_chat_model_id: Set(Some(model_id)),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("model: {e}"));
+        let artifacts = Arc::new(ArtifactService::new(
+            transcript::storage::ObjectStorage::new(&config::StorageSection {
+                backend: "local".into(),
+                endpoint: dir.join("obj").display().to_string(),
+                bucket: String::new(),
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("storage: {e}")),
+            db.clone(),
+        ));
+        let resolver = Arc::new(llm::ModelResolver::new(Arc::new(llm::DbModelSource::new(
+            db.clone(),
+            Arc::new(KProvider),
+        ))));
+        llm::test_support::install_default(Arc::new(llm::test_support::MockLlm::new(
+            "nv-mock",
+            vec![],
+        )) as Arc<dyn adk_core::Llm>);
+        let deps = Arc::new(VisionToolDeps::new(artifacts, resolver, db));
+        let tool = vision_describe_tool(Arc::clone(&deps));
+        let ctx: StdArc<dyn ToolContext> = StdArc::new(TestToolCtx {
+            app: tenant.to_string(),
+            user: user.to_string(),
+            session: session.to_string(),
+        });
+        let out = tool
+            .execute(
+                ctx,
+                serde_json::json!({ "fileId": Uuid::now_v7().to_string(), "prompt": "q" }),
+            )
+            .await;
+        let err = out.err().unwrap_or_else(|| panic!("非视觉会话应拒绝"));
+        assert!(
+            err.message.contains("不支持图片输入"),
+            "错误文案指路换视觉模型：{err}"
+        );
+        llm::test_support::reset_default();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// base64 引用锚（digest 字段形态锁——防未用 import 告警的等价消费位）。
+    #[test]
+    fn base64_engine_reference() {
+        let enc = base64::engine::general_purpose::STANDARD.encode(b"anchor");
+        assert_eq!(enc, "YW5jaG9y");
+    }
+}
