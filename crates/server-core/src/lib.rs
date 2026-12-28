@@ -511,9 +511,14 @@ pub(crate) async fn build_domain_services(
     let mut members: Vec<Arc<dyn adk_core::Toolset>> = Vec::new();
     // web_fetch 桥（联网抓取域，[web_fetch] enabled 开关）：服务端进程直抓公网
     // URL——rustls TLS 与沙箱受限令牌的 Schannel 缺陷无关；SSRF 三层门 + 审批
-    // 包装（ApprovalWebFetchTool）在工具面，模型解析按调用惰性走租户默认
+    // 包装（ApprovalWebFetchTool）在工具面，模型解析按调用惰性走租户默认。
+    // 出口 UA：默认描述性自报（adk-agent/<版本> (+repo)）；[web_fetch] user_agent
+    // 非空则覆盖（UA 嗅探 WAF 部署换浏览器形态，空/空白回默认）
     let web_fetch: Option<Arc<dyn tools::builtin::WebFetcher>> = if cfg.web_fetch.enabled {
-        Some(Arc::new(web_fetch::WebFetchBridge::new(resolver.clone())?))
+        Some(Arc::new(web_fetch::WebFetchBridge::with_user_agent(
+            resolver.clone(),
+            &cfg.web_fetch.user_agent,
+        )?))
     } else {
         None
     };

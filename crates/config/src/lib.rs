@@ -675,13 +675,17 @@ pub enum AutoConsumeMode {
 /// `[web_fetch]` 段：联网抓取域。enabled=true 时注册 web_fetch 内置工具
 ///（服务端进程直抓公网 URL → markdown → 小模型按 prompt 回答；SSRF egress
 /// 守卫 fail-closed；审批默认 Ask、standing rule 按域名记住、文档域预白名单
-/// 免审批）。无额外参数——管线档位（截断/超时/缓存 TTL）随 ZCode 对齐规格
-/// 固定，后续需要再扩段。
+/// 免审批）。user_agent 缺省为内置描述性自报 UA（adk-agent/<版本> (+repo)）；
+/// UA 嗅探 WAF 部署可覆盖为浏览器形态（真机回归：部分站点对自报 UA 降级出
+/// JS 空壳页）。管线其余档位（截断/超时/缓存 TTL）随 ZCode 对齐规格固定。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, rename_all = "lowercase")]
 pub struct WebFetchSection {
     /// 总开关：false 时工具不注册（capability 面缺席）
     pub enabled: bool,
+    /// 出口 UA 覆盖：空/缺省 = 内置描述性自报 UA（adk-agent/<版本> (+repo url)）；
+    /// UA 嗅探 WAF 部署可设浏览器形态 UA（BROWSER_USER_AGENT 同款）
+    pub user_agent: String,
 }
 
 /// `[browser]` 段：真浏览器域（adk-browser，WebDriver/thirtyfour 驱动）。
