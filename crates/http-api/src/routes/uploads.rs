@@ -2,6 +2,7 @@
 use axum::extract::{Multipart, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use sea_orm::EntityTrait;
 use uuid::Uuid;
 
 use crate::context::TeamCtx;
@@ -76,7 +77,8 @@ pub async fn get_file(
 /// 见 attachments::artifact::delete 文档）。权限与读路径（get_file →
 /// artifacts.read）同款边界：属主 ∨ 平台管理员，非属主 403、不存在/已删 404
 /// （防探测）。被会话引用的附件允许删除（FK SET NULL + 会话侧卡面静默降级，
-/// 理由见 delete_checked 文档）。写请求经审计中间件自动落行（DELETE → delete）。
+/// 理由见 delete_checked 文档）。写请求经审计中间件自动落行（DELETE → delete；
+/// 作用域写入见下方审计直写注释——6eccf1c「自动落行」声明以本直写为前提）。
 pub async fn delete_file(
     State(state): State<AppState>,
     Auth(p): Auth,
@@ -88,6 +90,21 @@ pub async fn delete_file(
             &new_trace_id(),
         );
     };
+    // 审计作用域直写（QA 真机窄回归实证缺口：本路由族无 TeamCtx/SessionCtx 类
+    // 提取器 → AuditScopeCell 无人写入 → tenant=None 被 audit 域 Validation 拒行
+    // → DELETE 面审计覆盖为零——audit_mw 模块注释「返工对照发现 #9」同根因链，
+    // 修复=参照 load_session_ctx 漏斗的 set_audit_scope 直写）。行存在即写：
+    // 200/403 拒绝路径同覆盖（先设作用域后判权限，与会话域同型）；幽灵 id
+    // （404）无从解析租户不落行，与会话域 404 同型。团队=None：attachments 行
+    // 用户全局寻址、无 team 列（租户级资源 TenantCtx set_tenant 单参形态同形，
+    // E 件归属标注 ② teamId=None 语义）。行读失败静默（作用域 best-effort——
+    // 真实 DB 故障由紧随的 delete_checked 以统一错误面暴露）。
+    if let Ok(Some(row)) = db_entities::attachments::Entity::find_by_id(id)
+        .one(state.db.conn())
+        .await
+    {
+        crate::middleware::audit_mw::set_audit_scope(row.tenant_id, None);
+    }
     match artifacts
         .delete_checked(p.user_id, p.is_platform_admin, id)
         .await

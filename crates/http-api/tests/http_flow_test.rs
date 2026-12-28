@@ -1384,6 +1384,54 @@ async fn delete_file_permission_matrix_and_probe_404() {
     assert_eq!(resp.status(), StatusCode::NOT_FOUND, "幽灵 id 404");
 }
 
+/// DELETE /api/files/{id} 审计行（QA 真机窄回归放行前实证缺口回归锚）：修复前
+/// 本路由族无 TeamCtx 类提取器 → AuditScopeCell 无人写入 → tenant=None 被 audit
+/// 域 Validation 拒行——同窗七次 DELETE 零审计行（sessions.delete 有行对照）。
+/// 修复=delete_file 行存在即 set_audit_scope 直写；断言条目落 operation/
+/// resource + tenant（行自携租户）+ team（None——attachments 用户全局寻址无
+/// team 列，租户级资源 TenantCtx set_tenant 同形）。
+#[tokio::test]
+async fn delete_file_lands_audit_row_with_tenant_scope() {
+    let (mut st, tenant, team_var) = http_api::test_support::minimal_state().await;
+    let recorder = http_api::test_support::CollectingRecorder::new();
+    st.inject_audit(recorder.clone());
+    let app = http_api::build_router(st.clone());
+    let token = login_token(&app).await;
+    let fid = upload_png(&app, &token, team_var, "audit.png").await;
+    let fid_uuid = uuid::Uuid::parse_str(&fid).unwrap_or_else(|e| panic!("fid 非法: {e}"));
+    // 属主成功删除（HTTP 200 先行自证）
+    let resp = send(
+        &app,
+        empty_req(Method::DELETE, &format!("/api/files/{fid}"), Some(&token)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "属主删除应 200");
+    // 审计落条目异步（tokio::spawn）——轮询至齐或超时（audit_mw_records_team_tenant 同款）
+    let mut entry: Option<http_api::audit::AuditEntry> = None;
+    for _ in 0..60 {
+        for e in recorder.snapshot() {
+            if e.operation == "files.delete" && e.resource_id == Some(fid_uuid) {
+                entry = Some(e.clone());
+            }
+        }
+        if entry.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let entry = entry.unwrap_or_else(|| panic!("DELETE /api/files 必落审计条目（QA 缺口回归锚）"));
+    assert_eq!(
+        entry.tenant_id,
+        Some(tenant),
+        "审计租户 = 行自携租户（修复点：无 TeamCtx 路由的 scope 直写）"
+    );
+    assert_eq!(
+        entry.team_id, None,
+        "attachments 无 team 列 → teamId None（租户级资源同形，E 件归属标注 ②）"
+    );
+    assert_eq!(entry.resource_type, "files", "resource_type = 路径域段");
+}
+
 /// ask-answer 回填：未知等待项（UUID 与 call_id 形态同形）→ 200 + 4101 幂等丢弃回执。
 /// 【goal P2 Task 2 连带修订留痕】原"非 UUID approvalId → 400"分支随 call_id 寻址
 /// 合法化解除（非 UUID 是合法 call_id 形态——前端只拿得到 SSE functionCallId），
