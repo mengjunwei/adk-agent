@@ -1042,7 +1042,7 @@ describe('Composer steer 多模态', () => {
       id: 'att-1',
       kind: 1,
       mime: 'image/png',
-      size: 2,
+      size: 2n,
       digest: 'd',
     } satisfies UploadAck);
     const { onSend, onSteer } = renderRunningWithUpload(upload);

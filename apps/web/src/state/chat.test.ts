@@ -1728,7 +1728,7 @@ describe('replayToItems', () => {
     const items = replayToItems(events);
     expect(items).toHaveLength(1);
     const it = items[0];
-    if (it?.kind !== 'message' || it.role !== 'user') return fail('应为用户消息行');
+    if (it?.kind !== 'message' || it.role !== 'user') throw new Error('应为用户消息行');
     expect(it.attachments).toHaveLength(1);
     expect(it.attachments?.[0]?.fileId).toBe('01800000-0000-7000-8000-000000000001');
     expect(it.attachments?.[0]?.kind).toBe(1);
@@ -1773,7 +1773,7 @@ describe('replayToItems', () => {
     const items = replayToItems(events);
     expect(items).toHaveLength(1);
     const it = items[0];
-    if (it?.kind !== 'message' || it.role !== 'user') return fail('应为用户消息行');
+    if (it?.kind !== 'message' || it.role !== 'user') throw new Error('应为用户消息行');
     expect(it.attachments).toHaveLength(1);
   });
 
