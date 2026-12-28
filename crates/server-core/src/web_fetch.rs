@@ -1,7 +1,10 @@
 //! web_fetch 桥（服务端域，ZCode WebFetch 逆向规格移植）：URL 校验 → SSRF
-//! 三层门（本地名/IP 字面量 → DNS 全解析逐 IP 黑名单 → 每跳重定向门检）→
+//! 三层门（本地名/IP 字面量 → DNS 全解析逐 IP 黑名单（Fake-IP 池放行口见
+//! egress_gate 注）→ 每跳重定向门检）→
 //! 手动重定向 GET（同 host 自动跟随 ≤10 跳、跨 host 返回重调文案）→ 正则
-//! HTML→markdown → 100K 截断 → 小模型按 prompt 回答 → 15 分钟缓存。
+//! HTML→markdown → 100K 截断 → 小模型按 prompt 回答（双锚三级解析：会话自绑
+//! 优先、租户默认兜底——item178 前恒传空会话锚，租户未设默认模型的部署必挂）
+//! → 15 分钟缓存。
 //!
 //! 服务端进程直连出网（不进沙箱）；reqwest rustls 纯 Rust TLS——Windows
 //! 沙箱受限令牌的 Schannel 凭据缺陷与本路径无关。
@@ -55,6 +58,20 @@ const EMPTY_MODEL_TEXT: &str = "WebFetch completed, but the extraction model ret
 /// 带 webfetch_* 错误码前缀的校验/门检错误（fail-closed；消息进工具错误面）。
 fn fetch_err(code: &str, msg: impl Into<String>) -> AppError {
     AppError::Invalid(format!("[{code}] {}", msg.into()))
+}
+
+/// 底层错误全链渲染（item178 可见性腿）：reqwest 错误 Display 只有
+/// "error sending request for url (...)"，真实原因（连接拒绝/超时/TLS）在
+/// source 链里——逐层拼接，保证 Err 消息自解释（生产排障与模型自纠共用面）。
+fn error_chain(e: &reqwest::Error) -> String {
+    let mut text = e.to_string();
+    let mut src = std::error::Error::source(e);
+    while let Some(err) = src {
+        text.push_str(": ");
+        text.push_str(&err.to_string());
+        src = err.source();
+    }
+    text
 }
 
 /// 文档域名预审批（ZCode `v3a` 全域表 + `b3a` 路径限定表移植；编码绕过路径
@@ -320,6 +337,12 @@ impl WebFetchBridge {
     }
 
     /// DNS 全解析逐 IP 门检（复用 util::egress；阻塞解析入 blocking 线程）。
+    /// Fake-IP 放行口（item178 真因修复）：全解析落 198.18/15+2001:2::/48 =
+    /// TUN 透明代理 artifact（实录：部署宿主 Clash Fake-IP 把 wikipedia/baidu/
+    /// open-meteo 全答成 198.18.0.112 类地址，严格口径 fail-closed 联网全灭，
+    /// 生产 07:45:45Z tool.web_fetch.failed 即此）——放行直连，连接语义仍经宿主
+    /// 代理到该域名的真实公网站点。字面量私网/保留段与真实私网解析仍照拒
+    ///（`is_public_egress` 语义不动，provider 探活/MCP 等消费方不受影响）。
     async fn egress_gate(&self, u: &Url) -> AppResult<()> {
         let Some(host) = u.host_str().map(str::to_string) else {
             return Err(fetch_err("webfetch_invalid_url", "重定向目标缺主机名"));
@@ -327,10 +350,16 @@ impl WebFetchBridge {
         tokio::task::spawn_blocking(move || {
             if util::egress::is_public_egress(&host) {
                 Ok(())
+            } else if util::egress::is_fake_ip_proxy_artifact(&host) {
+                tracing::info!(
+                    host = %host,
+                    "DNS 全解析落 Fake-IP 池（198.18/15）——宿主 TUN 透明代理 artifact，放行直连（经代理到真实站点）"
+                );
+                Ok(())
             } else {
                 Err(fetch_err(
                     "webfetch_egress_blocked",
-                    format!("{host} 解析到非公网地址，出站拦截（SSRF 防线）"),
+                    format!("{host} DNS 解析失败或解析到非公网地址，出站拦截（SSRF 防线；断网/DNS 污染同拦）"),
                 ))
             }
         })
@@ -338,20 +367,27 @@ impl WebFetchBridge {
         .map_err(|e| AppError::Invalid(format!("web_fetch 门检任务失败：{e}")))?
     }
 
-    /// 无会话取模型（租户全局默认三级解析；租户自 fetch 入参）。
-    async fn resolve_model(&self, tenant_id: &str) -> AppResult<Arc<dyn Llm>> {
+    /// 无会话取模型 → 双锚三级解析（item178 修复：会话锚接通——会话自绑供应商/
+    /// 模型优先，租户默认兜底。恒传空锚时租户未设默认模型的部署 web_fetch 必挂，
+    /// 而会话本身必有可用模型；子代理会话经 session_model 实时归父现绑定，同语义）。
+    async fn resolve_model(&self, tenant_id: &str, session_id: &str) -> AppResult<Arc<dyn Llm>> {
         let tenant = uuid::Uuid::parse_str(tenant_id).map_err(|e| {
             AppError::Invalid(format!(
                 "[webfetch_processing_failed] web_fetch 租户身份非法（app_name 应为租户 UUID）：{e}"
             ))
         })?;
+        let session = uuid::Uuid::parse_str(session_id).map_err(|e| {
+            AppError::Invalid(format!(
+                "[webfetch_processing_failed] web_fetch 会话身份非法（session_id 应为 UUID）：{e}"
+            ))
+        })?;
         let resolved = self
             .resolver
-            .resolve(tenant, None, uuid::Uuid::nil())
+            .resolve(tenant, None, session)
             .await
             .map_err(|e| {
                 AppError::Invalid(format!(
-                    "[webfetch_processing_failed] web_fetch 模型解析失败（需先配置租户默认模型）：{e}"
+                    "[webfetch_processing_failed] web_fetch 模型解析失败（会话/租户默认三级均缺）：{e}"
                 ))
             })?;
         llm::ProviderFactory::build(&resolved).map_err(|e| {
@@ -366,6 +402,7 @@ impl WebFetchBridge {
     async fn process_content(
         &self,
         tenant_id: &str,
+        session_id: &str,
         input: ProcessInput<'_>,
     ) -> AppResult<WebFetchOutput> {
         let ProcessInput {
@@ -416,7 +453,7 @@ browser."
             };
             let model_prompt =
                 format!("Web page content:\n---\n{content}\n---\n\n{prompt}\n\n{tail}");
-            let model = self.resolve_model(tenant_id).await?;
+            let model = self.resolve_model(tenant_id, session_id).await?;
             let req = LlmRequest::new(
                 model.name(),
                 vec![Content::new("user").with_text(model_prompt)],
@@ -446,13 +483,20 @@ browser."
 
 #[async_trait::async_trait]
 impl WebFetcher for WebFetchBridge {
-    async fn fetch(&self, tenant_id: &str, url: &str, prompt: &str) -> AppResult<WebFetchOutput> {
+    async fn fetch(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+        url: &str,
+        prompt: &str,
+    ) -> AppResult<WebFetchOutput> {
         let normalized = normalize_url(url)?;
         // 缓存命中（按原始 URL；跳过网络但仍走小模型——prompt 每次可不同）
         if let Some(page) = self.cache.get(&normalized.to_string()) {
             return self
                 .process_content(
                     tenant_id,
+                    session_id,
                     ProcessInput {
                         original_url: url,
                         final_url: page.final_url,
@@ -482,7 +526,7 @@ impl WebFetcher for WebFetchBridge {
                 .map_err(|e| {
                     fetch_err(
                         "webfetch_fetch_failed",
-                        format!("{} 请求失败：{e}", current.as_str()),
+                        format!("{} 请求失败：{}", current.as_str(), error_chain(&e)),
                     )
                 })?;
             let status = resp.status().as_u16();
@@ -580,8 +624,12 @@ impl WebFetcher for WebFetchBridge {
         let mut body = Vec::new();
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk
-                .map_err(|e| fetch_err("webfetch_fetch_failed", format!("响应读取中断：{e}")))?;
+            let chunk = chunk.map_err(|e| {
+                fetch_err(
+                    "webfetch_fetch_failed",
+                    format!("响应读取中断：{}", error_chain(&e)),
+                )
+            })?;
             if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
                 return Err(fetch_err(
                     "webfetch_response_too_large",
@@ -620,6 +668,7 @@ impl WebFetcher for WebFetchBridge {
         );
         self.process_content(
             tenant_id,
+            session_id,
             ProcessInput {
                 original_url: url,
                 final_url: current.to_string(),

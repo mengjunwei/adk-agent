@@ -36,8 +36,16 @@ pub struct WebFetchOutput {
 #[async_trait::async_trait]
 pub trait WebFetcher: Send + Sync {
     /// `tenant_id` 取自工具上下文 app_name（平台身份约定 `app_name = tenant_id`，
-    /// 组织基座 Task 3.3）——桥按租户解析小模型（多租户默认模型各归各）。
-    async fn fetch(&self, tenant_id: &str, url: &str, prompt: &str) -> AppResult<WebFetchOutput>;
+    /// 组织基座 Task 3.3）；`session_id` 取自工具上下文会话 id——收尾小模型
+    /// 三级解析的会话锚（会话自绑供应商/模型优先，租户默认兜底。item178 修复：
+    /// 恒传空锚导致租户未设默认模型时 web_fetch 必挂——会话必有模型而桥不认）。
+    async fn fetch(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+        url: &str,
+        prompt: &str,
+    ) -> AppResult<WebFetchOutput>;
 }
 
 /// web_fetch 工具参数（双参必填——url 缺席无法成行，prompt 缺席退化为全文倾倒
@@ -93,18 +101,23 @@ pub fn web_fetch_tool(
                             "web_fetch prompt 为空（模型侧参数缺失）",
                         ));
                     }
-                    // 租户自上下文 app_name（平台身份约定 app_name = tenant_id）
+                    // 租户自上下文 app_name、会话自上下文 session_id（平台身份约定
+                    // app_name = tenant_id；收尾小模型三级解析双锚）
                     let tenant_id = _ctx.app_name().to_string();
-                    let out = fetcher.fetch(&tenant_id, url, prompt).await.map_err(|e| {
-                        // 桥层错误码（webfetch_*）在消息前缀中携带；此处统一
-                        // Unavailable 桶——校验类 fail-closed 文案已自解释
-                        adk_core::AdkError::new(
-                            adk_core::ErrorComponent::Tool,
-                            adk_core::ErrorCategory::Unavailable,
-                            "tool.web_fetch.failed",
-                            e.to_string(),
-                        )
-                    })?;
+                    let session_id = _ctx.session_id().to_string();
+                    let out = fetcher
+                        .fetch(&tenant_id, &session_id, url, prompt)
+                        .await
+                        .map_err(|e| {
+                            // 桥层错误码（webfetch_*）在消息前缀中携带；此处统一
+                            // Unavailable 桶——校验类 fail-closed 文案已自解释
+                            adk_core::AdkError::new(
+                                adk_core::ErrorComponent::Tool,
+                                adk_core::ErrorCategory::Unavailable,
+                                "tool.web_fetch.failed",
+                                e.to_string(),
+                            )
+                        })?;
                     let redirects: Vec<Value> = out
                         .redirects
                         .iter()

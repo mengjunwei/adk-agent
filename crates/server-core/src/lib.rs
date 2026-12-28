@@ -343,6 +343,79 @@ pub(crate) struct DomainServices {
     pub native: Option<Arc<agent::native_kernel::NativeRuntime>>,
 }
 
+/// WebDriver 端点探活（item178 三连败②的门控判据）：GET `{webdriver_url}/status`
+/// （W3C WebDriver 状态端点，chromedriver/msedgedriver/geckodriver 均实现），
+/// 2s 总超时 + 2xx 即视为就绪。仅做 HTTP 可达判定，不校验 `value.ready`（驱动
+/// 侧会话忙闲属运行期态，探活语义是"驱动部署在位"非"当前空闲"）。
+async fn webdriver_endpoint_ready(webdriver_url: &str) -> bool {
+    let status_url = format!("{}/status", webdriver_url.trim_end_matches('/'));
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+    else {
+        return false;
+    };
+    match client.get(&status_url).send().await {
+        Ok(resp) => resp.status().is_success(),
+        Err(_) => false,
+    }
+}
+
+/// browser 工具集装配（[browser] 域；两案裁决选案 A 配置门控下架——item178
+/// 三连败②）：enabled=false 直接缺席；enabled=true 但 WebDriver 端点探活不可达
+/// → 不挂载 + Warn（旧口径 fail-open 挂空壳，模型照常白选 browser_*，首轮必吃
+/// `tool.internal (tool.legacy)` 连接错误浪费轮次——实录 07:45:45Z 会话）。案 B
+/// （恢复驱动接线）被否：驱动部署属宿主运维面，代码接线本就完整（adk-browser
+/// 会话惰性启动），接线无处可"恢复"；门控让工具面与部署事实一致，模型从源头
+/// 不再见到空壳工具。驱动后部署的服务重启后生效（探活在装配期一次性判定）。
+///
+/// 返回装饰完成的工具集（二进制落盘 + 64K 预算，见 ArtifactSaveToolset）——
+/// 审批过滤包装（ApprovalFilterToolset）留在装配点（依赖 approval_gate）。
+pub async fn mount_browser_toolset(
+    browser: &config::BrowserSection,
+) -> Option<Arc<dyn adk_core::Toolset>> {
+    if !browser.enabled {
+        return None;
+    }
+    if !webdriver_endpoint_ready(&browser.webdriver_url).await {
+        tracing::warn!(
+            url = %browser.webdriver_url,
+            "[browser] enabled 但 WebDriver 端点不可达——browser 工具集不挂载（模型不再白选 browser_* 空壳），capability 位同步缺席；部署驱动（chromedriver/msedgedriver --port=4444）后重启生效"
+        );
+        return None;
+    }
+    let engine = match browser.browser_type.as_str() {
+        "edge" => adk_browser::BrowserType::Edge,
+        "firefox" => adk_browser::BrowserType::Firefox,
+        _ => adk_browser::BrowserType::Chrome, // config::validate 已收口，此处兜底
+    };
+    let mut bcfg = adk_browser::BrowserConfig::new()
+        .browser(engine)
+        .headless(browser.headless)
+        .webdriver_url(browser.webdriver_url.clone());
+    if let Some(ua) = &browser.user_agent {
+        bcfg = bcfg.user_agent(ua.clone());
+    }
+    let session = Arc::new(adk_browser::BrowserSession::new(bcfg));
+    let ts = adk_browser::BrowserToolset::with_profile(session, adk_browser::BrowserProfile::Full);
+    // 二进制落盘 + 字符串预算装饰（PDF/截图 base64 不进上下文、文本输出
+    // 过 64K 治理管线，见输出预算装饰段注）——套在审批过滤之内：读取类
+    // 直通到装饰
+    let ts = Arc::new(ArtifactSaveToolset {
+        inner: Arc::new(ts),
+        workspace_root: tool_workspace_root(),
+        governor: Arc::new(tools::OutputGovernor::new(
+            64 * 1024,
+            util::redact::Redactor::new(),
+        )),
+    });
+    tracing::info!(
+        url = %browser.webdriver_url,
+        "browser 工具集装载完成（端点探活通过；全档：交互/Cookie/窗口走动作审批，navigate 走 URL 审批，读取直通；evaluate_js/file_upload 永不挂载）"
+    );
+    Some(ts as Arc<dyn adk_core::Toolset>)
+}
+
 /// ⑦ 域服务装配（agent/auth 恒开链；原 serve ⑦ 段原样移入）。`lease_store_for_write_lock`
 /// 注入 native 会话写短锁（`native-tx-write:{id}`）的底层框架 `LeaseStore`——solo/cluster
 /// 同为共享 store（P4 起 owner 域装饰器与 guard 桥已随 legacy 执行面/SessionRouter 退役）。
@@ -503,45 +576,18 @@ pub(crate) async fn build_domain_services(
     // SPA/UA 反爬页），含登录态（Cookie 注入）与表单交互能力。治理三层：
     // navigate 走 URL 裁决（ApprovalUrlTool）、动作类 20 工具走动作审批
     // （ApprovalActionTool，harness External 口径）、读取/提取/截图/PDF 直通；
-    // 危险面（evaluate_js/file_upload）上游结构锁死永不挂载。会话惰性启动
-    // （首次工具调用才连 WebDriver）；端点不可达时工具面报连接错误，fail-open
-    // 不挡服务启动。
-    if cfg.browser.enabled {
-        let engine = match cfg.browser.browser_type.as_str() {
-            "edge" => adk_browser::BrowserType::Edge,
-            "firefox" => adk_browser::BrowserType::Firefox,
-            _ => adk_browser::BrowserType::Chrome, // config::validate 已收口，此处兜底
-        };
-        let mut bcfg = adk_browser::BrowserConfig::new()
-            .browser(engine)
-            .headless(cfg.browser.headless)
-            .webdriver_url(cfg.browser.webdriver_url.clone());
-        if let Some(ua) = &cfg.browser.user_agent {
-            bcfg = bcfg.user_agent(ua.clone());
-        }
-        let session = Arc::new(adk_browser::BrowserSession::new(bcfg));
-        let ts =
-            adk_browser::BrowserToolset::with_profile(session, adk_browser::BrowserProfile::Full);
-        // 二进制落盘 + 字符串预算装饰（PDF/截图 base64 不进上下文、文本输出
-        // 过 64K 治理管线，见输出预算装饰段注）——套在审批过滤之内：读取类
-        // 直通到装饰
-        let ts = Arc::new(ArtifactSaveToolset {
-            inner: Arc::new(ts),
-            workspace_root: tool_workspace_root(),
-            governor: Arc::new(tools::OutputGovernor::new(
-                64 * 1024,
-                util::redact::Redactor::new(),
-            )),
-        });
+    // 危险面（evaluate_js/file_upload）上游结构锁死永不挂载。
+    // 端点探活门控（item178 三连败②，选案 A 配置门控下架）：enabled 且 WebDriver
+    // /status 探活可达才挂载——旧口径 fail-open 只在工具面报连接错误，驱动未部署
+    // 时模型照常白选 browser_*（实录：tool.internal/tool.legacy 空壳错误浪费轮次）。
+    // capability 位同步收敛（见能力清单段）：未挂载 = 域缺席。
+    let browser_toolset = mount_browser_toolset(&cfg.browser).await;
+    if let Some(ts) = browser_toolset.clone() {
         members.push(Arc::new(ApprovalFilterToolset {
             name: "browser",
             inner: ts,
             gate: approval_gate.clone(),
         }));
-        tracing::info!(
-            url = %cfg.browser.webdriver_url,
-            "browser 工具集装载完成（全档：交互/Cookie/窗口走动作审批，navigate 走 URL 审批，读取直通；evaluate_js/file_upload 永不挂载）"
-        );
     }
     // MCP 管理域装配（mcp feature）：管理服务构造（写穿/管理面）；**工具面装载
     // 移交 TeamToolsetSource 惰性按团队装配**（组织基座 Task 3.2——MCP 配置
@@ -754,9 +800,11 @@ pub(crate) async fn build_domain_services(
     if cfg.board.enabled {
         capabilities.push(wire::CAPABILITY_BOARD.into());
     }
-    // browser 能力位：[browser] enabled 即上报（WebDriver 端点可达性不在
-    // 能力面——会话惰性启动，首次工具调用才连；挂载失败不挡启动）
-    if cfg.browser.enabled {
+    // browser 能力位（item178 三连败②同步收敛）：工具集实挂载才上报——
+    // [browser] enabled 但 WebDriver 端点探活不可达时 mount_browser_toolset
+    // 已拒绝挂载，capability 不再虚报"域开启"（旧口径 enabled 即上报，前端
+    // 能力位与模型工具面双双虚设）。
+    if browser_toolset.is_some() {
         capabilities.push("browser".into());
     }
     // skill 域能力位（二期 skill P2 Task 5）：enabled 且装配成功才上报（装配成功
@@ -2116,6 +2164,9 @@ impl goal::RunnerProvider for TeamRunnerProvider {
                     Ok(adk_core::callbacks::BeforeModelResult::Continue(request))
                 })
             }))
+            // 工具失败真因回灌模型面（item178，attended 链同口径——
+            // agent::builder::build_agent 同注释）：默认空壳错误码让无人值守轮盲飞。
+            .expose_tool_error_messages(true)
             // 审批拒绝原因回灌模型（与 attended 同一回调口径）
             .on_tool_error(agent::hooks::approval_tool_error_callback())
             .build()
@@ -2127,6 +2178,9 @@ impl goal::RunnerProvider for TeamRunnerProvider {
             agent::SoftFinishAgent::wrap(Arc::new(agent), model.clone() as Arc<dyn adk_core::Llm>)?;
         let run_config = adk_core::RunConfig {
             invocation_hooks: vec![Arc::new(agent::PlatformHooks::new())],
+            // record_payloads=true（item178）：goal 轮 tool_error warn 日志带真实
+            // message（attended/native 内核三构造点同口径，默认 false 只打占位符）。
+            record_payloads: true,
             ..adk_core::RunConfig::default()
         };
         Ok(Arc::new(
@@ -4640,6 +4694,7 @@ mod tests {
             async fn fetch(
                 &self,
                 _tenant_id: &str,
+                _session_id: &str,
                 _url: &str,
                 _prompt: &str,
             ) -> util::AppResult<tools::builtin::WebFetchOutput> {

@@ -7,9 +7,9 @@ use tools::OutputGovernor;
 use tools::builtin::{WebFetchOutput, WebFetcher, web_fetch_tool};
 use util::redact::Redactor;
 
-/// 记录调用参数的假抓取器（url/prompt 透传断言）。
+/// 记录调用参数的假抓取器（session_id/url/prompt 透传断言）。
 struct RecordingFetcher {
-    calls: Mutex<Vec<(String, String)>>,
+    calls: Mutex<Vec<(String, String, String)>>,
 }
 
 impl RecordingFetcher {
@@ -25,13 +25,15 @@ impl WebFetcher for RecordingFetcher {
     async fn fetch(
         &self,
         _tenant_id: &str,
+        session_id: &str,
         url: &str,
         prompt: &str,
     ) -> util::AppResult<WebFetchOutput> {
-        self.calls
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push((url.to_string(), prompt.to_string()));
+        self.calls.lock().unwrap_or_else(|p| p.into_inner()).push((
+            session_id.to_string(),
+            url.to_string(),
+            prompt.to_string(),
+        ));
         Ok(WebFetchOutput {
             url: url.to_string(),
             final_url: format!("{url}#final"),
@@ -55,6 +57,7 @@ impl WebFetcher for FailingFetcher {
     async fn fetch(
         &self,
         _tenant_id: &str,
+        _session_id: &str,
         _url: &str,
         _prompt: &str,
     ) -> util::AppResult<WebFetchOutput> {
@@ -154,10 +157,11 @@ async fn web_fetch_passes_args_and_shapes_output() {
     else {
         panic!("正常抓取应成功");
     };
-    // 参数透传
+    // 参数透传（session_id 会话锚随行——item178：收尾小模型三级解析双锚）
     let calls = fetcher.calls.lock().unwrap_or_else(|p| p.into_inner());
     match calls.as_slice() {
-        [(url, prompt)] => {
+        [(session_id, url, prompt)] => {
+            assert_eq!(session_id, "s", "session_id 必须取自工具上下文");
             assert_eq!(url, "https://example.com/");
             assert_eq!(prompt, "这篇讲了什么");
         }
