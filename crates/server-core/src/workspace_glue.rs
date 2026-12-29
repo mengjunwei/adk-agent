@@ -638,11 +638,21 @@ impl tools::SessionRootResolver for WorkspaceGlue {
             .into_iter()
             .filter(|p| p.exists())
             .collect::<Vec<_>>();
+        // 出口改写锚表（item229 P2）：worktree→/workspace、legacy→/legacy——
+        // shell 输出/错误宿主真值在 exec_for 出口改写（item178 C3/C6）
+        let anchor_table: tools::path_anchor::AnchorTable = vec![
+            (wt.clone(), tools::path_anchor::WORKSPACE_ANCHOR.to_string()),
+            (
+                self.legacy_root.clone(),
+                tools::path_anchor::LEGACY_ANCHOR.to_string(),
+            ),
+        ];
         Some(tools::SessionRootSet {
             workspace: wt.clone(),
             writable: vec![wt],
             read_only: vec![main, self.legacy_root.clone()],
             read_grant_roots: Some(read_grants),
+            anchor_table: Some(anchor_table),
         })
     }
 }

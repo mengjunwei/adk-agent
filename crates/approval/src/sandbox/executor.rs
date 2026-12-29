@@ -43,6 +43,9 @@ pub struct ResolvedRoots {
     /// 受限令牌授权经 SetNamedSecurityInfoW 写继承 ACE，每 exec 重写传播代价
     /// ∝ 子树规模（Windows 无 identical-skip）——授权面必须远小于校验面。
     pub read_grants: Vec<PathBuf>,
+    /// 出口改写锚表（item229 P2·路径虚拟化）：`(宿主根, 锚)` 对——confined/
+    /// unconfined 输出与错误原文的宿主真值在返回前改写为锚形态（item178 C3/C6）。
+    pub path_anchors: Vec<(PathBuf, String)>,
 }
 
 fn canonical_existing_dirs(paths: &[PathBuf]) -> Vec<PathBuf> {
@@ -178,6 +181,7 @@ impl SandboxShellExecutor {
                     &set.writable,
                     &set.read_only,
                     set.read_grant_roots.as_deref(),
+                    set.anchor_table.as_deref(),
                 )
                 .ok()
                 .and_then(|roots| resolve_in_roots(cwd, &roots).ok())
@@ -197,6 +201,7 @@ impl SandboxShellExecutor {
             &self.extra_writable_roots,
             &self.read_only_roots,
             None,
+            None,
         )
     }
 
@@ -211,6 +216,7 @@ impl SandboxShellExecutor {
                 &set.writable,
                 &set.read_only,
                 set.read_grant_roots.as_deref(),
+                set.anchor_table.as_deref(),
             );
         }
         self.resolved_roots()
@@ -224,6 +230,7 @@ impl SandboxShellExecutor {
         extra_writable: &[PathBuf],
         read_only: &[PathBuf],
         read_grants: Option<&[PathBuf]>,
+        anchors: Option<&[(PathBuf, String)]>,
     ) -> AppResult<ResolvedRoots> {
         let ws = workspace.canonicalize().map_err(|e| {
             AppError::Invalid(format!(
@@ -262,6 +269,17 @@ impl SandboxShellExecutor {
             writable,
             read_only,
             read_grants,
+            // 锚表宿主根归一（剥 verbatim 前缀）——子进程回显恒 normalized 形态
+            path_anchors: anchors
+                .unwrap_or(&Vec::new())
+                .iter()
+                .map(|(root, anchor)| {
+                    (
+                        tools::path_anchor::strip_verbatim_prefix(root),
+                        anchor.clone(),
+                    )
+                })
+                .collect(),
         })
     }
 
@@ -439,24 +457,98 @@ fn resolve_in_roots(cwd: Option<&str>, roots: &ResolvedRoots) -> AppResult<PathB
     let Some(raw) = cwd.filter(|s| !s.trim().is_empty()) else {
         return Ok(roots.workspace.clone());
     };
+    let raw = raw.trim();
     let p = Path::new(raw);
-    // 相对 cwd 相对工作区根（而非宿主进程 cwd）解析；绝对路径直用
-    let candidate = if p.is_absolute() {
+    // 锚别名入口（item229 P2·路径虚拟化，item178 C3b 消）：`/workspace[/...]` →
+    // 会话 worktree 真根（+ 相对余段）。confined/unconfined/gate 三面共用本校验
+    // 链，别名一次实现三面同生效。展开后仍走既有 within-roots 校验（`..` 逃逸
+    // 照拒）；`/workspace` 边界严格（`/workspacefoo` 非别名）。
+    let candidate = if raw == tools::path_anchor::WORKSPACE_ANCHOR {
+        roots.workspace.clone()
+    } else if let Some(rest) =
+        raw.strip_prefix(&format!("{}/", tools::path_anchor::WORKSPACE_ANCHOR))
+    {
+        roots.workspace.join(rest)
+    } else if p.is_absolute() {
         p.to_path_buf()
     } else {
+        // 相对 cwd 相对工作区根（而非宿主进程 cwd）解析
         roots.workspace.join(p)
     };
-    let canon = resolve_cwd(&candidate.to_string_lossy())?;
+    // resolve_cwd 错误面处理（评审定点1 补面·比锚表改写更强）：候选为别名展开的
+    // 宿主真值（verbatim join 消费 `..` 后可落**兄弟会话真路径**——在锚表外，
+    // 改写恒 no-op，存在性/结构 oracle 面），payload 内候选整体替换为模型侧
+    // 锚形态 raw（模型只见过锚，自回显零新增信息面）。
+    let candidate_str = candidate.to_string_lossy().into_owned();
+    let canon = match resolve_cwd(&candidate_str) {
+        Ok(c) => c,
+        Err(e) => {
+            let payload = match &e {
+                AppError::Invalid(m) | AppError::Internal(m) => m.clone(),
+                other => other.to_string(),
+            };
+            let replaced = payload.replace(&candidate_str, raw);
+            let replaced = tools::path_anchor::rewrite_host_paths(&replaced, &roots.path_anchors);
+            return Err(AppError::Invalid(replaced));
+        }
+    };
     let in_writable = roots.writable.iter().any(|w| canon.starts_with(w));
     let in_read_only = roots.read_only.iter().any(|r| canon.starts_with(r));
     if !in_writable && !in_read_only {
-        return Err(AppError::Invalid(format!(
-            "cwd 越出允许的工作区根范围，拒绝执行：{raw}（解析后 {} 不在允许根内；工作区根 = {}）",
-            canon.display(),
-            roots.workspace.display()
-        )));
+        // 错误原文去宿主真值（item178 C3b；P2 评审定点1 修）：解析后路径按构造
+        // 在锚表外（越界=锚表根外），「三值锚化」对其恒 no-op——**不放宿主形态**
+        // （`/workspace/..` 探测与兄弟会话探测的 worktrees 真值泄露通道根除）；
+        // raw 为模型侧输入（锚形态），工作区根重写为锚形态。
+        let rewritten = format!(
+            "cwd 越出允许的工作区根范围，拒绝执行：{}（解析后路径不在允许根内；工作区根 = {}）",
+            tools::path_anchor::rewrite_host_paths(raw, &roots.path_anchors),
+            tools::path_anchor::rewrite_host_paths(
+                &roots.workspace.display().to_string(),
+                &roots.path_anchors
+            ),
+        );
+        return Err(AppError::Invalid(rewritten));
     }
     Ok(canon)
+}
+
+/// shell 输出/错误出口改写（item229 P2·路径虚拟化，item178 C3/C6 消）：宿主根
+/// 真值（verbatim/反斜杠/正斜杠三形态）在返回调用方前改写为锚形态——回放
+/// transcript meta 因此只落锚形态（持久化放大器 C6 消）。
+fn sanitize_shell_output(out: ShellOutput, anchors: &[(PathBuf, String)]) -> ShellOutput {
+    if anchors.is_empty() {
+        return out;
+    }
+    ShellOutput {
+        stdout: tools::path_anchor::rewrite_host_paths(&out.stdout, anchors),
+        stderr: tools::path_anchor::rewrite_host_paths(&out.stderr, anchors),
+        ..out
+    }
+}
+
+/// 错误原文改写（仅裸载荷变体——Display 脱敏变体（Internal/Database 等）本就
+/// 不透出细节，无需改写）。
+fn sanitize_error(e: AppError, anchors: &[(PathBuf, String)]) -> AppError {
+    if anchors.is_empty() {
+        return e;
+    }
+    match e {
+        AppError::Invalid(m) => {
+            AppError::Invalid(tools::path_anchor::rewrite_host_paths(&m, anchors))
+        }
+        AppError::Validation(m) => {
+            AppError::Validation(tools::path_anchor::rewrite_host_paths(&m, anchors))
+        }
+        AppError::Sandbox(m) => {
+            AppError::Sandbox(tools::path_anchor::rewrite_host_paths(&m, anchors))
+        }
+        // 直执 spawn/wait 失败的 io 错误变体（评审 O-D）：payload 顺手改写
+        // （io 文本一般无路径，残余极小；Display 面脱敏不与此冲突）
+        AppError::Internal(m) => {
+            AppError::Internal(tools::path_anchor::rewrite_host_paths(&m, anchors))
+        }
+        other => other,
+    }
 }
 
 fn build_fs_policy(
@@ -866,14 +958,21 @@ impl ShellExecutor for SandboxShellExecutor {
         timeout: Duration,
     ) -> AppResult<ShellOutput> {
         let roots = self.resolved_roots_for(session_id)?;
-        if let (Some(gate), Some(sid)) = (&self.full_access_gate, session_id)
+        // 出口改写（item229 P2·路径虚拟化）：输出与错误原文的宿主真值在返回前
+        // 改写为锚形态（直执/沙箱两面同出口）
+        let result = if let (Some(gate), Some(sid)) = (&self.full_access_gate, session_id)
             && let Ok(session) = uuid::Uuid::parse_str(sid)
             // 逐调用现读（无缓存快照）——mid-run 变档语义的执行面支点
             && gate.session_approval_policy(session).await == "full_access"
         {
-            return self.exec_unconfined(command, cwd, timeout, &roots).await;
+            self.exec_unconfined(command, cwd, timeout, &roots).await
+        } else {
+            self.exec_in(command, cwd, timeout, &roots).await
+        };
+        match result {
+            Ok(out) => Ok(sanitize_shell_output(out, &roots.path_anchors)),
+            Err(e) => Err(sanitize_error(e, &roots.path_anchors)),
         }
-        self.exec_in(command, cwd, timeout, &roots).await
     }
 }
 

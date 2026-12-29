@@ -523,6 +523,15 @@ pub(crate) async fn build_domain_services(
             util::redact::Redactor::new(),
         ));
         tools::ToolResultStore::new(ws, gov)
+            // 会话锚表提供器（item229 P2·评审 O-C 修）：MCP 大结果面（不经 shell
+            // 执行器出口的唯一大结果通道）行内与落盘文本按会话锚表改写
+            .with_anchor_tables(std::sync::Arc::new({
+                let glue = std::sync::Arc::clone(&workspace_glue);
+                move |sid: &str| {
+                    use tools::SessionRootResolver as _;
+                    glue.roots_for(sid).and_then(|s| s.anchor_table)
+                }
+            }))
     };
     // 审计实现单实例构造（登记项 1 装配面上提）：原 ⑧ 段 assemble_http_state 本地
     // 构造移入域装配段——DomainServices.audit 携出，http state 双填（audit/
@@ -2941,10 +2950,8 @@ fn build_builtin_toolset(
         tracing::warn!(root = %workspace_root.display(), error = %e, "工具工作区目录创建失败（文件类工具将逐调用报错）");
     }
     let workspace_root = std::fs::canonicalize(&workspace_root).unwrap_or(workspace_root);
-    // env_probe 工作区根锚点（O-2 真机误判根治）：提示词 environment 层 Working
-    // directory 行数据源——canonicalize 绝对路径（相对路径会被模型按服务 cwd 二次
-    // 解读）。OnceLock 幂等，两条装配路径（sandbox/not）各自调用安全
-    agent::env_probe::set_workspace_root(workspace_root.display().to_string());
+    // 提示词 Working directory 行改恒虚拟锚（item229 P2·C1 消）——宿主根不再
+    // 注入 env_probe（env_probe OnceLock 面已退役，prompts.rs 直取锚常量）。
     let registry = tools::builtin::build_registry(tools::builtin::BuiltinConfig {
         root: workspace_root.clone(),
         governor,
@@ -3000,11 +3007,8 @@ fn build_builtin_toolset(
         util::redact::Redactor::new(),
     ));
     let approvals: Arc<dyn tools::ApprovalStore> = gate.clone();
-    // env_probe 工作区根锚点（O-2）——无沙箱装配路径同接线（OnceLock 幂等）
+    // 提示词锚恒虚拟（item229 P2·C1 消）——无沙箱装配路径同口径
     let ws = tool_workspace_root();
-    if let Ok(abs) = std::fs::canonicalize(&ws) {
-        agent::env_probe::set_workspace_root(abs.display().to_string());
-    }
     let registry = tools::builtin::build_registry(tools::builtin::BuiltinConfig {
         root: ws,
         governor,
@@ -4285,10 +4289,16 @@ impl adk_core::Tool for BinaryArtifactTool {
         std::fs::write(&path, &bytes)
             .map_err(|e| adk_core::AdkError::tool(format!("产物落盘失败：{e}")))?;
         // 保留上游轻量字段（success/saved_to_artifacts 等），移除 base64 正文，
-        // 追加 path/bytes——模型只需转述路径
+        // 追加 path/bytes——模型只需转述路径。回执路径相对化（item229 P2·路径
+        // 虚拟化，item178 C4 消）：工作区相对形态（file 工具相对语义直接可达），
+        // 宿主绝对根零出面。
+        let receipt_path = path
+            .strip_prefix(&root)
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| path.to_string_lossy().to_string());
         let mut obj = out.as_object().cloned().unwrap_or_default();
         obj.remove(field);
-        obj.insert("path".into(), serde_json::json!(path.display().to_string()));
+        obj.insert("path".into(), serde_json::json!(receipt_path));
         obj.insert("bytes".into(), serde_json::json!(bytes.len()));
         // 期B B1（工具图片通道）：截图产物按框架多模态约定注入 inline_data——
         // 视觉模型直接「看见」截图（provider convert 原生承载），非视觉模型下由
@@ -5321,7 +5331,12 @@ mod tests {
             .get("path")
             .and_then(|v| v.as_str())
             .unwrap_or_else(|| panic!("缺 path 字段：{out}"));
-        let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("产物读取失败：{e}"));
+        // 回执路径相对化（item229 P2·C4）：工作区相对形态，落盘读取锚 root.join
+        assert!(
+            !std::path::Path::new(path).is_absolute(),
+            "回执 path 应工作区相对（宿主绝对零出面）：{path}"
+        );
+        let bytes = std::fs::read(root.join(path)).unwrap_or_else(|e| panic!("产物读取失败：{e}"));
         assert_eq!(bytes, b"%PDF-1.4 stub", "落盘字节须一致");
         assert_eq!(
             out.get("bytes").and_then(|v| v.as_u64()),
@@ -5385,7 +5400,8 @@ mod tests {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
-        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("落盘读取失败：{e}"));
+        // 回执路径相对化（item229 P2·C4）：落盘读取锚 fixture root.join
+        let bytes = std::fs::read(root.join(&path)).unwrap_or_else(|e| panic!("落盘读取失败：{e}"));
         assert_eq!(bytes, b"\x89PNG\r\n\x1a\npixel", "落盘字节一致");
         let _ = std::fs::remove_dir_all(&root);
     }

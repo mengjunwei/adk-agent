@@ -11,15 +11,13 @@ pub fn env_probe_tool() -> Arc<dyn Tool> {
             "env_probe",
             "Probe the runtime environment (os/arch/cwd/versions).",
             move |_ctx: Arc<dyn ToolContext>, _args: Value| async move {
-                let cwd = std::env::current_dir()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
+                // item229 P2 路径虚拟化（item178 C2 消）：cwd=虚拟锚（宿主服务进程
+                // cwd/pid 真值不再出面——pid 为宿主进程枚举面一并撤除）
                 Ok(json!({
                     "os": std::env::consts::OS,
                     "arch": std::env::consts::ARCH,
-                    "cwd": cwd,
+                    "cwd": crate::path_anchor::WORKSPACE_ANCHOR,
                     "rustc": option_env!("RUSTC_VERSION").unwrap_or("unknown"),
-                    "pid": std::process::id(),
                 }))
             },
         )
