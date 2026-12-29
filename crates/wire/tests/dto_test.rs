@@ -334,3 +334,61 @@ fn session_dto_carries_org_fields() {
     assert_eq!(json["ownerUserId"], "u-1");
     assert_eq!(json["myRelation"], "owner");
 }
+
+// ---- 四档审批策略扩展（Composer 对齐 Claude Code）----
+
+#[test]
+fn approval_policy_enum_has_five_values_with_new_tiers() {
+    // 枚举白名单面锁：既有三值不动 + 新增 accept_edits / full_access（规范字符串
+    // 唯一源；顺序不承载语义，值集锁死防手滑改名破坏存量会话回显）
+    assert_eq!(
+        APPROVAL_POLICY_VALUES,
+        [
+            "auto_approve",
+            "ask_when_needed",
+            "always_confirm",
+            "accept_edits",
+            "full_access"
+        ]
+    );
+    for v in APPROVAL_POLICY_VALUES {
+        assert!(is_valid_approval_policy(v), "{v} 必须合法");
+        assert_eq!(
+            resolve_approval_policy(&serde_json::json!({ "approvalPolicy": v })),
+            v,
+            "显式值原样解析：{v}"
+        );
+    }
+    // 非法值仍回默认（扩档不放宽校验面）
+    assert_eq!(
+        resolve_approval_policy(&serde_json::json!({ "approvalPolicy": "bypass" })),
+        DEFAULT_APPROVAL_POLICY
+    );
+    assert!(!is_valid_approval_policy("bypass_all"));
+}
+
+#[test]
+fn policy_tier_predicates_diverge_per_domain() {
+    // 全域自动放行谓词：替我批准 / 完全访问；其余档一律 false
+    assert!(policy_auto_all("auto_approve"));
+    assert!(policy_auto_all("full_access"));
+    for p in ["ask_when_needed", "always_confirm", "accept_edits", "bogus"] {
+        assert!(!policy_auto_all(p), "{p} 不得全域自动放行");
+    }
+    // 文件写域谓词：接受编辑也放开（且仅此域），遗留档与非法值不放开
+    assert!(policy_auto_file_writes("accept_edits"));
+    assert!(policy_auto_file_writes("auto_approve"));
+    assert!(policy_auto_file_writes("full_access"));
+    for p in ["ask_when_needed", "always_confirm", "bogus"] {
+        assert!(!policy_auto_file_writes(p), "{p} 不得放行文件写域");
+    }
+}
+
+#[test]
+fn capability_constant_locks_full_access_marker() {
+    // 完全访问档能力位面锁（消费者=前端红色高危标识；纯 REST 字符串面不 bump 协议版本）
+    assert_eq!(
+        wire::CAPABILITY_APPROVAL_FULL_ACCESS,
+        "approval_full_access"
+    );
+}

@@ -40,6 +40,11 @@ pub const CAPABILITY_SKILL: &str = "skill";
 /// 装配开关同时在场才上报——ImagePrivacyGuardrail 出站审计在即；纯 REST+回调
 /// 域无 SSE 新变体，PROTOCOL_VERSION 不 bump）。
 pub const CAPABILITY_VISION: &str = "vision";
+/// 完全访问档能力位（四档审批扩展）：approval 域装配即上报——本服务器支持
+/// `approvalPolicy=full_access` 档（全域自动放行 + shell 沙箱卸除直执，高危）。
+/// 消费者=前端：据此渲染 ⚡ 档红色高危标识与档位选择面。health capabilities
+/// 字符串数组面，纯 REST 域无 SSE 新变体，PROTOCOL_VERSION 不 bump。
+pub const CAPABILITY_APPROVAL_FULL_ACCESS: &str = "approval_full_access";
 
 pub use dto::{
     ApprovalDecision, AskAnswerRequest, CapabilityReport, Envelope, EventDto, GoalSnapshot,

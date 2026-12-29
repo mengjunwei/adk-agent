@@ -1,8 +1,10 @@
 //! 全路由统一谓词 `use_native(session_id)`（P5：drain-pin + 会话存在性/策略可解析性；
 //! 开关与灰度面已随 legacy 残留清零退役）。
 //!
-//! P5 口径：**全类型会话一律可进 native**——三档审批策略（auto_approve / ask_when_needed /
-//! always_confirm）及其缺省归一回全部被 `native_policy_supports_approvals` 放行（P2 已放
+//! P5 口径：**全类型会话一律可进 native**——五值审批策略白名单（auto_approve /
+//! ask_when_needed / always_confirm / accept_edits / full_access，四档审批扩展后
+//! 与 `wire::dto::APPROVAL_POLICY_VALUES` 同步）及其缺省归一回全部被
+//! `native_policy_supports_approvals` 放行（P2 已放
 //! 开工具侧 Ask 挂起与人工确认挂起）；P4 的 enabled/rollout/白名单开关面已随 P5
 //! legacy 残留清零删除（`use_native = drain-pin || 会话可解析`，无流量整形收窄——
 //! native 是唯一执行路径，无需准入刹车）。
@@ -18,14 +20,16 @@ use super::{DynRunStore, NativeKernelConfig, SteerInboxStore};
 ///
 /// P2 放开 P1「只放免确认」的准入收窄：原生内核现在**真正支持人工确认挂起**
 /// （park → `AwaitingApproval` checkpoint → 业务窄表审批卡 → REST 回填 → wake 恢复），
-/// 故 `auto_approve`（免确认）、`ask_when_needed`（默认，按需确认）、`always_confirm`
-/// （每次确认）三档策略都能进 native。非法/null/缺失回默认 `ask_when_needed`，同样
-/// 支持（native 挂起路径可承接）——判定只排除**无法解析出合法策略**的会话配置。
+/// 故全部档位策略都能进 native：`auto_approve`（免确认）、`ask_when_needed`（默认，
+/// 按需确认）、`always_confirm`（每次确认）、`accept_edits`（文件写域自动放行——
+/// Shell/Subagent/MCP 域照 ask_when_needed 可挂卡）、`full_access`（全域自动放行，
+/// 无挂卡需求但准入面与免确认档同形态）。非法/null/缺失回默认 `ask_when_needed`，
+/// 同样支持（native 挂起路径可承接）——判定只排除**无法解析出合法策略**的会话配置。
 pub fn native_policy_supports_approvals(settings: Option<&serde_json::Value>) -> bool {
     let v = settings.cloned().unwrap_or(serde_json::Value::Null);
     matches!(
         wire::dto::resolve_approval_policy(&v).as_str(),
-        "auto_approve" | "ask_when_needed" | "always_confirm"
+        "auto_approve" | "ask_when_needed" | "always_confirm" | "accept_edits" | "full_access"
     )
 }
 
@@ -149,8 +153,9 @@ mod tests {
 
     #[test]
     fn p2_all_approval_policies_are_native_supported() {
-        // P2：native 内核已支持人工确认挂起，三档策略（含默认 ask_when_needed）全放行。
-        for policy in ["auto_approve", "ask_when_needed", "always_confirm"] {
+        // P2：native 内核已支持人工确认挂起，全部档位策略（含默认 ask_when_needed）
+        // 全放行——枚举值集与 wire 单源同步（四档扩展后五值）。
+        for policy in wire::dto::APPROVAL_POLICY_VALUES {
             assert!(
                 native_policy_supports_approvals(Some(&json!({ "approvalPolicy": policy }))),
                 "{policy} 必须被 native 支持"
@@ -186,9 +191,18 @@ mod tests {
         assert!(
             matches!(
                 resolved.as_str(),
-                "auto_approve" | "ask_when_needed" | "always_confirm"
+                "auto_approve"
+                    | "ask_when_needed"
+                    | "always_confirm"
+                    | "accept_edits"
+                    | "full_access"
             ),
             "支持集必须显式列举（非 !false 恒真）：{resolved}"
         );
+        // 非法档位不在支持集（解析回默认后才放行——判定面不认裸字符串）
+        assert!(!matches!(
+            "bypass_all",
+            "auto_approve" | "ask_when_needed" | "always_confirm" | "accept_edits" | "full_access"
+        ));
     }
 }
