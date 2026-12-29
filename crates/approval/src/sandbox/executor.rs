@@ -54,6 +54,12 @@ pub struct SandboxShellExecutor {
     workspace_root: PathBuf,
     extra_writable_roots: Vec<PathBuf>,
     read_only_roots: Vec<PathBuf>,
+    /// 完全访问档（full_access）执行面判定门（四档审批扩展，可选）：`Some` 时
+    /// `exec_for` 逐调用现读会话审批策略（与包装层 `session_approval_policy`
+    /// 同一单源函数），命中 `full_access` 走 [`Self::exec_unconfined`] 直执面；
+    /// `None`（缺省）/策略非 full_access/会话 id 非法一律沙箱 `exec`——档位识别
+    /// 失败方向恒为**收紧**（保留沙箱），绝不放大执行权限。
+    full_access_gate: Option<std::sync::Arc<crate::ApprovalGateImpl>>,
 }
 
 impl SandboxShellExecutor {
@@ -70,7 +76,16 @@ impl SandboxShellExecutor {
             workspace_root: root,
             extra_writable_roots: Vec::new(),
             read_only_roots: Vec::new(),
+            full_access_gate: None,
         }
+    }
+
+    /// 注入完全访问档判定门（四档审批扩展）：服务端装配传审批门实现（同实例也
+    /// 供 PolicyGate/裁决链），`exec_for` 据此按会话档位选执行形态。缺省 None =
+    /// 恒沙箱（测试桩与无审批宿主形态）。
+    pub fn with_full_access_gate(mut self, gate: std::sync::Arc<crate::ApprovalGateImpl>) -> Self {
+        self.full_access_gate = Some(gate);
+        self
     }
 
     /// 追加声明的可写根（在 workspace 根之外仍允许作为 cwd / 写授权目录）。
@@ -157,6 +172,129 @@ impl SandboxShellExecutor {
         let roots = self.resolved_roots()?;
         Ok(build_fs_policy(&roots).build())
     }
+
+    /// 完全访问档（full_access）直执面（四档审批扩展，沙箱卸除）：不经沙箱
+    /// enforcer，以服务进程常规权限 spawn 并**继承完整环境**。语义与安全理由见
+    /// `wire::dto::APPROVAL_POLICY_VALUES` 档位表——保留的最小约束：
+    /// ① cwd 仍必须解析在允许根集合内（与沙箱路径同一校验函数，越界执行前拒绝）；
+    /// ② 输出上限 `PIPE_READ_CAP` 照旧；③ 超时收束照旧（timed_out 标记 + kill）。
+    /// 不依赖沙箱后端可用性（enforcer 缺席宿主上本档是 shell 唯一可执行形态）。
+    async fn exec_unconfined(
+        &self,
+        command: &str,
+        cwd: Option<&str>,
+        timeout: Duration,
+    ) -> AppResult<ShellOutput> {
+        if command.trim().is_empty() {
+            return Err(AppError::Invalid("shell 命令为空".into()));
+        }
+        // cwd 允许根校验恒在（档位只卸沙箱，不放开路径逃逸面）
+        let roots = self.resolved_roots()?;
+        let work_dir = resolve_in_roots(cwd, &roots)?;
+        let child = spawn_unconfined(command, &work_dir).await?;
+        wait_child_output_capped(child, timeout).await
+    }
+}
+
+/// 完全访问档直执 spawn（平台分派）：Windows `cmd /D /C`（/D 忽略 AutoRun 注入面），
+/// 其余 `sh -c`。环境继承父进程（完全访问语义——不施最小环境白名单）。
+async fn spawn_unconfined(command: &str, work_dir: &Path) -> AppResult<tokio::process::Child> {
+    let mut cmd = tokio::process::Command::new(unconfined_shell_program()?);
+    // Windows 命令经环境变量中继（与 confined 路径同技巧）：tokio 对含空格/引号的
+    // 命令参数会整体加引号，`cmd /C` 的首尾引号剥离规则会撕裂内层重定向引号——
+    // 命令走子进程 env、命令行只留 `%KEY%` 占位（无空格不加引号），由 cmd 展开
+    #[cfg(target_os = "windows")]
+    {
+        const CMD_ENV_KEY: &str = "ADK_AGENT_UNCONFINED_CMD";
+        cmd.env(CMD_ENV_KEY, command)
+            .args(["/D", "/C", &format!("%{CMD_ENV_KEY}%")]);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        cmd.arg("-c").arg(command);
+    }
+    cmd.current_dir(work_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        // 超时/-drop 双保险收束（直执无 Job Object/进程组收树——尽力而为语义，
+        // 档位语义文档已声明）
+        .kill_on_drop(true);
+    cmd.spawn()
+        .map_err(|e| util::AppError::Internal(format!("直执进程启动失败：{e}")))
+}
+
+/// 直执 shell 程序：Windows 取 System32 下 cmd.exe 绝对路径（免 PATH 劫持面），
+/// 其余 `sh`（PATH 解析——完全访问档环境继承语义的一部分）。
+fn unconfined_shell_program() -> AppResult<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let root = std::env::var_os("SystemRoot")
+            .ok_or_else(|| util::AppError::Internal("SystemRoot 缺失，无法定位 cmd.exe".into()))?;
+        let cmd = PathBuf::from(root).join("System32").join("cmd.exe");
+        if !cmd.is_file() {
+            return Err(util::AppError::Internal(format!(
+                "cmd.exe 不存在：{}",
+                cmd.display()
+            )));
+        }
+        Ok(cmd)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(PathBuf::from("sh"))
+    }
+}
+
+/// 直执等待与收束：管道读侧上限截断（与沙箱路径同口径）、超时 timed_out 标记 +
+/// kill（无 enforcer 收树原语——kill_on_drop + 直接子进程 kill 尽力而为）。
+async fn wait_child_output_capped(
+    mut child: tokio::process::Child,
+    timeout: Duration,
+) -> AppResult<ShellOutput> {
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    drop(child.stdin.take());
+    // tokio 管道为异步类型：独立任务并发收集（EOF=子进程退出 / 上限截断即返回；
+    // 超时 kill 后管道 EOF，任务自然收束）
+    let out_t = tokio::spawn(read_capped_pipe(stdout));
+    let err_t = tokio::spawn(read_capped_pipe(stderr));
+    let outcome = tokio::time::timeout(timeout, child.wait()).await;
+    let stdout = out_t.await.unwrap_or_default();
+    let stderr = err_t.await.unwrap_or_default();
+    match outcome {
+        // ExitStatus code 缺席（信号终止等）按 -1 兜底，不误报成功
+        Ok(Ok(status)) => Ok(ShellOutput {
+            stdout,
+            stderr,
+            exit_code: status.code().unwrap_or(-1),
+            timed_out: false,
+        }),
+        Ok(Err(e)) => Err(util::AppError::Internal(format!("直执进程等待失败：{e}"))),
+        Err(_elapsed) => {
+            let _ = child.kill().await;
+            Ok(ShellOutput {
+                stdout,
+                stderr,
+                exit_code: -1,
+                timed_out: true,
+            })
+        }
+    }
+}
+
+/// 异步管道读侧上限收集（直执路径共用；与沙箱 windows_exec::read_capped 同语义）。
+async fn read_capped_pipe<R>(pipe: Option<R>) -> String
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt as _;
+    let Some(pipe) = pipe else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let _ = pipe.take(PIPE_READ_CAP).read_to_end(&mut buf).await;
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 fn resolve_in_roots(cwd: Option<&str>, roots: &ResolvedRoots) -> AppResult<PathBuf> {
@@ -544,6 +682,27 @@ impl ShellExecutor for SandboxShellExecutor {
         {
             unix_exec::exec_enforced(command, &work_dir, &roots, timeout).await
         }
+    }
+
+    /// 会话感知执行面（四档审批扩展）：判定门注入时逐调用现读会话审批策略
+    /// （与包装层/裁决链同一 `session_approval_policy` 单源，mid-run 改档下一
+    /// 调用即生效），命中 `full_access` 走 [`Self::exec_unconfined`] 直执面；
+    /// 其余档与门/会话 id 缺席一律沙箱 `exec`（fail-safe 方向恒收紧）。
+    async fn exec_for(
+        &self,
+        session_id: Option<&str>,
+        command: &str,
+        cwd: Option<&str>,
+        timeout: Duration,
+    ) -> AppResult<ShellOutput> {
+        if let (Some(gate), Some(sid)) = (&self.full_access_gate, session_id)
+            && let Ok(session) = uuid::Uuid::parse_str(sid)
+            // 逐调用现读（无缓存快照）——mid-run 变档语义的执行面支点
+            && gate.session_approval_policy(session).await == "full_access"
+        {
+            return self.exec_unconfined(command, cwd, timeout).await;
+        }
+        self.exec(command, cwd, timeout).await
     }
 }
 

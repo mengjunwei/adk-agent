@@ -1,18 +1,26 @@
 //! 统一策略审批包装层（最严审批门控包 G1/G2/G3）：MCP 全工具、子代理四工具与
-//! `write_file`/`edit_file` 共用的三档策略包装（策略唯一源 =
+//! `write_file`/`edit_file` 共用的策略包装（策略唯一源 =
 //! `session_approval_policy` + `resolve_approval_policy` + `adjudicate_for_with_policy`，
 //! 由 L3 `ApprovalGateImpl` 经 [`PolicyGate`] 接口反转注入，本模块不发明第二套规则）。
 //!
-//! 三档契约（与 shell/web_fetch 现行口径一致）：
+//! 档位契约（与 shell/web_fetch 现行口径一致；四档审批扩展后五值白名单）：
 //! - `auto_approve`：显式 Deny 规则恒拒先行；未被规则拦截的 Ask 免卡直放并落审计
 //!   `{label}.auto_approved` / `policy_ref=policy:auto_approve`；显式 Allow 规则命中
-//!   亦直放（审计 `{label}.allowed` / `policy_ref=rule`）。
+//!   亦直放（审计 `{label}.allowed` / `policy_ref=rule`）。全工具域自动放行，沙箱保留。
+//! - `full_access`（四档扩展，高危档）：与 auto_approve 同为全域自动放行
+//!   （审计 `policy_ref=policy:full_access`）——审批面全域直放；shell 执行面沙箱卸除
+//!   由 server-core 执行层承接（本包装不感知执行面），显式 Deny 规则恒拒不变。
+//! - `accept_edits`（四档扩展）：仅 [`GatingDomain::FileWrite`]（write_file/edit_file）
+//!   自动放行（审计 `policy_ref=policy:accept_edits`）；Mcp/Subagent 域照
+//!   `ask_when_needed` 行为（显式 Allow/Deny 规则仍生效，其余挂卡）。
 //! - `ask_when_needed`：显式 Deny 恒拒；显式 Allow（命名空间前缀规则或本工具精确参数
 //!   指纹规则）直放；其余挂框架 `tool_confirmation` 确认卡（经 [`crate::hold_or_take_decision`]
 //!   非阻塞停靠 → 框架 Held + 确认事件 → goal `AwaitingApproval`/parked 或 attended
 //!   SSE `approval_requested` 唤醒恢复，严禁自造第二套阻塞等待）。
 //! - `always_confirm`：显式 Deny 恒拒；显式 Allow 在裁决层已降级 Ask，本层不消费
-//!   standing 前缀规则 → 每次必挂卡，不被任何 Allow 直放。
+//!   standing 前缀规则 → 每次必挂卡，不被任何 Allow 直放（遗留档，不映射 Composer 四档）。
+//! - 档位谓词单一源 `wire::dto::{policy_auto_all, policy_auto_file_writes}`——
+//!   本层与 server-core shell/URL/动作包装共读，防档位语义分裂。
 //!
 //! 规则命名空间与指纹隔离：裁决主体 `subject` 恒以域前缀开头
 //! （`mcp+tool:` / `subagent+tool:` / `file+write:` + 工具名 + `:` + 参数 JSON），
@@ -472,14 +480,22 @@ impl Tool for GatedTool {
                 ))
             }
             Ok(PolicyVerdict::Ask) => {
-                if policy == "auto_approve" {
+                // 档位自动放行分流（四档审批扩展；谓词单一源 wire::dto——全域档
+                // auto_approve/full_access 放行全部域，accept_edits 仅放行文件写域，
+                // 其余档挂卡。审计照落 {label}.auto_approved——审批旁路≠审计旁路）：
+                let tier_auto = if self.domain == GatingDomain::FileWrite {
+                    wire::dto::policy_auto_file_writes(&policy)
+                } else {
+                    wire::dto::policy_auto_all(&policy)
+                };
+                if tier_auto {
                     audit_verdict(
                         ctx.as_ref(),
                         audit_trail.clone(),
                         AuditRecordKind::ToolCall,
                         &format!("{label}.auto_approved"),
                         AuditDecision::Allowed,
-                        "policy:auto_approve",
+                        &format!("policy:{policy}"),
                         &label,
                         &subject_safe,
                         None,
@@ -487,7 +503,8 @@ impl Tool for GatedTool {
                     .await;
                     return self.inner.execute(ctx, args).await;
                 }
-                // ask_when_needed / always_confirm：框架事件流确认挂卡（非阻塞——
+                // ask_when_needed / always_confirm / accept_edits 非文件写域：框架事件流
+                // 确认挂卡（非阻塞——
                 // B1 修复：本包装从不内联调用 handler.decide，挂起只依赖
                 // hold_or_take_decision 的窄 pending + 原生 inbox + ctx actions.tool_confirmation
                 // 契约，与 handler 是否配置无关。goal/scheduler/子代理子 run 的生产

@@ -27,6 +27,21 @@ pub trait ShellExecutor: Send + Sync {
         cwd: Option<&str>,
         timeout: Duration,
     ) -> AppResult<ShellOutput>;
+
+    /// 会话感知执行面（四档审批扩展）：`session_id` 供实现方按会话审批策略选择
+    /// 执行形态（full_access 档 shell 沙箱卸除直执；其余档与缺省实现走 `exec`
+    /// 全程沙箱）。策略判定在实现方逐调用现读——mid-run 改档下一调用即生效。
+    /// 缺省实现忽略会话（恒 `exec`）——测试桩与非感知执行器零改动。
+    async fn exec_for(
+        &self,
+        session_id: Option<&str>,
+        command: &str,
+        cwd: Option<&str>,
+        timeout: Duration,
+    ) -> AppResult<ShellOutput> {
+        let _ = session_id;
+        self.exec(command, cwd, timeout).await
+    }
 }
 
 /// shell 工具参数（command 必填——schema 缺席时模型发空调用，空命令直达
@@ -102,7 +117,9 @@ inside the workspace root; paths outside it are rejected); times out after \
                             .unwrap_or(60),
                     );
                     let out = executor
-                        .exec(command, cwd.as_deref(), timeout)
+                        // 会话感知执行面：实现方按会话档位选形态（full_access 直执；
+                        // 其余档/缺省恒沙箱）——本层不解析策略，档位语义留 L3 单源
+                        .exec_for(Some(ctx.session_id()), command, cwd.as_deref(), timeout)
                         .await
                         .map_err(|e| match &e {
                             // cwd 越界 / 参数非法 → InvalidInput 友好回执（模型可自纠改
