@@ -2281,3 +2281,185 @@ async fn red_lock_legacy_decide_native_fallback_yields_zero_executions() {
     }
     fx.cleanup().await;
 }
+
+// ---------------------------------------------------------------------------
+// ⑧ F2 复验二轮返工回归（QA item234 同构）：**REST 真链三轮口径**——每轮
+// 挂卡（wrapper hold）→ 注入 racy-resume 残迹（held-key begun-no-outcome
+// ledger 行：QA 影子行 cause=began_without_outcome 的确定性重建——真机上由
+// 双 attempt 竞态的前次恢复重入留下）→ approve_by_call（REST approve native
+// 分支同原语）→ wake 恢复 → **断言该轮真执行**。修前：begin_ledgered_call
+// 对 begun-no-outcome 键的 begin 冲突 → 防重护栏 outcome_unknown 拒绝 →
+// 0 执行（每轮红）；修后：护栏判定面豁免（HeldResumableActionLedger begin
+// 时清除 held 键 NULL-outcome 残迹）→ 携带批准决定的合法重入执行 → 3/3。
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_approval_resume_rest_three_rounds_executes_despite_ledger_residue() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate_cell: std::sync::OnceLock<Arc<approval::ApprovalGateImpl>> =
+        std::sync::OnceLock::new();
+    let calls_for_registry = Arc::clone(&calls);
+    let fx = ClusterFixture::with_toolset_fn(|db| {
+        let gate = Arc::new(approval::ApprovalGateImpl::new(db.clone()));
+        let inner = Arc::new(CountedApprovalTool {
+            name: "gen_file".into(),
+            require_confirm: false,
+            calls: calls_for_registry,
+        });
+        let _ = gate_cell.set(Arc::clone(&gate));
+        build_registry(vec![Arc::new(tools::gating::GatedTool::new(
+            inner,
+            gate as Arc<dyn tools::gating::PolicyGate>,
+            tools::gating::GatingDomain::FileWrite,
+        )) as Arc<dyn adk_core::Tool>])
+    })
+    .await;
+    let gate = gate_cell
+        .get()
+        .cloned()
+        .unwrap_or_else(|| panic!("夹具门未装配"));
+    let (tenant, _team, owner) = fx.add_tenant().await;
+    let session = fx.session(tenant, owner).await;
+
+    let cfg = simple_cfg();
+    let stores_a = fx.stores().await;
+    let _ = gate.init_approval_service(Some(Arc::clone(&stores_a.inner_runs) as Arc<_>));
+    let node_a = fx.spawn_node_full(
+        &cfg,
+        stores_a.clone(),
+        Arc::new(MapModelProvider::with_default(Arc::new(ScriptedLlm::new(
+            "p2-rest-three-rounds",
+            vec![
+                ScriptedResponse::function_call("gen_file", serde_json::json!({"path": "r0.txt"})),
+                ScriptedResponse::text("round-0-done"),
+                ScriptedResponse::function_call("gen_file", serde_json::json!({"path": "r1.txt"})),
+                ScriptedResponse::text("round-1-done"),
+                ScriptedResponse::function_call("gen_file", serde_json::json!({"path": "r2.txt"})),
+                ScriptedResponse::text("round-2-done"),
+            ],
+        )))),
+        true,
+        None,
+        Some(Arc::clone(&gate) as Arc<dyn tools::ApprovalStore>),
+    );
+    let stores_b = fx.stores().await;
+    let control_b = fx.node_control_full(
+        &cfg,
+        stores_b.clone(),
+        Some(Arc::clone(&gate) as Arc<dyn tools::ApprovalStore>),
+    );
+    let mut bus_b = control_b
+        .subscribe_session(session)
+        .await
+        .unwrap_or_else(|e| panic!("sub: {e}"));
+    let scope = scope_of(tenant, owner, session);
+    for round in 0..3usize {
+        // 每轮独立 user turn（QA 真链：批准/恢复后由下一轮对话触发下一次调用）
+        let biz = format!("biz-p2-rest-three-rounds-r{round}");
+        let sub = control_b
+            .submit(
+                tenant,
+                team_of(&fx, tenant, owner).await,
+                owner,
+                session,
+                &run_input(&biz, "写文件"),
+                OnConflict::Reject,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("submit r{round}: {e}"));
+
+        // ── 挂卡（REST 口径前置：approval_requested + 窄卡 + SQL pending）──
+        let events = next_terminal(&mut bus_b).await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, wire::SseEvent::RunInterrupted { .. })),
+            "第 {round} 轮停靠必须发 Held 帧：{events:?}"
+        );
+        let cards = open_narrow_rows(&fx, session).await;
+        assert_eq!(cards.len(), 1, "第 {round} 轮未决卡片恰 1 条：{cards:?}");
+        let call_id = cards[0].function_call_id.clone();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            round,
+            "第 {round} 轮批准前内层累计执行数"
+        );
+
+        // ── 注入 racy-resume 残迹：held-key begun-no-outcome ledger 行
+        //    （QA 影子行 cause=began_without_outcome 的确定性重建——真机上由双
+        //    attempt 竞态的前次恢复重入留下；指纹取自 SQL pending 在册行）──
+        let pendings = stores_b
+            .approvals
+            .pending(&scope)
+            .await
+            .unwrap_or_else(|e| panic!("pending: {e}"));
+        let fingerprint = pendings
+            .iter()
+            .find(|p| p.request.function_call_id.as_deref() == Some(call_id.as_str()))
+            .map(|p| p.fingerprint.clone())
+            .unwrap_or_else(|| panic!("第 {round} 轮 SQL pending 指纹缺失"));
+        let poison_key = adk_core::held_call_ledger_key(
+            &tenant.to_string(),
+            &owner.to_string(),
+            &session.to_string(),
+            &call_id,
+            &fingerprint,
+        );
+        {
+            let pool = stores_b
+                .steer
+                .sqlite_pool()
+                .unwrap_or_else(|| panic!("pool"));
+            sqlx::query(
+                "INSERT INTO adk_action_ledger \
+                 (idempotency_key, tool_name, args_digest, effect, started_at, outcome, completed_at) \
+                 VALUES (?, 'gen_file', 'residue', '\"NonIdempotent\"', \
+                 '2026-01-01T00:00:00+00:00', NULL, NULL) \
+                 ON CONFLICT(idempotency_key) DO NOTHING",
+            )
+            .bind(&poison_key)
+            .execute(pool)
+            .await
+            .unwrap_or_else(|e| panic!("残迹注入失败: {e}"));
+        }
+
+        // ── REST 批准（native 分支同原语）→ wake 恢复 ──
+        let applied = control_b
+            .approve_by_call(
+                tenant,
+                owner,
+                session,
+                &call_id,
+                &tools::ApprovalDecision::Approve { answer: None },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("approve_by_call r{round}: {e}"));
+        assert!(applied, "第 {round} 轮 approve 必须受理");
+
+        // ── 恢复轮断言：护栏豁免 → 派发 → 该轮真执行 → RunFinished ──
+        let events2 = next_terminal(&mut bus_b).await;
+        assert!(
+            events2
+                .iter()
+                .any(|e| matches!(e, wire::SseEvent::RunFinished { .. })),
+            "第 {round} 轮恢复必须真收尾：{events2:?}"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            round + 1,
+            "第 {round} 轮批准后必须真执行（F2 签名=0 执行+outcome_unknown；护栏豁免后 3/3）"
+        );
+        let cards_after = open_narrow_rows(&fx, session).await;
+        assert!(
+            cards_after.is_empty(),
+            "第 {round} 轮收尾后不得留幽灵卡：{cards_after:?}"
+        );
+        let _ = sub;
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 3, "三轮 REST 口径 3/3 真执行");
+
+    if let Some(w) = node_a.worker.as_ref() {
+        w.abort();
+    }
+    fx.cleanup().await;
+}
