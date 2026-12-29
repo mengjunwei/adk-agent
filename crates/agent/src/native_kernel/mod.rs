@@ -41,7 +41,8 @@ pub use node::{
     spawn_native_reconcile_loop,
 };
 pub use stores::{
-    LeaseTrackInner, NativeStores, SliceRunStore, SteerInboxStore, park_directive_payload,
+    HeldResponseVerdict, LeaseTrackInner, NativeStores, SliceRunStore, SteerInboxStore,
+    classify_held_call_response, park_directive_payload,
 };
 
 use std::fmt;

@@ -2463,3 +2463,209 @@ async fn p2_approval_resume_rest_three_rounds_executes_despite_ledger_residue() 
     }
     fx.cleanup().await;
 }
+
+/// F2 重挂重置单测（QA item234 三轮返工 ③）：`sweep_held_ledger_record` 作废
+/// 任意 outcome 的 held-key ledger 记录——含「恢复重入返回 pending 响应被框架
+/// completion 误记为 Succeeded」的虚报残迹（already_succeeded 无执行虚报的
+/// 制造源）。同键 NULL 残迹与已完成记录一并作废；重挂后由携带批准决定的
+/// 恢复重入重新 begin。
+#[tokio::test]
+async fn sweep_held_ledger_record_removes_any_outcome_row() {
+    let dir = std::env::temp_dir().join(format!("adk-ledger-sweep-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("tmp: {e}"));
+    let url = format!(
+        "sqlite:///{}/ledger-sweep.db?mode=rwc",
+        dir.display().to_string().replace('\\', "/")
+    );
+    let stores = NativeStores::connect_sqlite(&url)
+        .await
+        .unwrap_or_else(|e| panic!("stores: {e}"));
+    let key = "app/user/session/held/call-x/fnv1a128:deadbeef";
+    let pool = stores.steer.sqlite_pool().unwrap_or_else(|| panic!("pool"));
+    // 预置两条：Succeeded 虚报残迹 + NULL begun 残迹（不同键）
+    sqlx::query(
+        "INSERT INTO adk_action_ledger \
+         (idempotency_key, tool_name, args_digest, effect, started_at, outcome, completed_at) \
+         VALUES (?, 'shell', 'd', '\"NonIdempotent\"', '2026-01-01T00:00:00+00:00', \
+         '{\"Succeeded\":{\"resultDigest\":\"fnv1a128:fake\"}}', '2026-01-01T00:00:01+00:00')",
+    )
+    .bind(key)
+    .execute(pool)
+    .await
+    .unwrap_or_else(|e| panic!("insert succeeded 残迹: {e}"));
+    sqlx::query(
+        "INSERT INTO adk_action_ledger \
+         (idempotency_key, tool_name, args_digest, effect, started_at, outcome, completed_at) \
+         VALUES (?, 'shell', 'd2', '\"NonIdempotent\"', '2026-01-01T00:00:00+00:00', NULL, NULL)",
+    )
+    .bind("app/user/session/held/call-y/fnv1a128:cafe")
+    .execute(pool)
+    .await
+    .unwrap_or_else(|e| panic!("insert begun 残迹: {e}"));
+
+    stores.sweep_held_ledger_record(key).await;
+
+    let left: Vec<(String,)> = sqlx::query_as("SELECT idempotency_key FROM adk_action_ledger")
+        .fetch_all(pool)
+        .await
+        .unwrap_or_else(|e| panic!("查询: {e}"));
+    assert_eq!(
+        left,
+        vec![("app/user/session/held/call-y/fnv1a128:cafe".to_string(),)],
+        "Succeeded 虚报残迹必须被作废；他键不受影响：{left:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// ⑨ F2 定点复审收窄（崩溃窗口闭合）：非原子窗口时序模拟——ledger complete 后/
+//    事件持久化前重挂。判别=transcript 该 call 的最终持久化 function 响应形态
+//    （与 QA hasRealStdoutFin 判据同源）：
+//    - 真实执行回执已持久化（stdout/exitCode 在案）→ 真 Succeeded 行**幸存**
+//      （任何窗口不可清除——机制：sweep 判别读取已持久化终态，Executed 恒不清）；
+//    - 最终响应=confirmation_pending（held 回执，重入从未执行）→ Succeeded 行
+//      可证虚报 → 清除（重挂重置）。无响应记录（最早窗）→ 保守不清。
+// ---------------------------------------------------------------------------
+
+/// 构造带 functionResponse part 的事件（id 精确寻址）。
+fn response_event(id: &str, response: serde_json::Value) -> adk_core::Event {
+    use adk_core::{Content, FunctionResponseData, Part};
+    let mut ev = adk_core::Event::new("root");
+    ev.llm_response.content = Some(Content {
+        role: "model".into(),
+        parts: vec![Part::FunctionResponse {
+            function_response: FunctionResponseData {
+                name: "shell".into(),
+                response,
+                inline_data: Vec::new(),
+                file_data: Vec::new(),
+            },
+            id: Some(id.into()),
+            annotations: None,
+        }],
+    });
+    ev
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sweep_if_unexecuted_spares_true_executed_row_in_nonatomic_window() {
+    let dir = std::env::temp_dir().join(format!("adk-sweep-nona-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("tmp: {e}"));
+    let url = format!(
+        "sqlite:///{}/sweep-nona.db?mode=rwc",
+        dir.display().to_string().replace('\\', "/")
+    );
+    let stores = NativeStores::connect_sqlite(&url)
+        .await
+        .unwrap_or_else(|e| panic!("stores: {e}"));
+    let scope = ApprovalScope::new("app", "user", "sess");
+    let call_id = "call_nona_true";
+    let fingerprint = "fp-true";
+    let held_key = adk_core::held_call_ledger_key(
+        &scope.app_name,
+        &scope.user_id,
+        &scope.session_id,
+        call_id,
+        fingerprint,
+    );
+    let pool = stores.steer.sqlite_pool().unwrap_or_else(|| panic!("pool"));
+    // 预持 SQL pending（park 双视图 ① 形态）
+    stores
+        .approvals
+        .record_pending(
+            &scope,
+            &ToolConfirmationRequest::new("shell", serde_json::json!({"command": "echo true"}))
+                .with_function_call_id(call_id),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("record_pending: {e}"));
+    // 注入「真执行 Succeeded」行（digest=真实执行产物 fnv——非 pending 响应摘要）
+    sqlx::query(
+        "INSERT INTO adk_action_ledger \
+         (idempotency_key, tool_name, args_digest, effect, started_at, outcome, completed_at) \
+         VALUES (?, 'shell', 'real', '\"NonIdempotent\"', '2026-01-01T00:00:00+00:00', \
+         '{\"Succeeded\":{\"resultDigest\":\"fnv1a128:realstdout\"}}', \
+         '2026-01-01T00:00:01+00:00')",
+    )
+    .bind(&held_key)
+    .execute(pool)
+    .await
+    .unwrap_or_else(|e| panic!("注入真行: {e}"));
+    // transcript 已持久化真实执行响应（非原子窗口的「append 后」侧）
+    let events = vec![response_event(
+        call_id,
+        serde_json::json!({"stdout": "REAL-STDOUT", "exitCode": 0}),
+    )];
+
+    let swept = stores
+        .sweep_held_ledger_record_if_unexecuted(&events, call_id, &held_key)
+        .await;
+    assert!(!swept, "真执行行必须幸存（无法证明为虚报）");
+    let left: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT idempotency_key, outcome FROM adk_action_ledger WHERE idempotency_key = ?",
+    )
+    .bind(&held_key)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|e| panic!("查询: {e}"));
+    assert!(
+        left.iter().any(|(_, o)| o.is_some()),
+        "真 Succeeded 行必须幸存：{left:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sweep_if_unexecuted_removes_provable_falsified_row() {
+    let dir = std::env::temp_dir().join(format!("adk-sweep-fals-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("tmp: {e}"));
+    let url = format!(
+        "sqlite:///{}/sweep-fals.db?mode=rwc",
+        dir.display().to_string().replace('\\', "/")
+    );
+    let stores = NativeStores::connect_sqlite(&url)
+        .await
+        .unwrap_or_else(|e| panic!("stores: {e}"));
+    let scope = ApprovalScope::new("app", "user", "sess");
+    let call_id = "call_fals";
+    let fingerprint = "fp-fals";
+    let held_key = adk_core::held_call_ledger_key(
+        &scope.app_name,
+        &scope.user_id,
+        &scope.session_id,
+        call_id,
+        fingerprint,
+    );
+    let pool = stores.steer.sqlite_pool().unwrap_or_else(|| panic!("pool"));
+    // transcript 最终响应=confirmation_pending（held 回执——重入从未执行）
+    let events = vec![response_event(
+        call_id,
+        serde_json::json!({"error": "Tool 'shell' awaiting approval: echo x",
+                           "status": "confirmation_pending"}),
+    )];
+    // 虚报 Succeeded 行（digest=未执行 pending 响应摘要——无 side-effect 证据）
+    sqlx::query(
+        "INSERT INTO adk_action_ledger \
+         (idempotency_key, tool_name, args_digest, effect, started_at, outcome, completed_at) \
+         VALUES (?, 'shell', 'fake', '\"NonIdempotent\"', '2026-01-01T00:00:00+00:00', \
+         '{\"Succeeded\":{\"resultDigest\":\"fnv1a128:fakepending\"}}', \
+         '2026-01-01T00:00:01+00:00')",
+    )
+    .bind(&held_key)
+    .execute(pool)
+    .await
+    .unwrap_or_else(|e| panic!("注入虚报行: {e}"));
+
+    let swept = stores
+        .sweep_held_ledger_record_if_unexecuted(&events, call_id, &held_key)
+        .await;
+    assert!(swept, "可证虚报行必须清除（重挂重置）");
+    let left: Vec<(String,)> =
+        sqlx::query_as("SELECT idempotency_key FROM adk_action_ledger WHERE idempotency_key = ?")
+            .bind(&held_key)
+            .fetch_all(pool)
+            .await
+            .unwrap_or_else(|e| panic!("查询: {e}"));
+    assert!(left.is_empty(), "虚报行必须删除：{left:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -104,6 +104,103 @@ impl NativeStores {
             steer,
         })
     }
+
+    /// F2 重挂重置：清除单条 held-key ledger 记录（任意 outcome——含恢复重入
+    /// 返回 pending 响应被框架 completion 误记为 Succeeded 的虚报残迹）。
+    /// SQLite/PG 双池（键为内部受控形态，无外部拼接面）。
+    pub async fn sweep_held_ledger_record(&self, key: &str) {
+        match &self.steer {
+            SteerInboxStore::Sqlite(pool) => {
+                let _ = sqlx::query("DELETE FROM adk_action_ledger WHERE idempotency_key = ?")
+                    .bind(key)
+                    .execute(pool)
+                    .await;
+            }
+            #[cfg(feature = "postgres")]
+            SteerInboxStore::Postgres(pool) => {
+                let _ = sqlx::query("DELETE FROM adk_action_ledger WHERE idempotency_key = $1")
+                    .bind(key)
+                    .execute(pool)
+                    .await;
+            }
+        }
+    }
+
+    /// F2 定点复审收窄：**可辨虚报**回填清除——仅当 transcript 中该 call 的最终
+    /// 持久化 function 响应为 confirmation_pending（held 回执，= 该重入从未执行，
+    /// 无 stdout/exitCode）时才清除 held-key 行；最终响应为真实执行回执
+    /// （stdout/exitCode 已持久化）→ 真执行 Succeeded 行幸存（非原子窗口
+    /// complete→append→park 的时序下不可清除——判别读取的是已持久化终态，
+    /// 与 QA hasRealStdoutFin 判据同源）；无响应记录（最早窗）→ 保守不清，
+    /// 恢复 begin 撞行走重放拒绝（诚实幂等，不虚报成功）。
+    /// 返回 true = 已清除（可证虚报）；false = 幸存/未命中（真行保留）。
+    pub async fn sweep_held_ledger_record_if_unexecuted(
+        &self,
+        events: &[adk_core::Event],
+        call_id: &str,
+        held_key: &str,
+    ) -> bool {
+        // 判定收窄（定点复审方向一）：仅当 transcript 最终持久化响应=
+        // confirmation_pending（该重入从未执行）时清除——真执行行幸存。
+        let verdict = classify_held_call_response(events, Some(call_id));
+        if verdict != HeldResponseVerdict::PendingHold {
+            return false; // 真执行 / 无记录：绝不清除无法证明为虚报的行
+        }
+        self.sweep_held_ledger_record(held_key).await;
+        true
+    }
+}
+
+/// held 调用响应持久化形态判别（F2 定点复审收窄的判定依据）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldResponseVerdict {
+    /// 最终持久化响应=真实执行回执（非 confirmation_pending）——真执行已持久化，
+    /// 其 ledger Succeeded 行为真执行终态，任何时序下不可清除。
+    Executed,
+    /// 最终持久化响应=confirmation_pending（held 回执）——该重入从未执行，
+    /// 其 ledger Succeeded 行必为「completion 误记 pending 响应」的虚报。
+    PendingHold,
+    /// 该 call 无任何持久化 function 响应——无法证明为虚报（保守不清）。
+    Unrecorded,
+}
+
+/// 按 call_id 判别 transcript 中该 call 的最终持久化 function 响应形态
+/// （逆序取最后一条 id 精确匹配的 FunctionResponse；响应从未持久化=Unrecorded）。
+pub fn classify_held_call_response(
+    events: &[adk_core::Event],
+    function_call_id: Option<&str>,
+) -> HeldResponseVerdict {
+    use adk_core::Part;
+    let mut verdict = HeldResponseVerdict::Unrecorded;
+    for ev in events {
+        if ev.llm_response.partial {
+            continue;
+        }
+        let Some(content) = &ev.llm_response.content else {
+            continue;
+        };
+        for part in &content.parts {
+            if let Part::FunctionResponse {
+                function_response,
+                id,
+                ..
+            } = part
+            {
+                let matches = match (id.as_deref(), function_call_id) {
+                    (Some(resp_id), Some(want)) => resp_id == want,
+                    _ => false,
+                };
+                if matches {
+                    verdict = if adk_core::is_confirmation_pending(&function_response.response) {
+                        HeldResponseVerdict::PendingHold
+                    } else {
+                        HeldResponseVerdict::Executed
+                    };
+                }
+            }
+        }
+    }
+    verdict
 }
 
 // ---------------------------------------------------------------------------
