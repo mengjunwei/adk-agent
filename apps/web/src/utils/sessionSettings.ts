@@ -4,9 +4,41 @@
 import type { SessionSettings } from '@/api/types';
 
 export const THINKING_LEVELS = ['off', 'low', 'medium', 'high'] as const;
-export const APPROVAL_POLICIES = ['always', 'ask_when_needed', 'auto'] as const;
 export const THINKING_LABELS: Record<string, string> = { off: '关闭', low: '低', medium: '中', high: '高' };
-export const APPROVAL_LABELS: Record<string, string> = { always: '总是确认', ask_when_needed: '按需确认', if_needed: '按需确认', auto: '自动批准' };
+// 审批策略标签（四档快切的四档外存量值回显兜底——键与 wire::APPROVAL_POLICY_VALUES
+// 白名单同域；四档内标签以 APPROVAL_QUICK_TIERS 为准，不在此重复）
+export const APPROVAL_LABELS: Record<string, string> = {
+  ask_when_needed: '按需确认',
+  auto_approve: '自动批准',
+  always_confirm: '总是确认',
+};
+
+// ---- 审批策略四档快切词表（对齐 Claude Code 四档下拉——owner 裁定 composer 右簇
+// 模型选择旁独立快切；会话配置气泡审批段随之退役：快切=审批策略唯一 UI 面，气泡
+// 只留思考等级等细设置不与之重复）----
+// **四档枚举值映射集中本表单点维护**：第 1 档=现行值 ask_when_needed；第 2/3/4 档
+// 为草拟枚举值——以 Backend 交付为准联调，定稿后单点改本表（现行后端白名单仅
+// auto_approve / ask_when_needed / always_confirm：点 2/4 档会被 400 拒绝，ChatPage
+// onControlChange 错误 toast 透出、不 reload，快切受控回显原值即天然回退，不炸 UI；
+// 第 3 档 auto_approve 恰为现行白名单值，若 Backend 定稿沿用则零改动）。
+// icon 键经 Composer APPROVAL_TIER_ICONS 映射到现有 feIcons 集合（ICON_HAND 在集
+// 即用；缺档从现有集合挑近似——禁新增图标依赖）。
+export interface ApprovalQuickTier {
+  /** 写入 settings.approvalPolicy 的枚举值（2/3/4 档为草拟值，以 Backend 交付为准） */
+  value: string;
+  /** 档名（触发器回显与菜单项标题） */
+  label: string;
+  /** 菜单项次级说明 */
+  desc: string;
+  /** icon 键（Composer APPROVAL_TIER_ICONS 映射键） */
+  icon: 'hand' | 'edit' | 'check' | 'terminal';
+}
+export const APPROVAL_QUICK_TIERS: readonly ApprovalQuickTier[] = [
+  { value: 'ask_when_needed', label: '请求批准', desc: '由模型判断何时请求批准', icon: 'hand' },
+  { value: 'accept_edits', label: '接受编辑', desc: '文件编辑自动接受，其余操作仍确认', icon: 'edit' },
+  { value: 'auto_approve', label: '替我批准', desc: '全部操作自动批准（沙箱内执行）', icon: 'check' },
+  { value: 'bypass_all', label: '完全访问', desc: '免确认且解除沙箱限制', icon: 'terminal' },
+];
 
 // 任务类型（批4a 受控五值；general = 不路由走供应商默认锚——UI 已移除暴露，
 // 服务端缺省 general 静默维持，词表保留供存量值显示兜底）

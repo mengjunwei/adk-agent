@@ -846,12 +846,13 @@ describe('Composer 模型快切富菜单', () => {
   });
 });
 
-// ---- 会话配置选择器（收纳重构批终态：右簇「⚙ 会话配置」+内联 pill 式两段）----
+// ---- 会话配置选择器（四档快切批终态：气泡只留思考等级段——审批走右簇四档
+//      快切唯一面，气泡不与快切重复）----
 
-describe('Composer 会话配置选择器（思考等级/审批策略两段内联 pill）', () => {
+describe('Composer 会话配置选择器（思考等级段，审批段退役）', () => {
   const controls = {
     thinkingLevel: 'medium' as string | null,
-    approvalPolicy: 'if_needed' as string | null,
+    approvalPolicy: 'ask_when_needed' as string | null,
     onControlChange: () => {},
   };
 
@@ -880,7 +881,7 @@ describe('Composer 会话配置选择器（思考等级/审批策略两段内联
     expect(screen.queryByTestId('composer-controls-menu-trigger')).not.toBeInTheDocument();
   });
 
-  it('菜单两段内联 pill：组头+当前值标签、选中 pill 高亮（aria-pressed）、任务类型段退役', async () => {
+  it('菜单只留思考等级段：组头+当前值标签、选中 pill 高亮（aria-pressed）；审批策略段退役（快切唯一面）', async () => {
     const onControlChange = vi.fn();
     render(
       <Composer
@@ -892,13 +893,11 @@ describe('Composer 会话配置选择器（思考等级/审批策略两段内联
       />,
     );
     await userEvent.click(screen.getByTestId('composer-controls-menu-trigger'));
-    // 两段组头+当前值标签（显式值）
+    // 思考等级段组头+当前值标签（显式值）
     expect(screen.getByText('思考等级')).toBeInTheDocument();
-    expect(screen.getByText('审批策略')).toBeInTheDocument();
     expect(screen.getByTestId('composer-controls-menu-group-思考等级')).toHaveTextContent('中');
-    expect(screen.getByTestId('composer-controls-menu-group-审批策略')).toHaveTextContent(
-      '按需确认',
-    );
+    // 审批策略段退役（owner 裁定：审批走四档快切唯一面，气泡不与快切重复）
+    expect(screen.queryByText('审批策略')).not.toBeInTheDocument();
     // 任务类型段退役（owner 裁定：内部机制不暴露 UI）
     expect(screen.queryByText('任务类型')).not.toBeInTheDocument();
     // 选中 pill 高亮（aria-pressed）
@@ -914,7 +913,7 @@ describe('Composer 会话配置选择器（思考等级/审批策略两段内联
     expect(screen.queryByText('跟随默认')).not.toBeInTheDocument();
   });
 
-  it('点 pill 即改即存：回调带 field patch；浮层保持开（连续调两段）', async () => {
+  it('点 pill 即改即存：回调带 thinkingLevel patch；浮层保持开（连续调段）', async () => {
     const onControlChange = vi.fn();
     render(
       <Composer
@@ -926,13 +925,13 @@ describe('Composer 会话配置选择器（思考等级/审批策略两段内联
       />,
     );
     await userEvent.click(screen.getByTestId('composer-controls-menu-trigger'));
-    await userEvent.click(screen.getByTestId('composer-controls-menu-pill-approvalPolicy:auto'));
-    expect(onControlChange).toHaveBeenCalledWith({ approvalPolicy: 'auto' });
+    await userEvent.click(screen.getByTestId('composer-controls-menu-pill-thinkingLevel:low'));
+    expect(onControlChange).toHaveBeenCalledWith({ thinkingLevel: 'low' });
     // pill 连续调节语义：浮层不关闭（点外/Esc 才关）
     expect(screen.getByRole('menu')).toBeInTheDocument();
   });
 
-  it('B 档生效值回显：全局默认态选中高亮（思考=中/审批=按需确认，effective 数据源）', async () => {
+  it('B 档生效值回显：全局默认态选中高亮（思考=中，effective 数据源）；气泡无审批面', async () => {
     const onControlChange = vi.fn();
     render(
       <Composer
@@ -948,22 +947,134 @@ describe('Composer 会话配置选择器（思考等级/审批策略两段内联
       />,
     );
     await userEvent.click(screen.getByTestId('composer-controls-menu-trigger'));
-    // 全局默认值（Backend 定稿 medium/ask_when_needed）作为生效值回显=选中高亮
+    // 全局默认值（Backend 定稿 medium）作为生效值回显=选中高亮
     expect(screen.getByTestId('composer-controls-menu-pill-thinkingLevel:medium')).toHaveAttribute(
       'aria-pressed',
       'true',
     );
-    expect(
-      screen.getByTestId('composer-controls-menu-pill-approvalPolicy:ask_when_needed'),
-    ).toHaveAttribute('aria-pressed', 'true');
-    // 组头当前值显具体值（「默认」标签退役）
-    expect(screen.getByTestId('composer-controls-menu-group-思考等级')).toHaveTextContent('中');
-    expect(screen.getByTestId('composer-controls-menu-group-审批策略')).toHaveTextContent(
-      '按需确认',
+    // 审批策略面在四档快切（不受气泡影响）：气泡内无审批 pill
+    expect(screen.queryByTestId('composer-controls-menu-group-审批策略')).not.toBeInTheDocument();
+  });
+});
+
+// ---- 审批策略四档快切（对齐 Claude Code：右簇模型选择旁独立控件，审批唯一面）----
+
+describe('Composer 审批策略四档快切', () => {
+  const controls = {
+    thinkingLevel: 'medium' as string | null,
+    approvalPolicy: 'ask_when_needed' as string | null,
+    onControlChange: () => {},
+  };
+
+  function renderApproval(
+    overrides?: Partial<typeof controls>,
+    running = false,
+  ): { onControlChange: ReturnType<typeof vi.fn> } {
+    const onControlChange = vi.fn();
+    render(
+      <Composer
+        running={running}
+        onSend={vi.fn()}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        // overrides 置后：注入自备 onControlChange 时覆盖 helper 内建 stub
+        sessionControls={{ ...controls, onControlChange, ...overrides }}
+      />,
     );
+    return { onControlChange };
+  }
+
+  it('右簇触发器上墙（档名+图标）；展开=四档菜单项（icon+label+desc），当前档勾选高亮', async () => {
+    renderApproval();
+    const trigger = screen.getByTestId('composer-approval-menu-trigger');
+    expect(trigger).toHaveTextContent('请求批准');
+    expect(trigger.querySelector('svg')).not.toBeNull();
+    await userEvent.click(trigger);
+    const items = screen.getAllByRole('menuitem');
+    expect(items).toHaveLength(4);
+    // 当前档勾选（aria-checked），其余未选
+    expect(
+      screen.getByTestId('composer-approval-menu-item-ask_when_needed'),
+    ).toHaveAttribute('aria-checked', 'true');
+    expect(
+      screen.getByTestId('composer-approval-menu-item-accept_edits'),
+    ).toHaveAttribute('aria-checked', 'false');
+    // 四档全部上墙且每项带 icon 与次级说明（词表=APPROVAL_QUICK_TIERS 单点维护）
+    expect(screen.getByText('接受编辑')).toBeInTheDocument();
+    expect(screen.getByText('替我批准')).toBeInTheDocument();
+    expect(screen.getByText('完全访问')).toBeInTheDocument();
+    expect(screen.getByText('文件编辑自动接受，其余操作仍确认')).toBeInTheDocument();
+    for (const id of ['ask_when_needed', 'accept_edits', 'auto_approve', 'bypass_all']) {
+      const item = screen.getByTestId(`composer-approval-menu-item-${id}`);
+      expect(item.querySelector('svg')).not.toBeNull();
+    }
   });
 
-  it('审批存量别名归一：历史显式值 if_needed 按「按需确认」pill 高亮（点选写新域值）', async () => {
+  it('点选写枚举值经 onControlChange：1 档现行值、2/3/4 档草拟值原样上抛', async () => {
+    const { onControlChange } = renderApproval();
+    await userEvent.click(screen.getByTestId('composer-approval-menu-trigger'));
+    await userEvent.click(screen.getByTestId('composer-approval-menu-item-accept_edits'));
+    expect(onControlChange).toHaveBeenCalledWith({ approvalPolicy: 'accept_edits' });
+    // menuitem 选中即关（基座语义）
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+    // 3 档（草拟值恰为现行后端白名单）与 4 档（纯草拟值）同样原样上抛
+    await userEvent.click(screen.getByTestId('composer-approval-menu-trigger'));
+    await userEvent.click(screen.getByTestId('composer-approval-menu-item-auto_approve'));
+    expect(onControlChange).toHaveBeenCalledWith({ approvalPolicy: 'auto_approve' });
+    await userEvent.click(screen.getByTestId('composer-approval-menu-trigger'));
+    await userEvent.click(screen.getByTestId('composer-approval-menu-item-bypass_all'));
+    expect(onControlChange).toHaveBeenCalledWith({ approvalPolicy: 'bypass_all' });
+  });
+
+  it('服务端拒绝回退：保存失败不 reload→受控值不漂移（无乐观更新），触发器回显原档且仍可操作', async () => {
+    // ChatPage 契约：PATCH 失败只 toast 不 reload——props 原值不动，快切回显停原档
+    const onControlChange = vi.fn();
+    renderApproval({ onControlChange });
+    const trigger = screen.getByTestId('composer-approval-menu-trigger');
+    expect(trigger).toHaveTextContent('请求批准');
+    await userEvent.click(trigger);
+    await userEvent.click(screen.getByTestId('composer-approval-menu-item-bypass_all'));
+    expect(onControlChange).toHaveBeenCalledWith({ approvalPolicy: 'bypass_all' });
+    // 未 reload：回显仍原档（天然回退），不炸 UI
+    expect(screen.getByTestId('composer-approval-menu-trigger')).toHaveTextContent('请求批准');
+    // 控件仍可操作：再开再选（服务端定稿后同链路落定）
+    await userEvent.click(screen.getByTestId('composer-approval-menu-trigger'));
+    await userEvent.click(screen.getByTestId('composer-approval-menu-item-ask_when_needed'));
+    expect(onControlChange).toHaveBeenCalledWith({ approvalPolicy: 'ask_when_needed' });
+  });
+
+  it('四档外存量值回显兜底：always_confirm 不选中任何档、触发器显存量标签（不伪造映射）', async () => {
+    renderApproval({ approvalPolicy: 'always_confirm' });
+    expect(screen.getByTestId('composer-approval-menu-trigger')).toHaveTextContent('总是确认');
+    await userEvent.click(screen.getByTestId('composer-approval-menu-trigger'));
+    for (const id of ['ask_when_needed', 'accept_edits', 'auto_approve', 'bypass_all']) {
+      expect(screen.getByTestId(`composer-approval-menu-item-${id}`)).toHaveAttribute(
+        'aria-checked',
+        'false',
+      );
+    }
+  });
+
+  it('审批存量别名归一：历史显式值 if_needed 命中「请求批准」档高亮', async () => {
+    renderApproval({ approvalPolicy: 'if_needed' });
+    expect(screen.getByTestId('composer-approval-menu-trigger')).toHaveTextContent('请求批准');
+    await userEvent.click(screen.getByTestId('composer-approval-menu-trigger'));
+    expect(
+      screen.getByTestId('composer-approval-menu-item-ask_when_needed'),
+    ).toHaveAttribute('aria-checked', 'true');
+  });
+
+  it('未设置（null）：触发器显「审批策略」中性占位，无档选中', async () => {
+    renderApproval({ approvalPolicy: null });
+    expect(screen.getByTestId('composer-approval-menu-trigger')).toHaveTextContent('审批策略');
+    await userEvent.click(screen.getByTestId('composer-approval-menu-trigger'));
+    expect(
+      screen.getByTestId('composer-approval-menu-item-ask_when_needed'),
+    ).toHaveAttribute('aria-checked', 'false');
+  });
+
+  it('与 steer 队列/模型/会话配置并存：队列管消息、快切改 settings，互不影响', async () => {
+    const onRemoveSteer = vi.fn();
     const onControlChange = vi.fn();
     render(
       <Composer
@@ -971,17 +1082,29 @@ describe('Composer 会话配置选择器（思考等级/审批策略两段内联
         onSend={vi.fn()}
         onSteer={vi.fn()}
         onCancel={vi.fn()}
-        sessionControls={{ thinkingLevel: 'high', approvalPolicy: 'if_needed', onControlChange }}
+        steerQueue={QUEUE}
+        onRemoveSteer={onRemoveSteer}
+        sessionControls={{
+          thinkingLevel: 'medium',
+          approvalPolicy: 'ask_when_needed',
+          onControlChange,
+        }}
+        modelSelector={{
+          value: 'm-1',
+          label: 'GLM-5.4',
+          options: [{ value: 'm-1', label: 'GLM-5.4' }],
+          onModelChange: vi.fn(),
+        }}
       />,
     );
-    await userEvent.click(screen.getByTestId('composer-controls-menu-trigger'));
-    // 存量 if_needed ≡ ask_when_needed（同「按需确认」语义）——正确高亮不丢选中态
-    expect(
-      screen.getByTestId('composer-controls-menu-pill-approvalPolicy:ask_when_needed'),
-    ).toHaveAttribute('aria-pressed', 'true');
-    // 点选写入新域值（与后端定稿同域）
-    await userEvent.click(screen.getByTestId('composer-controls-menu-pill-approvalPolicy:auto'));
-    expect(onControlChange).toHaveBeenCalledWith({ approvalPolicy: 'auto' });
+    // 队列在场（条目渲染不因新控件回归），摘除回调照常
+    expect(screen.getAllByTestId('steer-queue-item')).toHaveLength(2);
+    // 三个控件触发器并存（会话配置/审批快切/模型快切）
+    expect(screen.getByTestId('composer-approval-menu-trigger')).toBeInTheDocument();
+    expect(screen.getByTestId('composer-model-menu-trigger')).toBeInTheDocument();
+    expect(screen.getByTestId('composer-controls-menu-trigger')).toBeInTheDocument();
+    fireEvent.click(screen.getAllByTestId('steer-queue-remove')[0] as HTMLElement);
+    expect(onRemoveSteer).toHaveBeenCalledWith('q-1');
   });
 });
 
