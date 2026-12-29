@@ -1009,40 +1009,41 @@ describe('Composer 审批策略四档快切', () => {
     expect(screen.getByText('替我批准')).toBeInTheDocument();
     expect(screen.getByText('完全访问')).toBeInTheDocument();
     expect(screen.getByText('文件编辑自动接受，其余操作仍确认')).toBeInTheDocument();
-    for (const id of ['ask_when_needed', 'accept_edits', 'auto_approve', 'bypass_all']) {
+    for (const id of ['ask_when_needed', 'accept_edits', 'auto_approve', 'full_access']) {
       const item = screen.getByTestId(`composer-approval-menu-item-${id}`);
       expect(item.querySelector('svg')).not.toBeNull();
     }
   });
 
-  it('点选写枚举值经 onControlChange：1 档现行值、2/3/4 档草拟值原样上抛', async () => {
+  it('点选写枚举值经 onControlChange：四档定案值原样上抛（1/2/3/4 档全走通）', async () => {
     const { onControlChange } = renderApproval();
     await userEvent.click(screen.getByTestId('composer-approval-menu-trigger'));
     await userEvent.click(screen.getByTestId('composer-approval-menu-item-accept_edits'));
     expect(onControlChange).toHaveBeenCalledWith({ approvalPolicy: 'accept_edits' });
     // menuitem 选中即关（基座语义）
     expect(screen.queryByRole('menu')).not.toBeInTheDocument();
-    // 3 档（草拟值恰为现行后端白名单）与 4 档（纯草拟值）同样原样上抛
+    // 3/4 档同样原样上抛（定案值 auto_approve / full_access——与 Backend 写侧白名单同域）
     await userEvent.click(screen.getByTestId('composer-approval-menu-trigger'));
     await userEvent.click(screen.getByTestId('composer-approval-menu-item-auto_approve'));
     expect(onControlChange).toHaveBeenCalledWith({ approvalPolicy: 'auto_approve' });
     await userEvent.click(screen.getByTestId('composer-approval-menu-trigger'));
-    await userEvent.click(screen.getByTestId('composer-approval-menu-item-bypass_all'));
-    expect(onControlChange).toHaveBeenCalledWith({ approvalPolicy: 'bypass_all' });
+    await userEvent.click(screen.getByTestId('composer-approval-menu-item-full_access'));
+    expect(onControlChange).toHaveBeenCalledWith({ approvalPolicy: 'full_access' });
   });
 
-  it('服务端拒绝回退：保存失败不 reload→受控值不漂移（无乐观更新），触发器回显原档且仍可操作', async () => {
+  it('保存失败回退：PATCH 失败不 reload→受控值不漂移（无乐观更新），触发器回显原档且仍可操作', async () => {
     // ChatPage 契约：PATCH 失败只 toast 不 reload——props 原值不动，快切回显停原档
+    //（四档定案后 UI 已无法产生白名单外值，本例为通用保存失败语义：网络失败/5xx 同落点）
     const onControlChange = vi.fn();
     renderApproval({ onControlChange });
     const trigger = screen.getByTestId('composer-approval-menu-trigger');
     expect(trigger).toHaveTextContent('请求批准');
     await userEvent.click(trigger);
-    await userEvent.click(screen.getByTestId('composer-approval-menu-item-bypass_all'));
-    expect(onControlChange).toHaveBeenCalledWith({ approvalPolicy: 'bypass_all' });
+    await userEvent.click(screen.getByTestId('composer-approval-menu-item-full_access'));
+    expect(onControlChange).toHaveBeenCalledWith({ approvalPolicy: 'full_access' });
     // 未 reload：回显仍原档（天然回退），不炸 UI
     expect(screen.getByTestId('composer-approval-menu-trigger')).toHaveTextContent('请求批准');
-    // 控件仍可操作：再开再选（服务端定稿后同链路落定）
+    // 控件仍可操作：再开再选（失败恢复后同链路落定）
     await userEvent.click(screen.getByTestId('composer-approval-menu-trigger'));
     await userEvent.click(screen.getByTestId('composer-approval-menu-item-ask_when_needed'));
     expect(onControlChange).toHaveBeenCalledWith({ approvalPolicy: 'ask_when_needed' });
@@ -1052,7 +1053,7 @@ describe('Composer 审批策略四档快切', () => {
     renderApproval({ approvalPolicy: 'always_confirm' });
     expect(screen.getByTestId('composer-approval-menu-trigger')).toHaveTextContent('总是确认');
     await userEvent.click(screen.getByTestId('composer-approval-menu-trigger'));
-    for (const id of ['ask_when_needed', 'accept_edits', 'auto_approve', 'bypass_all']) {
+    for (const id of ['ask_when_needed', 'accept_edits', 'auto_approve', 'full_access']) {
       expect(screen.getByTestId(`composer-approval-menu-item-${id}`)).toHaveAttribute(
         'aria-checked',
         'false',
