@@ -1301,10 +1301,7 @@ impl NativeExecutor {
         // 根解析可达）；拒绝（同会话在飞且未全取消）=「上一轮尚未结束」不可重试
         // 收口。此前的装配失败退出（abort 面）不触 worktree——「run 未实际执行」
         // 不建副本（设计 §2.4 范围分界）。守卫承担退出释放（Drop——全路径覆盖）。
-        let ws_sid = record
-            .session_id
-            .clone()
-            .unwrap_or_else(|| sid_str.clone());
+        let ws_sid = record.session_id.clone().unwrap_or_else(|| sid_str.clone());
         let _ws_guard = match self.deps.workspace.as_ref() {
             Some(ws) => {
                 if let Err(e) = ws.acquire(&ws_sid, cancel.clone()).await {

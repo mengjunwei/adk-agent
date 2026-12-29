@@ -48,8 +48,8 @@ pub use vision::{
     VISION_REJECT_MESSAGE, VisionGuardFactory, has_image_parts,
     vision_defense_before_model_callback,
 };
-pub use workspace_hook::RunWorkspace;
 pub use window::{
     SharedWindowSlot, USAGE_SEED_KEY, WindowSeed, new_window_slot, read_window_slot,
     usage_seed_value, write_window_slot,
 };
+pub use workspace_hook::RunWorkspace;

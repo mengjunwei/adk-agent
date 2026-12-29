@@ -149,6 +149,7 @@ async fn store_with_session_mounts_and_delete_roundtrips() {
         created_by: sea_orm::Set(owner),
         created_at: sea_orm::Set(now),
         updated_at: sea_orm::Set(now),
+        workspace: sea_orm::Set(None), // 工作区 provision 元数据（item229 P1）
     }
     .insert(db.conn())
     .await

@@ -150,6 +150,7 @@ async fn seed_session_row(state: &http_api::state::AppState, tenant: Uuid) -> (U
                 created_by: Set(owner),
                 created_at: Set(chrono::Utc::now()),
                 updated_at: Set(chrono::Utc::now()),
+                workspace: Set(None), // 工作区 provision 元数据（item229 P1）
             }
             .insert(conn)
             .await

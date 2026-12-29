@@ -15,9 +15,7 @@ impl MigrationTrait for Migration {
                 Table::alter()
                     .table(Alias::new("projects"))
                     .add_column_if_not_exists(
-                        ColumnDef::new(Alias::new("workspace"))
-                            .json_binary()
-                            .null(),
+                        ColumnDef::new(Alias::new("workspace")).json_binary().null(),
                     )
                     .to_owned(),
             )

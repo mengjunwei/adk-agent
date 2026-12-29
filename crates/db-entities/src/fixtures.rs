@@ -113,6 +113,7 @@ pub async fn seed_project<C: ConnectionTrait>(
         created_by: Set(owner),
         created_at: Set(chrono::Utc::now()),
         updated_at: Set(chrono::Utc::now()),
+        workspace: Set(None), // 工作区 provision 元数据（item229 P1）——未预置 NULL
     }
     .insert(conn)
     .await

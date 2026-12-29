@@ -602,7 +602,8 @@ async fn outcome_sink_wrapped_notifies_parent_session() {
             approval_service: None,
             audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
             subagent: Some(assembly.wiring()),
-            artifacts: None, // 产物抄送桥（F3）——测试形态旁路
+            artifacts: None,     // 产物抄送桥（F3）——测试形态旁路
+            root_resolver: None, // item229 P1——测试形态回落固定根
         },
         goal_shutdown.clone(),
     )

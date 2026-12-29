@@ -168,7 +168,11 @@ impl SandboxShellExecutor {
     }
 
     pub fn resolved_roots(&self) -> AppResult<ResolvedRoots> {
-        self.canonical_roots(&self.workspace_root, &self.extra_writable_roots, &self.read_only_roots)
+        self.canonical_roots(
+            &self.workspace_root,
+            &self.extra_writable_roots,
+            &self.read_only_roots,
+        )
     }
 
     /// 每调用根解析（item229 P1·五注入点之二）：`session_id` 在场且解析器命中 →

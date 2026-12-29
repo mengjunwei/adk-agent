@@ -181,6 +181,7 @@ async fn seed_session_row(
                     created_by: sea_orm::Set(owner),
                     created_at: sea_orm::Set(chrono::Utc::now()),
                     updated_at: sea_orm::Set(chrono::Utc::now()),
+                    workspace: sea_orm::Set(None), // 工作区 provision 元数据（item229 P1）
                 }
                 .insert(db.conn())
                 .await,

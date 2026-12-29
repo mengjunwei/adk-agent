@@ -1407,6 +1407,7 @@ async fn seed_default_project<C: ConnectionTrait>(
         created_by: Set(actor),
         created_at: Set(now),
         updated_at: Set(now),
+        workspace: Set(None), // 工作区 provision 元数据（item229 P1）——未预置 NULL
     }
     .insert(conn)
     .await

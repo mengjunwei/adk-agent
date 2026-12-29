@@ -1044,7 +1044,11 @@ mod workspace_section_tests {
         c.worktree_branch_retain_days = 0;
         c.worktree_harvest_interval_hours = u64::MAX;
         assert_eq!(c.worktree_idle_evict_secs(), 24 * 3600, "0 回落默认");
-        assert_eq!(c.worktree_large_file_bytes(), 50 * 1024 * 1024, "超限回落默认");
+        assert_eq!(
+            c.worktree_large_file_bytes(),
+            50 * 1024 * 1024,
+            "超限回落默认"
+        );
         assert_eq!(c.worktree_branch_retain_secs(), 7 * 86400);
         assert_eq!(c.worktree_harvest_interval_secs(), 24 * 3600);
 

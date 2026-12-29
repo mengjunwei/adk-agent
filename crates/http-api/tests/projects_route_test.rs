@@ -247,6 +247,7 @@ async fn projects_gate_and_cross_team_probing_404() {
         created_by: Set(org.admin_user),
         created_at: Set(now),
         updated_at: Set(now),
+        workspace: Set(None), // 工作区 provision 元数据（item229 P1）
     }
     .insert(org.state.db.conn())
     .await

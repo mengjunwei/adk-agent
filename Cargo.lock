@@ -2199,6 +2199,7 @@ dependencies = [
  "db-entities",
  "sea-orm",
  "sea-orm-migration",
+ "serde_json",
  "sqlx",
  "tokio",
  "tracing",
@@ -6801,6 +6802,7 @@ dependencies = [
  "util",
  "uuid",
  "wire",
+ "workspace",
  "xcap",
 ]
 

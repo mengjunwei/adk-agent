@@ -157,6 +157,8 @@ pub async fn create(
         created_by: Set(ctx.principal.user_id),
         created_at: Set(now),
         updated_at: Set(now),
+        // 工作区 provision 元数据（item229 P1）——未预置 NULL
+        workspace: Set(None),
     };
     match row.insert(state.db.conn()).await {
         Ok(m) => ok_json(to_dto(m)),
@@ -356,6 +358,8 @@ async fn ensure_default_project<C: sea_orm::ConnectionTrait>(
         created_by: Set(actor),
         created_at: Set(now),
         updated_at: Set(now),
+        // 工作区 provision 元数据（item229 P1）——未预置 NULL
+        workspace: Set(None),
     }
     .insert(conn)
     .await;

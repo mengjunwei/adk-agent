@@ -78,6 +78,7 @@ async fn assert_delete_account_cascades(db: Database) {
         created_by: Set(bob),
         created_at: Set(now),
         updated_at: Set(now),
+        workspace: Set(None), // 工作区 provision 元数据（item229 P1）
     }
     .insert(db.conn())
     .await

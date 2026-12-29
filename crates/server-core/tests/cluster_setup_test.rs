@@ -25,6 +25,7 @@ fn missing_node_id_cfg() -> config::AppConfig {
     // （校验与身份检查先于 db 连接，此测试路径连不上数据库即返回）。
     config::AppConfig {
         vision: Default::default(),
+        workspace: config::WorkspaceSection::default(),
         profile: config::Profile::Cluster,
         server: config::ServerSection {
             listen: "127.0.0.1:0".into(),
@@ -434,6 +435,7 @@ async fn goal_unattended_run_does_not_acquire_session_lease() {
         runner_provider: Arc::new(goal::FactoryRunnerProvider(move || factory())),
         subagent: None,
         artifacts: None,        // 产物抄送桥（F3）——测试形态旁路
+        root_resolver: None,    // item229 P1——测试形态回落固定根
         audit: None,            // 治理审计挂点（对账裁定项二）——测试形态旁路
         approval_service: None, // 审批服务注入（对账裁定项二）——测试形态旁路
     };
