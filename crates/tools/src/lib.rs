@@ -11,6 +11,7 @@ pub mod builtin;
 pub mod gating;
 pub mod govern;
 pub mod registry;
+pub mod session_root;
 pub mod suggestion;
 pub mod tool_results;
 
@@ -22,6 +23,7 @@ pub use ask_user::{ask_user_request, confirmation_actions};
 pub use atomic_write::{atomic_write, atomic_write_async};
 pub use govern::OutputGovernor;
 pub use registry::ToolRegistry;
+pub use session_root::{SessionRootResolver, SessionRootSet};
 pub use tool_results::{
     GovernedText, SavedToolResult, ToolResultStore, ToolResultsTool, ToolResultsToolset,
 };

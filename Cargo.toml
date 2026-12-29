@@ -159,6 +159,11 @@ subagent = { path = "crates/subagent" }
 # path 键照 board/goal/subagent 先例注册（Task 2 起的依赖引用入口；骨架期零引用
 # 不解析——path 未引用前不解析的既有纪律）
 skill = { path = "crates/skill" }
+# —— item229 P1 worktree 基座 ——
+# 内部 crate（L2.5 workspace 域）：会话级 git worktree 隔离（cortex crates/worktree
+# 五文件移植面：git 卫生层/WorktreeManager/finish/harvest/walk）；deps=util/serde/
+# tracing（同步 IO，调用方 spawn_blocking）；path 键照 board/goal 先例注册
+workspace = { path = "crates/workspace" }
 
 # —— 开发档分层（item176 案A；逐项对齐 adk-rust-mirror 同 org 已定型基线，一处实测偏差）——
 # 只动 dev 面；release/生产档语义不动（dev 档随根 manifest 全局生效——CI 的

@@ -58,12 +58,21 @@ pub struct BuiltinConfig {
     pub approvals: Option<Arc<dyn ApprovalStore>>,
     /// 会话级大工具结果落盘 store（Some 时 shell 超阈值结果先落盘再截断回执）。
     pub tool_results: Option<crate::ToolResultStore>,
+    /// 会话工作区根解析器（item229 P1 worktree 基座·五注入点之一）：Some 时文件
+    /// 五件套每调用按会话解析到自己的 worktree 真根；None/未解析回落固定根
+    /// `root`（legacy 全局根，既有行为）。相对解析/绝对拒绝语义零变化。
+    pub root_resolver: Option<Arc<dyn crate::SessionRootResolver>>,
 }
 
 /// 一次装配全部内置工具。
 pub fn build_registry(cfg: BuiltinConfig) -> ToolRegistry {
     let mut reg = ToolRegistry::new().with_name("builtin");
-    for t in code_tools(cfg.root, Arc::new(FileLocks::new()), cfg.governor.clone()) {
+    for t in code_tools(
+        cfg.root,
+        Arc::new(FileLocks::new()),
+        cfg.governor.clone(),
+        cfg.root_resolver,
+    ) {
         reg.register(t);
     }
     if let Some(exec) = cfg.shell {

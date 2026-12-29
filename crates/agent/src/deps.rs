@@ -98,6 +98,11 @@ pub struct AgentDeps {
     /// 审批决定（Approved/Rejected），经审计适配器落 audit_logs 表。None = 审计
     /// 旁路（audit feature 关闭/测试形态，行为不降级）。
     pub audit: Option<adk_core::audit_log::AuditTrail>,
+    /// run 工作区钩子（item229 P1 worktree 基座）：Some 时 run_attempt 装配段
+    /// acquire 三态、终态收尾 finish 七步、退出释放在飞计数（实现方在 server-core
+    /// workspace glue——契约见 [`crate::workspace_hook::RunWorkspace`]）。恒启用
+    /// 域的装配必传；None = 测试形态/未装配直通（零行为，工具面回落固定根）。
+    pub workspace: Option<std::sync::Arc<dyn crate::workspace_hook::RunWorkspace>>,
 }
 
 impl AgentDeps {

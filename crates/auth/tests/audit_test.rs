@@ -136,6 +136,7 @@ async fn insert_session(db: &db_core::Database, id: Uuid, tenant: Uuid, owner: U
                 created_by: Set(owner),
                 created_at: Set(Utc::now()),
                 updated_at: Set(Utc::now()),
+                workspace: Set(None), // 工作区 provision 元数据（item229 P1）
             }
             .insert(db.conn())
             .await

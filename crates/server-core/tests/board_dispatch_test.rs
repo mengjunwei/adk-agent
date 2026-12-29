@@ -399,6 +399,7 @@ async fn business_db_with_session() -> (db_core::Database, Uuid) {
         created_by: Set(owner),
         created_at: Set(now),
         updated_at: Set(now),
+        workspace: Set(None), // 工作区 provision 元数据（item229 P1）
     }
     .insert(conn)
     .await

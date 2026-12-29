@@ -47,6 +47,10 @@ pub async fn join(addr: std::net::SocketAddr) -> AppResult<()> {
 /// serve_solo（域装配段与 cluster 分支共用，防两份装配代码漂移）；cluster 分支仅在
 /// feature "cluster" 开启时编译、未编译时报明确装配错误。
 pub async fn serve(cfg: config::AppConfig, shutdown: CancellationToken) -> AppResult<ServerHandle> {
+    // git 启动自检（item229 P1 worktree 基座·恒启用 fail-closed，设计 §8.1/§六.10）：
+    // git CLI 是必备部署依赖（≥ 2.35，safe.bareRepository 防护完整性）——缺失/版本
+    // 不足启动即拒，错误文案带安装指引（solo/cluster 同一入口，一挂点全覆盖）。
+    workspace::ensure_git_available()?;
     match cfg.profile {
         config::Profile::Solo => serve_solo(cfg, shutdown).await,
         #[cfg(feature = "cluster")]
@@ -71,6 +75,7 @@ pub mod vision_guard;
 #[cfg(feature = "vision")]
 pub mod vision_tools;
 pub mod web_fetch;
+pub mod workspace_glue;
 
 /// solo profile 装配（main 现状 serve 装配流程原样移入，含计划 5 已合并的审批/
 /// 关停修复：shell Ask 事件流确认、取消前置于排空窗口、排空超时兜底；§5.1 顺序
@@ -307,6 +312,10 @@ pub(crate) struct DomainServices {
     /// （attended 链 run 装配段读槽），assemble_subagent_for_serve 在 run store
     /// 连接后一次性 set——kill switch（enabled=false）槽恒空 = 全链零注入。
     pub subagent_slot: Arc<agent::SubagentSlot>,
+    /// worktree 装配 glue（item229 P1）：AgentDeps.workspace 同一实例——goal 装配
+    /// 经 assemble_goal_for_serve 从此携出注入 GoalAssemblyInput（forwarder 抄送
+    /// 读文件锚 per-call 解析）。
+    pub workspace_glue: Arc<crate::workspace_glue::WorkspaceGlue>,
     /// 审计写入实现（登记项 1 装配面，audit feature）：域装配段构造一次，三个消费方
     /// 共享同一实例（http 中间件 audit / audit_query 检索 / shell standing 放行审计
     /// ——单实例多消费，审查 M-2 口径）。具体类型（非 dyn）持有以支持双 trait coerce
@@ -373,6 +382,7 @@ async fn webdriver_endpoint_ready(webdriver_url: &str) -> bool {
 /// 审批过滤包装（ApprovalFilterToolset）留在装配点（依赖 approval_gate）。
 pub async fn mount_browser_toolset(
     browser: &config::BrowserSection,
+    root_resolver: Option<Arc<dyn tools::SessionRootResolver>>,
 ) -> Option<Arc<dyn adk_core::Toolset>> {
     if !browser.enabled {
         return None;
@@ -404,6 +414,9 @@ pub async fn mount_browser_toolset(
     let ts = Arc::new(ArtifactSaveToolset {
         inner: Arc::new(ts),
         workspace_root: tool_workspace_root(),
+        // 会话根解析器（item229 P1·五注入点之三 browser 落盘）：截图/PDF 落会话
+        // worktree（None = 测试形态回落固定根）
+        root_resolver,
         governor: Arc::new(tools::OutputGovernor::new(
             64 * 1024,
             util::redact::Redactor::new(),
@@ -452,12 +465,37 @@ pub(crate) async fn build_domain_services(
     // `approval` feature 仅控能力清单标记（设计 §1.3 审批域不可裁出编译面）。
     // 单实例构造（组织基座 Task 2.1 去固化租户：规则裁决/常驻规则按会话租户参数化）
     let approval_gate = Arc::new(approval::ApprovalGateImpl::new(db.as_ref().clone()));
+    // worktree 装配 glue（item229 P1 基座·恒启用无开关）：git 启动自检已在 serve
+    // 入口 fail-closed——此处构造恒成功。两面单例：agent::RunWorkspace（run_attempt
+    // acquire 三态/finish 七步/在飞释放）+ tools::SessionRootResolver（五注入点
+    // per-call 根解析）；后台维护任务（淘汰/无主/收历史/index.lock）随装配 spawn。
+    // 数据目录与 tool_workspace_root 同口径（ADK_DATA_DIR / ./data）。
+    let workspace_glue = {
+        let data_dir = std::env::var("ADK_DATA_DIR").unwrap_or_else(|_| "./data".into());
+        let data_dir = std::path::Path::new(&data_dir).to_path_buf();
+        let data_dir = if data_dir.is_absolute() {
+            data_dir
+        } else {
+            std::env::current_dir()
+                .map(|c| c.join(&data_dir))
+                .unwrap_or(data_dir)
+        };
+        let glue = crate::workspace_glue::WorkspaceGlue::new(
+            cfg.workspace.clone(),
+            data_dir,
+            db.as_ref().clone(),
+        )?;
+        glue.spawn_maintenance(shutdown.clone());
+        glue
+    };
     // 沙箱调度 gate（ledger ⑥：第三层管线的白名单直判桥——复合命令先验 + 白名单 +
     // 真沙箱探测三重判定在 SandboxExecutor::allows_direct；探测即真沙箱性，探测失败
     // fail-closed 不直放）
     #[cfg(feature = "sandbox")]
-    approval::set_sandbox_gate(Arc::new(SandboxGateBridge::new()))
-        .map_err(|e| util::AppError::Internal(e.to_string()))?;
+    approval::set_sandbox_gate(Arc::new(SandboxGateBridge::new(Arc::clone(
+        &workspace_glue,
+    ))))
+    .map_err(|e| util::AppError::Internal(e.to_string()))?;
 
     // LLM 三级解析装配（契约 E，ledger ⑨）：DB 三级解析 → 解析器（provider 构造
     // ProviderFactory 内聚在 agent run 装配段消费）
@@ -558,6 +596,7 @@ pub(crate) async fn build_domain_services(
             Some(Arc::clone(&window_slot)),
             web_fetch,
             tool_results_store.clone(),
+            Some(Arc::clone(&workspace_glue) as Arc<dyn tools::SessionRootResolver>),
         );
         #[cfg(feature = "vision")]
         if let Some(deps) = &vision_tool_deps {
@@ -586,7 +625,11 @@ pub(crate) async fn build_domain_services(
     // /status 探活可达才挂载——旧口径 fail-open 只在工具面报连接错误，驱动未部署
     // 时模型照常白选 browser_*（实录：tool.internal/tool.legacy 空壳错误浪费轮次）。
     // capability 位同步收敛（见能力清单段）：未挂载 = 域缺席。
-    let browser_toolset = mount_browser_toolset(&cfg.browser).await;
+    let browser_toolset = mount_browser_toolset(
+        &cfg.browser,
+        Some(Arc::clone(&workspace_glue) as Arc<dyn tools::SessionRootResolver>),
+    )
+    .await;
     if let Some(ts) = browser_toolset.clone() {
         members.push(Arc::new(ApprovalFilterToolset {
             name: "browser",
@@ -766,6 +809,9 @@ pub(crate) async fn build_domain_services(
         audit: Some(adk_audit_trail.clone()),
         #[cfg(not(feature = "audit"))]
         audit: None,
+        // run 工作区钩子（item229 P1 worktree 基座）：装配段接线 workspace glue
+        // （acquire 三态/finish 七步/在飞释放；run_attempt 挂点契约 agent 侧单源）
+        workspace: Some(Arc::clone(&workspace_glue) as Arc<dyn agent::RunWorkspace>),
     });
     // board pending 清理（二期 P4）：每小时清 7 天前已消费通知。幂等无害，
     // 多实例并发安全（各实例独立跑，DELETE 幂等），不进 Leader singleton 清单
@@ -888,6 +934,8 @@ pub(crate) async fn build_domain_services(
         window_slot,
         // 子代理宿主装配槽（Task 5）：assemble_subagent_for_serve 一次性 set
         subagent_slot,
+        // worktree 装配 glue（item229 P1）：与 AgentDeps.workspace 同一实例携出
+        workspace_glue,
         native: native_rt,
         #[cfg(feature = "mcp")]
         mcp_svc,
@@ -1210,8 +1258,13 @@ struct BusRunEventForwarder {
     artifacts: Option<Arc<attachments::artifact::ArtifactService>>,
     /// 产物落库行写入面（抄送成功后 transcript `artifact` 行——回放侧产物卡同源）。
     transcript: transcript::TranscriptStore,
-    /// 工具工作区根（抄送读文件锚——与 attended 链装配同源 [`tool_workspace_root`]）。
+    /// 工具工作区根（抄送读文件锚——与 attended 链装配同源 [`tool_workspace_root`]）；
+    /// worktree 基座 P1 后为**回落锚**（会话根解析缺席时用——解析命中读文件锚=
+    /// 会话 worktree 真根，产物在 finish 前即达）。
     workspace_root: std::path::PathBuf,
+    /// 会话根解析器（item229 P1·五注入点之四 goal forwarder）：逐事件按会话解析
+    /// 抄送读文件锚（write_file 落点=worktree）；None/未解析回落固定根。
+    root_resolver: Option<Arc<dyn tools::SessionRootResolver>>,
 }
 
 #[async_trait::async_trait]
@@ -1285,11 +1338,18 @@ impl goal::RunEventForwarder for BusRunEventForwarder {
                 let Ok(owner_user_id) = uuid::Uuid::parse_str(&ctx.user_id) else {
                     continue;
                 };
+                // 每事件根解析（item229 P1·五注入点之四）：write_file 落点在会话
+                // worktree——抄送读文件锚随解析（未解析回落固定根 legacy）
+                let workspace_root = self
+                    .root_resolver
+                    .as_ref()
+                    .and_then(|r| r.root_for(ctx.session_id.as_deref().unwrap_or_default()))
+                    .unwrap_or_else(|| self.workspace_root.clone());
                 let tool_ctx = attachments::artifact::ToolArtifactCtx {
                     tenant_id,
                     owner_user_id,
                     session_id: Some(session_id),
-                    workspace_root: self.workspace_root.clone(),
+                    workspace_root,
                 };
                 let artifacts = artifacts.clone();
                 let transcript = self.transcript.clone();
@@ -1793,6 +1853,10 @@ pub struct GoalAssemblyInput<'a> {
     /// `bridge_tool_response` 单一逻辑）；None = 桥旁路（既有行为——能力缺席不
     /// 降级主事件流）。
     pub artifacts: Option<Arc<attachments::artifact::ArtifactService>>,
+    /// 会话根解析器（item229 P1·五注入点之四 goal forwarder）：Some 时抄送读文件
+    /// 锚逐事件按会话解析（write_file 落点=会话 worktree）；None = 测试形态回落
+    /// 固定根（legacy 锚）。
+    pub root_resolver: Option<Arc<dyn tools::SessionRootResolver>>,
 }
 
 /// goal 装配（GoalSection.enabled 才启用；disabled 时全链零装配返回 None、
@@ -1902,6 +1966,8 @@ pub async fn assemble_goal(
             input.storage.clone(),
         ),
         workspace_root: tool_workspace_root(),
+        // 会话根解析器（item229 P1·五注入点之四）：抄送读文件锚逐事件解析
+        root_resolver: input.root_resolver.clone(),
     });
     let worker_cfg = worker_cfg.with_event_forwarder(forwarder);
     let mut workers = Vec::with_capacity(usize::try_from(section.workers).unwrap_or(1));
@@ -2360,6 +2426,10 @@ pub(crate) async fn assemble_goal_for_serve(
             // F3：产物抄送桥材料（DomainServices.artifacts 装配面直取——与
             // attended 链 http state 同一实例；None = 桥旁路既有行为）
             artifacts: ds.artifacts.clone(),
+            // 会话根解析器（item229 P1·五注入点之四）：抄送读文件锚逐事件解析
+            root_resolver: Some(
+                Arc::clone(&ds.workspace_glue) as Arc<dyn tools::SessionRootResolver>
+            ),
         },
         shutdown,
     )
@@ -2850,6 +2920,7 @@ fn build_builtin_toolset(
     window_slot: Option<agent::SharedWindowSlot>,
     web_fetch: Option<Arc<dyn tools::builtin::WebFetcher>>,
     tool_results: tools::ToolResultStore,
+    root_resolver: Option<Arc<dyn tools::SessionRootResolver>>,
 ) -> tools::ToolRegistry {
     let governor = Arc::new(tools::OutputGovernor::new(
         64 * 1024,
@@ -2884,10 +2955,16 @@ fn build_builtin_toolset(
         // canonicalize 后在该根内（或声明允许根内），否则执行前 InvalidInput 拒绝。
         // 完全访问档执行面判定门（四档审批扩展）：同审批门实例逐调用现读会话档位——
         // full_access 沙箱卸除直执（保留 cwd 允许根校验），其余档恒沙箱（fail-safe）
-        shell: Some(Arc::new(
-            approval::sandbox::SandboxShellExecutor::with_workspace_root(workspace_root)
-                .with_full_access_gate(gate.clone()),
-        )),
+        shell: Some({
+            let mut exec =
+                approval::sandbox::SandboxShellExecutor::with_workspace_root(workspace_root);
+            // 会话根解析器（item229 P1·五注入点之二）：exec_for 逐调用按会话解析
+            // worktree 根集合（cwd=None 缺省落会话 worktree 真根）；None=测试形态
+            if let Some(r) = &root_resolver {
+                exec = exec.with_root_resolver(Arc::clone(r));
+            }
+            Arc::new(exec.with_full_access_gate(gate.clone()))
+        }),
         web_fetch,
         approvals: Some(approvals),
         tool_results: Some(tool_results),
@@ -2896,6 +2973,9 @@ fn build_builtin_toolset(
         // 注册面随 feature 与捕获器在场而唤醒）
         #[cfg(feature = "screenshot")]
         capturer: crate::screenshot::capturer_if_enabled(),
+        // 会话工作区根解析器（item229 P1 worktree 基座·五注入点之一）：文件五件套
+        // 每调用按会话解析 worktree 真根（workspace glue 装配段传入）
+        root_resolver,
     });
     let _ = storage; // 附件/产物域工具（V1 上传走 http 代理读，执行层不消费 storage）
     registry
@@ -2909,6 +2989,7 @@ fn build_builtin_toolset(
     window_slot: Option<agent::SharedWindowSlot>,
     web_fetch: Option<Arc<dyn tools::builtin::WebFetcher>>,
     _tool_results: tools::ToolResultStore,
+    root_resolver: Option<Arc<dyn tools::SessionRootResolver>>,
 ) -> tools::ToolRegistry {
     let governor = Arc::new(tools::OutputGovernor::new(
         64 * 1024,
@@ -2936,6 +3017,8 @@ fn build_builtin_toolset(
         tool_results: None,
         #[cfg(feature = "screenshot")]
         capturer: crate::screenshot::capturer_if_enabled(),
+        // 会话工作区根解析器（item229 P1·五注入点之一）——无沙箱装配路径同接线
+        root_resolver,
     });
     let _ = storage;
     registry
@@ -4145,6 +4228,9 @@ impl adk_core::Tool for BudgetedBrowserTool {
 struct BinaryArtifactTool {
     inner: Arc<dyn adk_core::Tool>,
     workspace_root: std::path::PathBuf,
+    /// 会话根解析器（item229 P1·五注入点之三）：Some 时每调用按会话解析落盘根
+    /// （会话 worktree 真根）；None/未解析回落固定根。
+    root_resolver: Option<Arc<dyn tools::SessionRootResolver>>,
 }
 
 #[async_trait::async_trait]
@@ -4165,6 +4251,8 @@ impl adk_core::Tool for BinaryArtifactTool {
         args: serde_json::Value,
     ) -> adk_core::Result<serde_json::Value> {
         use base64::Engine as _;
+        // 每调用根解析的会话键先行取出（ctx 随 inner.execute move）
+        let session_id = ctx.session_id().to_string();
         let out = self.inner.execute(ctx, args).await?;
         let field = ["pdf_base64", "base64_image"]
             .into_iter()
@@ -4183,7 +4271,13 @@ impl adk_core::Tool for BinaryArtifactTool {
             &uuid::Uuid::now_v7().simple().to_string()[..8],
             ext
         );
-        let path = self.workspace_root.join(&fname);
+        // 每调用根解析（item229 P1·五注入点之三）：会话 worktree 真根优先
+        let root = self
+            .root_resolver
+            .as_ref()
+            .and_then(|r| r.root_for(&session_id))
+            .unwrap_or_else(|| self.workspace_root.clone());
+        let path = root.join(&fname);
         std::fs::write(&path, &bytes)
             .map_err(|e| adk_core::AdkError::tool(format!("产物落盘失败：{e}")))?;
         // 保留上游轻量字段（success/saved_to_artifacts 等），移除 base64 正文，
@@ -4213,6 +4307,8 @@ impl adk_core::Tool for BinaryArtifactTool {
 struct ArtifactSaveToolset {
     inner: Arc<dyn adk_core::Toolset>,
     workspace_root: std::path::PathBuf,
+    /// 会话根解析器（item229 P1·五注入点之三）：透传给 BinaryArtifactTool。
+    root_resolver: Option<Arc<dyn tools::SessionRootResolver>>,
     governor: Arc<tools::OutputGovernor>,
 }
 
@@ -4236,6 +4332,7 @@ impl adk_core::Toolset for ArtifactSaveToolset {
                     "browser_print_to_pdf" | "browser_screenshot" => Arc::new(BinaryArtifactTool {
                         inner: t,
                         workspace_root: root.clone(),
+                        root_resolver: self.root_resolver.clone(),
                     }),
                     _ => t,
                 };
@@ -4283,11 +4380,15 @@ struct SandboxGateBridge {
 
 #[cfg(feature = "sandbox")]
 impl SandboxGateBridge {
-    fn new() -> Self {
+    /// 注入 worktree glue 的会话根解析器（item229 P1·五注入点之五 gate 桥）：
+    /// cwd 校验按会话 worktree 根集合（cwd=None 缺省落会话 worktree 真根——
+    /// worktree 内 cwd 不再错失白名单直放；ShellRule cwd 参数天然=worktree 真根）。
+    fn new(resolver: Arc<crate::workspace_glue::WorkspaceGlue>) -> Self {
         Self {
             exec: approval::sandbox::SandboxShellExecutor::with_workspace_root(
                 tool_workspace_root(),
-            ),
+            )
+            .with_root_resolver(resolver),
         }
     }
 }
@@ -4308,6 +4409,21 @@ impl approval::SandboxGate for SandboxGateBridge {
         // cwd 口径与 SandboxShellExecutor::exec 同源：越界 cwd 不进白名单直判 Allow，
         // 与执行前拒绝保持不裂（也不因白名单直放绕过 cwd 工作区根绑定）
         self.exec.allows_direct_with_cwd(cmd, cwd)
+    }
+
+    /// 会话感知 cwd 直判（item229 P1·五注入点之五）：按会话 worktree 根集合校验，
+    /// 未解析回落固定根口径（can_sandbox_with_cwd 同语义）。
+    fn can_sandbox_with_cwd_for(
+        &self,
+        tool: &str,
+        cmd: &str,
+        cwd: Option<&str>,
+        session_id: Option<&str>,
+    ) -> bool {
+        if tool != "shell" {
+            return self.exec.allows_direct(cmd);
+        }
+        self.exec.allows_direct_with_cwd_for(cmd, cwd, session_id)
     }
 }
 
@@ -5185,6 +5301,7 @@ mod tests {
         let tool = super::BinaryArtifactTool {
             inner: Arc::new(StubPdf),
             workspace_root: root.clone(),
+            root_resolver: None, // item229 P1——测试形态回落固定根
         };
         use adk_core::Tool as _;
         let ctx = AskCtx::new(uuid::Uuid::now_v7(), uuid::Uuid::now_v7(), "call-pdf");
@@ -5241,6 +5358,7 @@ mod tests {
         let tool = super::BinaryArtifactTool {
             inner: Arc::new(StubPng),
             workspace_root: root.clone(),
+            root_resolver: None, // item229 P1——测试形态回落固定根
         };
         use adk_core::Tool as _;
         let ctx = AskCtx::new(uuid::Uuid::now_v7(), uuid::Uuid::now_v7(), "call-png");
@@ -5336,6 +5454,7 @@ mod tests {
         let ts = super::ArtifactSaveToolset {
             inner: Arc::new(adk_browser::BrowserToolset::new(session)),
             workspace_root: std::env::temp_dir(),
+            root_resolver: None,
             governor: Arc::new(tools::OutputGovernor::new(
                 64 * 1024,
                 util::redact::Redactor::new(),
@@ -6416,6 +6535,7 @@ mod tests {
             artifacts: Some(artifacts),
             transcript: transcript.clone(),
             workspace_root: workspace,
+            root_resolver: None, // item229 P1——测试形态回落固定根
         };
         (forwarder, bus, transcript, tenant, owner, session)
     }
@@ -6576,6 +6696,7 @@ mod tests {
                     .unwrap_or_else(|e| panic!("存储构造失败：{e}")),
             ),
             workspace_root: std::env::temp_dir(),
+            root_resolver: None, // item229 P1——测试形态回落固定根
         };
         // 子会话频道订阅（面板视角）+ 潜在父频道（负例观察——父 UUID 与 child 不同）
         let mut rx = bus

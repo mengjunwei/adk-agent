@@ -94,7 +94,7 @@ impl adk_core::ReadonlyContext for ProbeCtx {
 #[tokio::test]
 async fn disabled_section_mounts_nothing() -> AppResult<()> {
     let stub = stub_webdriver().await?;
-    let ts = mount_browser_toolset(&section(false, &stub)).await;
+    let ts = mount_browser_toolset(&section(false, &stub), None).await;
     assert!(ts.is_none(), "enabled=false 必须零挂载（即使端点就绪）");
     Ok(())
 }
@@ -103,7 +103,7 @@ async fn disabled_section_mounts_nothing() -> AppResult<()> {
 /// 白选 browser_* 吃 tool.internal (tool.legacy) 浪费轮次——实录 07:45:45Z）。
 #[tokio::test]
 async fn unreachable_webdriver_gates_toolset_off() -> AppResult<()> {
-    let ts = mount_browser_toolset(&section(true, "http://127.0.0.1:1")).await;
+    let ts = mount_browser_toolset(&section(true, "http://127.0.0.1:1"), None).await;
     assert!(ts.is_none(), "WebDriver 端点死 → 工具集必须缺席");
     Ok(())
 }
@@ -112,7 +112,7 @@ async fn unreachable_webdriver_gates_toolset_off() -> AppResult<()> {
 #[tokio::test]
 async fn ready_webdriver_mounts_full_toolset() -> AppResult<()> {
     let stub = stub_webdriver().await?;
-    let ts = mount_browser_toolset(&section(true, &stub))
+    let ts = mount_browser_toolset(&section(true, &stub), None)
         .await
         .ok_or_else(|| AppError::Internal("WebDriver stub 就绪却拒绝挂载".into()))?;
     let tools = adk_core::Toolset::tools(ts.as_ref(), Arc::new(ProbeCtx::new()))

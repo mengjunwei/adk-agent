@@ -159,6 +159,7 @@ async fn sessions_project_foreign_key_and_soft_delete_column() {
         tenant_id: Set(tenant),
         team_id: Set(team),
         name: Set("fk-project".into()),
+        workspace: Set(None),
         description: Set(None),
         created_by: Set(owner),
         created_at: Set(chrono::Utc::now()),
@@ -227,9 +228,9 @@ async fn projects_migration_down_up_roundtrip() {
     // 回滚四步（RBAC 派生后共 14 个迁移）：m16（rbac_derived，重建 tenant_members）
     // → m15（fk_drop，no-op down）→ m14_000002（provider_binding 摘列）→
     // m14_000001（projects，down 撤 projects 表）
-    // 迁移链 20 层后：down(10)=回滚 plugin_archive_link(20)+team_attribution(19)+hard_delete(18)+tenant_mgmt(17)+plugins(16)+display(15)+
+    // 迁移链 21 层后：down(11)=回滚 project_workspace(21)+plugin_archive_link(20)+team_attribution(19)+hard_delete(18)+tenant_mgmt(17)+plugins(16)+display(15)+
     // rbac(14)+fk_drop(13)+provider_binding(12)+projects(11)
-    Migrator::down(db.conn(), Some(10))
+    Migrator::down(db.conn(), Some(11))
         .await
         .unwrap_or_else(|e| panic!("projects 迁移失败: {e:?}"));
     let projects_left = probe_count(
@@ -447,4 +448,102 @@ async fn display_name_backfill_hits_default_empty_string() {
         .unwrap_or_else(|| panic!("skills 行应存在"));
     assert_eq!(got.0, "dn-skill", "空串形态行回填=slug：{got:?}");
     assert_eq!(got.1, "dn-skill", "slug 不变：{got:?}");
+}
+
+/// item229 P1 worktree 基座·DB 一列：projects.workspace JSON 列在位（可空、零存量
+/// 回填——NULL=未 provision）+ 实体往返（ActiveModel 写入读回一致）。
+#[tokio::test]
+async fn projects_workspace_column_present_and_roundtrips() {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
+    let db = db_core::Database::test_sqlite()
+        .await
+        .unwrap_or_else(|e| panic!("sqlite 夹具失败: {e}"));
+    db_migration::migrate(&db)
+        .await
+        .unwrap_or_else(|e| panic!("迁移失败: {e:?}"));
+
+    // 列在位（sqlite pragma 表面断言——列名 + 可空）
+    let col = probe_col_nullable(&db, "projects", "workspace").await;
+    assert_eq!(col, 1, "projects.workspace 列应在位且可空");
+
+    // 实体往返：provision 元数据 JSON 写入读回一致（glue 状态落盘的存取面）
+    let tenant = Uuid::now_v7();
+    let team = Uuid::now_v7();
+    let owner = Uuid::now_v7();
+    let pid = Uuid::now_v7();
+    db_entities::tenants::ActiveModel {
+        id: Set(tenant),
+        created_by: Set(None),
+        name: Set(format!("ws-tenant-{tenant}")),
+        brand_ref: Set(None),
+        created_at: Set(chrono::Utc::now()),
+        status: Set(1),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 tenants 失败: {e}"));
+    db_entities::users::ActiveModel {
+        id: Set(owner),
+        username: Set(Some(format!("ws-owner-{owner}"))),
+        password_hash: Set("x".into()),
+        display_name: Set("ws".into()),
+        is_platform_admin: Set(false),
+        created_at: Set(chrono::Utc::now()),
+        disabled_at: Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 users 失败: {e}"));
+    db_entities::teams::ActiveModel {
+        id: Set(team),
+        tenant_id: Set(tenant),
+        name: Set(format!("ws-team-{team}")),
+        created_by: Set(owner),
+        created_at: Set(chrono::Utc::now()),
+        archived_at: Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 teams 失败: {e}"));
+    let meta = serde_json::json!({
+        "kind": "managed",
+        "state": "ready",
+        "provisioned_at": chrono::Utc::now().to_rfc3339(),
+    });
+    db_entities::projects::ActiveModel {
+        id: Set(pid),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("ws-project".into()),
+        description: Set(None),
+        created_by: Set(owner),
+        created_at: Set(chrono::Utc::now()),
+        updated_at: Set(chrono::Utc::now()),
+        workspace: Set(Some(meta.clone())),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 projects 失败: {e}"));
+    let row = db_entities::projects::Entity::find()
+        .filter(db_entities::projects::Column::Id.eq(pid))
+        .one(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("读 projects 失败: {e}"))
+        .unwrap_or_else(|| panic!("projects 行缺席"));
+    assert_eq!(row.workspace, Some(meta), "workspace JSON 往返一致");
+}
+
+/// 列在位 + 可空探测（pragma_table_info notnull=0 形态）。
+async fn probe_col_nullable(db: &db_core::Database, table: &str, col: &str) -> i64 {
+    db.conn()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            format!(
+                "SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = '{col}' AND \"notnull\" = 0;"
+            ),
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("列探测失败: {e}"))
+        .map(|r| r.try_get_by_index::<i64>(0).unwrap_or(0))
+        .unwrap_or(0)
 }

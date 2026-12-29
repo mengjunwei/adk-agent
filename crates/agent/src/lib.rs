@@ -27,6 +27,7 @@ pub mod thinking;
 pub mod translate;
 pub mod vision;
 pub mod window;
+pub mod workspace_hook;
 
 pub use builder::{AgentBuildContext, build_agent, build_runner, model_changed};
 pub use deps::{AgentDeps, RunInput, StaticToolset, SubagentSlot, TeamTools, ToolsetSource};
@@ -51,3 +52,4 @@ pub use window::{
     SharedWindowSlot, USAGE_SEED_KEY, WindowSeed, new_window_slot, read_window_slot,
     usage_seed_value, write_window_slot,
 };
+pub use workspace_hook::RunWorkspace;

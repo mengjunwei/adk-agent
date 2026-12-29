@@ -69,6 +69,7 @@ async fn org_entities_roundtrip() {
         tenant_id: Set(tenant),
         team_id: Set(team),
         name: Set("默认项目".into()),
+        workspace: Set(None),
         description: Set(None),
         created_by: Set(user),
         created_at: Set(chrono::Utc::now()),

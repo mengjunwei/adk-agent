@@ -21,6 +21,7 @@ mod m20261219_000003_tenant_management;
 mod m20261220_000001_hard_delete_policy;
 mod m20261220_000002_team_attribution;
 mod m20261225_000001_plugin_archive_link;
+mod m20261229_000001_project_workspace;
 
 use sea_orm_migration::MigratorTrait;
 use util::{AppError, AppResult};
@@ -60,6 +61,9 @@ impl MigratorTrait for Migrator {
             // （000002 顺延——000001 让位 hard_delete_policy，两迁移表面不相交无顺序依赖）
             Box::new(m20261220_000002_team_attribution::Migration),
             Box::new(m20261225_000001_plugin_archive_link::Migration),
+            // item229 P1 worktree 基座：projects.workspace 工作区 provision 元数据列
+            // （单向追加、零存量回填——主仓惰性 ensure，NULL=未 provision）
+            Box::new(m20261229_000001_project_workspace::Migration),
         ]
     }
 }

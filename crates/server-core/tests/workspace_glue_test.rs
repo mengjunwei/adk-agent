@@ -1,0 +1,639 @@
+//! worktree 装配 glue 集成测试（item229 P1·我方新增测试面，设计 §9.3 清单）。
+//!
+//! 真实 git + 临时数据目录 + 临时 SQLite（迁移建全表），逐组覆盖：
+//! 建新→finish 三通道 / 同会话拒并（session_refs）/ 全取消有界等待重评估+
+//! 崩溃标记重放 / 并发会话多 worktree last-wins / 跨项目隔离 / 大文件阈值治理 /
+//! legacy 只读根与会话 cwd 解析 / subagent 子会话独立 worktree /
+//! fail-closed git 自检 / 维护无主回收 / run 钩子 trait 接线面。
+//! 纪律：unwrap/expect 全仓 deny——一律 unwrap_or_else(|e| panic!(…)) 形态。
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+
+use sea_orm::ActiveModelTrait;
+use sea_orm::EntityTrait;
+use sea_orm::Set;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use server_core::workspace_glue::WorkspaceGlue;
+
+// ── 夹具 ────────────────────────────────────────────────────────────────────
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap_or_else(|e| panic!("run git {args:?} failed: {e}"));
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {:?} {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    db: Arc<db_core::Database>,
+    glue: Arc<WorkspaceGlue>,
+    tenant: Uuid,
+    team: Uuid,
+    owner: Uuid,
+    project: Uuid,
+    provider: Uuid,
+}
+
+async fn fixture() -> Fixture {
+    fixture_with(|sec| {
+        *sec = config::WorkspaceSection::default();
+    })
+    .await
+}
+
+async fn fixture_with(mutate: impl FnOnce(&mut config::WorkspaceSection)) -> Fixture {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let db = Arc::new(
+        db_core::Database::test_sqlite()
+            .await
+            .unwrap_or_else(|e| panic!("sqlite 夹具失败: {e}")),
+    );
+    db_migration::migrate(&db)
+        .await
+        .unwrap_or_else(|e| panic!("迁移失败: {e:?}"));
+    let mut sec = config::WorkspaceSection::default();
+    mutate(&mut sec);
+    let glue = WorkspaceGlue::new(sec, dir.path().to_path_buf(), db.as_ref().clone())
+        .unwrap_or_else(|e| panic!("glue 构造失败: {e}"));
+    let fx = Fixture {
+        _dir: dir,
+        db,
+        glue,
+        tenant: Uuid::now_v7(),
+        team: Uuid::now_v7(),
+        owner: Uuid::now_v7(),
+        project: Uuid::now_v7(),
+        provider: Uuid::now_v7(),
+    };
+    seed_org(&fx).await;
+    fx
+}
+
+async fn seed_org(fx: &Fixture) {
+    let now = chrono::Utc::now();
+    db_entities::tenants::ActiveModel {
+        id: Set(fx.tenant),
+        created_by: Set(None),
+        name: Set(format!("wt-tenant-{}", fx.tenant)),
+        brand_ref: Set(None),
+        created_at: Set(now),
+        status: Set(1),
+    }
+    .insert(fx.db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 tenants 失败: {e}"));
+    db_entities::users::ActiveModel {
+        id: Set(fx.owner),
+        username: Set(Some(format!("wt-user-{}", fx.owner))),
+        password_hash: Set("x".into()),
+        display_name: Set("wt".into()),
+        is_platform_admin: Set(false),
+        created_at: Set(now),
+        disabled_at: Set(None),
+    }
+    .insert(fx.db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 users 失败: {e}"));
+    db_entities::teams::ActiveModel {
+        id: Set(fx.team),
+        tenant_id: Set(fx.tenant),
+        name: Set(format!("wt-team-{}", fx.team)),
+        created_by: Set(fx.owner),
+        created_at: Set(now),
+        archived_at: Set(None),
+    }
+    .insert(fx.db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 teams 失败: {e}"));
+    db_entities::llm_providers::ActiveModel {
+        id: Set(fx.provider),
+        tenant_id: Set(fx.tenant),
+        name: Set(format!("wt-provider-{}", fx.provider)),
+        protocol: Set(1),
+        base_url: Set("http://127.0.0.1:9/v1".into()),
+        api_key_enc: Set(None),
+        key_suffix: Set(None),
+        enabled: Set(true),
+        team_id: Set(fx.team),
+        visibility: Set(1),
+        owner_user_id: Set(fx.owner),
+    }
+    .insert(fx.db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 providers 失败: {e}"));
+    seed_project(fx, fx.project, "wt-project").await;
+}
+
+async fn seed_project(fx: &Fixture, pid: Uuid, name: &str) {
+    let now = chrono::Utc::now();
+    db_entities::projects::ActiveModel {
+        id: Set(pid),
+        tenant_id: Set(fx.tenant),
+        team_id: Set(fx.team),
+        name: Set(name.to_string()),
+        description: Set(None),
+        created_by: Set(fx.owner),
+        created_at: Set(now),
+        updated_at: Set(now),
+        workspace: Set(None), // 工作区 provision 元数据（item229 P1）
+    }
+    .insert(fx.db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 projects 失败: {e}"));
+}
+
+/// 会话行（sessions.project_id 必选语义——RootResolver 解析链的锚）。
+async fn seed_session(fx: &Fixture, sid: Uuid, pid: Uuid) {
+    let now = chrono::Utc::now();
+    db_entities::sessions::ActiveModel {
+        id: Set(sid),
+        tenant_id: Set(fx.tenant),
+        owner_user_id: Set(fx.owner),
+        title: Set(None),
+        model_id: Set(None),
+        settings: Set(None),
+        source: Set(1),
+        fork_session_id: Set(None),
+        fork_ordinal: Set(None),
+        last_active_at: Set(now),
+        created_at: Set(now),
+        updated_at: Set(now),
+        team_id: Set(fx.team),
+        visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
+        project_id: Set(pid),
+        provider_id: Set(fx.provider),
+    }
+    .insert(fx.db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 sessions 失败: {e}"));
+}
+
+async fn delete_session(fx: &Fixture, sid: Uuid) {
+    db_entities::sessions::ActiveModel {
+        id: Set(sid),
+        ..Default::default()
+    }
+    .delete(fx.db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("删 sessions 失败: {e}"));
+}
+
+fn hook(glue: &Arc<WorkspaceGlue>) -> Arc<dyn agent::RunWorkspace> {
+    Arc::clone(glue) as Arc<dyn agent::RunWorkspace>
+}
+
+fn resolver(glue: &Arc<WorkspaceGlue>) -> Arc<dyn tools::SessionRootResolver> {
+    Arc::clone(glue) as Arc<dyn tools::SessionRootResolver>
+}
+
+fn wt_dir(fx: &Fixture, pid: Uuid, sid: Uuid) -> PathBuf {
+    fx.glue.worktree_dir(&pid.to_string(), &sid.to_string())
+}
+
+async fn acquire(glue: &Arc<WorkspaceGlue>, sid: &str) {
+    hook(glue)
+        .acquire(sid, CancellationToken::new())
+        .await
+        .unwrap_or_else(|e| panic!("acquire({sid}) 失败: {e:?}"));
+}
+
+// ── ① 建新 → finish 三通道（含 provision 状态落盘） ─────────────────────────
+
+#[tokio::test]
+async fn acquire_creates_worktree_and_finish_runs_three_channels() {
+    // fail-closed 前置（组⑨叠加）：本机 git 在场自检恒过
+    workspace::ensure_git_available().unwrap_or_else(|e| panic!("git 自检失败: {e}"));
+
+    let fx = fixture().await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    let sid_str = sid.to_string();
+
+    acquire(&fx.glue, &sid_str).await;
+    let wt = wt_dir(&fx, fx.project, sid);
+    assert!(wt.join(".git").is_file(), "worktree .git 应是指针文件");
+
+    // per-call 根解析：resolver 命中会话 worktree 真根（writable）+ 主仓/legacy 只读
+    let roots = resolver(&fx.glue)
+        .roots_for(&sid_str)
+        .unwrap_or_else(|| panic!("acquire 后根解析必须命中"));
+    assert_eq!(
+        roots.workspace.canonicalize().unwrap_or_default(),
+        wt.canonicalize().unwrap_or_default()
+    );
+    let ro = &roots.read_only;
+    let has_layer = |ro: &[PathBuf], layer: &str| {
+        ro.iter()
+            .any(|p| p.components().any(|c| c.as_os_str() == layer))
+    };
+    assert!(
+        has_layer(ro, "projects"),
+        "read_only 应含项目主仓层: {ro:?}"
+    );
+    assert!(
+        has_layer(ro, "workspace"),
+        "read_only 应含 legacy 全局根层: {ro:?}"
+    );
+
+    // run：写一个文件（经 worktree 相对路径——模型面语义）
+    std::fs::write(wt.join("made.txt"), "v1").unwrap_or_else(|e| panic!("write: {e}"));
+
+    // finish 七步（先于终态写的槽位语义由 run_attempt 保证——此处直接验产物）
+    hook(&fx.glue).finish(&sid_str, "run-1").await;
+    hook(&fx.glue).release(&sid_str);
+
+    // 通道一：分支 commit（adk session 前缀 + run 标签）
+    let subject = git(&wt, &["log", "-1", "--format=%s"]);
+    assert!(
+        subject.contains(&format!("adk session {sid} run run-1")),
+        "分支轨迹: {subject}"
+    );
+    // 通道二：变更集回写（主仓工作树文件到达）
+    let main_dir = fx.glue.project_dir(&fx.project.to_string());
+    assert_eq!(
+        std::fs::read_to_string(main_dir.join("made.txt")).unwrap_or_else(|e| panic!("read: {e}")),
+        "v1"
+    );
+    // 通道三：主线推进（adk sync commit）
+    let main_log = git(&main_dir, &["log", "--format=%s", "main"]);
+    assert!(
+        main_log.lines().any(|l| l.contains("adk sync")),
+        "主线应有 sync commit: {main_log}"
+    );
+    // 标记清 + last_finish 落
+    assert!(!fx.glue.has_pending_writeback(&sid_str), "标记应清除");
+    // provision 状态落盘（建新路径 best-effort 元数据）
+    let row = db_entities::projects::Entity::find_by_id(fx.project)
+        .one(fx.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("读 projects 失败: {e}"))
+        .unwrap_or_else(|| panic!("projects 行缺席"));
+    let ws = row
+        .workspace
+        .unwrap_or_else(|| panic!("workspace 元数据应落盘"));
+    assert_eq!(ws["kind"], "managed");
+    assert_eq!(ws["state"], "ready");
+}
+
+// ── ② 同会话拒并（session_refs） ────────────────────────────────────────────
+
+#[tokio::test]
+async fn acquire_rejects_same_session_inflight_then_allows_after_release() {
+    let fx = fixture().await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    let sid_str = sid.to_string();
+
+    acquire(&fx.glue, &sid_str).await;
+    // 在飞未取消：第二次 acquire 拒绝（「上一轮尚未结束」）
+    let second = hook(&fx.glue)
+        .acquire(&sid_str, CancellationToken::new())
+        .await;
+    assert!(
+        matches!(second, Err(util::AppError::Conflict(_))),
+        "同会话并发 acquire 必须拒绝: {second:?}"
+    );
+    // attempt 退出释放（run_attempt Drop guard 承担的同一入口）
+    hook(&fx.glue).release(&sid_str);
+    acquire(&fx.glue, &sid_str).await;
+    hook(&fx.glue).release(&sid_str);
+}
+
+// ── ③ 全取消有界等待重评估 + 崩溃标记重放 ───────────────────────────────────
+
+#[tokio::test]
+async fn cancelled_inflight_settles_and_replays_pending_writeback() {
+    let fx = fixture().await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    let sid_str = sid.to_string();
+
+    let t1 = CancellationToken::new();
+    hook(&fx.glue)
+        .acquire(&sid_str, t1.clone())
+        .await
+        .unwrap_or_else(|e| panic!("acquire#1: {e:?}"));
+    t1.cancel();
+    // 模拟旧 attempt 收尾在途：标记在（清单内嵌），300ms 后 release 到位
+    let wt = wt_dir(&fx, fx.project, sid);
+    std::fs::write(wt.join("crash.txt"), "survived").unwrap_or_else(|e| panic!("write: {e}"));
+    let head = git(&wt, &["rev-parse", "HEAD"]);
+    let meta = fx
+        .glue
+        .worktree_dir(&fx.project.to_string(), &sid.to_string());
+    let meta_dir = meta
+        .parent()
+        .unwrap_or_else(|| panic!("wt parent"))
+        .join(format!("{sid}.meta"));
+    std::fs::write(
+        meta_dir.join("pending-writeback"),
+        serde_json::json!({
+            "v": 1,
+            "start_head": head,
+            "changes": [{"p": "crash.txt", "op": "C"}]
+        })
+        .to_string(),
+    )
+    .unwrap_or_else(|e| panic!("write marker: {e}"));
+
+    let glue2 = Arc::clone(&fx.glue);
+    let sid_c = sid_str.clone();
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        hook(&glue2).release(&sid_c);
+    });
+    // 新 run acquire：在飞已全取消 → 有界等待收尾释放 → 复用 + 锁外重放
+    acquire(&fx.glue, &sid_str).await;
+    releaser
+        .await
+        .unwrap_or_else(|e| panic!("releaser join: {e}"));
+
+    // 重放把崩溃前变更送达共享区 + 标记清
+    let main_dir = fx.glue.project_dir(&fx.project.to_string());
+    assert_eq!(
+        std::fs::read_to_string(main_dir.join("crash.txt")).unwrap_or_else(|e| panic!("read: {e}")),
+        "survived",
+        "重放应把崩溃前变更送达共享区"
+    );
+    assert!(!fx.glue.has_pending_writeback(&sid_str), "重放完成应清标记");
+    hook(&fx.glue).release(&sid_str);
+}
+
+// ── ④ 并发会话多 worktree（同项目）+ last-wins ─────────────────────────────
+
+#[tokio::test]
+async fn concurrent_sessions_get_independent_worktrees_last_wins() {
+    let fx = fixture().await;
+    let sa = Uuid::now_v7();
+    let sb = Uuid::now_v7();
+    seed_session(&fx, sa, fx.project).await;
+    seed_session(&fx, sb, fx.project).await;
+    acquire(&fx.glue, &sa.to_string()).await;
+    acquire(&fx.glue, &sb.to_string()).await;
+
+    let wa = wt_dir(&fx, fx.project, sa);
+    let wb = wt_dir(&fx, fx.project, sb);
+    assert_ne!(wa, wb, "两会话各 worktree（同项目并行=多副本）");
+    std::fs::write(wa.join("shared.txt"), "from-A").unwrap_or_else(|e| panic!("write: {e}"));
+    std::fs::write(wb.join("shared.txt"), "from-B").unwrap_or_else(|e| panic!("write: {e}"));
+
+    hook(&fx.glue).finish(&sa.to_string(), "ra").await;
+    hook(&fx.glue).release(&sa.to_string());
+    hook(&fx.glue).finish(&sb.to_string(), "rb").await;
+    hook(&fx.glue).release(&sb.to_string());
+
+    // last-wins：后收尾覆盖共享区（文件级既定规则）
+    let main_dir = fx.glue.project_dir(&fx.project.to_string());
+    assert_eq!(
+        std::fs::read_to_string(main_dir.join("shared.txt"))
+            .unwrap_or_else(|e| panic!("read: {e}")),
+        "from-B",
+        "后收尾 last-wins"
+    );
+    // 各自分支轨迹可溯（先收尾者的版本在其分支）
+    let a_branch = format!("adk/session-{sa}");
+    let a_content = git(&wa, &["show", &format!("{a_branch}:shared.txt")]);
+    assert_eq!(a_content, "from-A", "先收尾者版本分支可溯");
+}
+
+// ── ⑤ 跨项目隔离 ────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn cross_project_isolation() {
+    let fx = fixture().await;
+    let p2 = Uuid::now_v7();
+    seed_project(&fx, p2, "wt-project-2").await;
+    let s1 = Uuid::now_v7();
+    let s2 = Uuid::now_v7();
+    seed_session(&fx, s1, fx.project).await;
+    seed_session(&fx, s2, p2).await;
+
+    acquire(&fx.glue, &s1.to_string()).await;
+    acquire(&fx.glue, &s2.to_string()).await;
+    let w1 = wt_dir(&fx, fx.project, s1);
+    let w2 = wt_dir(&fx, p2, s2);
+    // 副本层按 pid 分层（{root}/{pid}/{sid}）且互不重叠
+    assert!(
+        w1.starts_with(
+            fx._dir
+                .path()
+                .join("worktrees")
+                .join(fx.project.to_string())
+        ) && w2.starts_with(fx._dir.path().join("worktrees").join(p2.to_string())),
+        "两项目副本层各自分层: {w1:?} / {w2:?}"
+    );
+    // 各项目主仓独立（.git 独立——gc/收历史按仓库隔离）
+    let m1 = fx.glue.project_dir(&fx.project.to_string());
+    let m2 = fx.glue.project_dir(&p2.to_string());
+    assert_ne!(m1, m2);
+    assert!(m1.join(".git").is_dir() && m2.join(".git").is_dir());
+    std::fs::write(w1.join("p1.txt"), "one").unwrap_or_else(|e| panic!("write: {e}"));
+    hook(&fx.glue).finish(&s1.to_string(), "r").await;
+    hook(&fx.glue).release(&s1.to_string());
+    // P1 finish 不触 P2：P2 主仓无 P1 内容、无 adk sync 提交
+    assert!(!m2.join("p1.txt").exists(), "跨项目零串扰");
+    let log2 = git(&m2, &["log", "--format=%s", "main"]);
+    assert!(
+        !log2.lines().any(|l| l.contains("adk sync")),
+        "P2 主线不应有 sync commit: {log2}"
+    );
+    // 根解析按会话各归各主仓（read_only 主仓项不同）
+    let r1 = resolver(&fx.glue)
+        .roots_for(&s1.to_string())
+        .unwrap_or_else(|| panic!("roots s1"));
+    let r2 = resolver(&fx.glue)
+        .roots_for(&s2.to_string())
+        .unwrap_or_else(|| panic!("roots s2"));
+    assert_ne!(r1.read_only, r2.read_only, "跨项目只读根集合互异");
+    hook(&fx.glue).release(&s2.to_string());
+}
+
+// ── ⑥ 大文件阈值治理（config 阈值 → 出列不进分支但回写送达） ───────────────
+
+#[tokio::test]
+async fn large_file_threshold_governance() {
+    // 阈值 1MB：2MB 大文件出列不进分支（经回写送达共享区）
+    let fx = fixture_with(|sec| {
+        sec.worktree_large_file_mb = 1;
+    })
+    .await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    acquire(&fx.glue, &sid.to_string()).await;
+    let wt = wt_dir(&fx, fx.project, sid);
+    let big = vec![b'x'; 2 * 1024 * 1024];
+    std::fs::write(wt.join("custom.data"), &big).unwrap_or_else(|e| panic!("write: {e}"));
+
+    hook(&fx.glue).finish(&sid.to_string(), "r").await;
+    hook(&fx.glue).release(&sid.to_string());
+
+    let tracked = git(&wt, &["ls-files"]);
+    assert!(
+        !tracked.contains("custom.data"),
+        "超阈文件不进分支: {tracked}"
+    );
+    let main_dir = fx.glue.project_dir(&fx.project.to_string());
+    assert_eq!(
+        std::fs::read(main_dir.join("custom.data")).unwrap_or_else(|e| panic!("read: {e}")),
+        big,
+        "防线不能吞成果——回写送达"
+    );
+}
+
+// ── ⑦ legacy 只读根 + 会话 cwd 解析（执行器面） ─────────────────────────────
+
+#[tokio::test]
+async fn legacy_root_readonly_and_session_cwd_resolution() {
+    let fx = fixture().await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    acquire(&fx.glue, &sid.to_string()).await;
+
+    // legacy 根存在（原地只读挂载——旧回执/旧产物只读可达）
+    assert!(fx.glue.legacy_root().exists(), "legacy 根应在位");
+
+    // 执行器会话 cwd 解析：cwd=None 缺省落会话 worktree 真根；越界拒绝
+    let exec = approval::sandbox::SandboxShellExecutor::with_workspace_root(
+        fx.glue.legacy_root().to_path_buf(),
+    )
+    .with_root_resolver(resolver(&fx.glue));
+    let roots = exec
+        .resolved_roots_for(Some(&sid.to_string()))
+        .unwrap_or_else(|e| panic!("resolved_roots_for: {e}"));
+    assert_eq!(
+        roots.workspace.canonicalize().unwrap_or_default(),
+        wt_dir(&fx, fx.project, sid)
+            .canonicalize()
+            .unwrap_or_default(),
+        "cwd=None 缺省落会话 worktree 真根"
+    );
+    assert!(
+        roots
+            .read_only
+            .iter()
+            .any(|p| p.components().any(|c| c.as_os_str() == "workspace")),
+        "只读根含 legacy: {:?}",
+        roots.read_only
+    );
+    // worktree 内子目录 cwd 可用（ShellRule cwd 参数天然=worktree 真根）
+    let sub = wt_dir(&fx, fx.project, sid).join("sub");
+    std::fs::create_dir_all(&sub).unwrap_or_else(|e| panic!("mkdir: {e}"));
+    let cwd_ok = exec.resolve_work_dir_for(Some(&sub.to_string_lossy()), Some(&sid.to_string()));
+    assert!(cwd_ok.is_ok(), "worktree 内 cwd 应可解析: {cwd_ok:?}");
+    // 根外 cwd 拒绝（越界不因会话根解析放大）
+    let outside = std::env::temp_dir().join(format!("wt-outside-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&outside).unwrap_or_else(|e| panic!("mkdir: {e}"));
+    assert!(
+        exec.resolve_work_dir_for(Some(&outside.to_string_lossy()), Some(&sid.to_string()))
+            .is_err(),
+        "根外 cwd 必须拒绝"
+    );
+    // 未 acquire 会话 → resolver None（回落固定根 face）
+    let stranger = Uuid::now_v7();
+    assert!(
+        resolver(&fx.glue)
+            .roots_for(&stranger.to_string())
+            .is_none(),
+        "未 acquire 会话根解析必须 None"
+    );
+    hook(&fx.glue).release(&sid.to_string());
+}
+
+// ── ⑧ subagent 子会话独立 worktree（前缀归一同通道） ────────────────────────
+
+#[tokio::test]
+async fn subagent_child_session_own_worktree() {
+    let fx = fixture().await;
+    let child = Uuid::now_v7();
+    seed_session(&fx, child, fx.project).await;
+    let prefixed = format!("subagent-{child}");
+
+    // adk 线面全串 acquire（run_attempt 传入形态）
+    acquire(&fx.glue, &prefixed).await;
+    // 副本落在去前缀键下（session-store parse_session_key 同口径）
+    let wt = wt_dir(&fx, fx.project, child);
+    assert!(wt.join(".git").is_file(), "子会话应有独立 worktree");
+    // 前缀/裸 UUID 两形态根解析同键（同通道）
+    let r_pref = resolver(&fx.glue).roots_for(&prefixed);
+    let r_bare = resolver(&fx.glue).roots_for(&child.to_string());
+    // SessionRootSet 未 derive PartialEq——比较两形态的 workspace 与根集合形态
+    let (a, b) = (
+        r_pref.unwrap_or_else(|| panic!("前缀根解析")),
+        r_bare.unwrap_or_else(|| panic!("裸键根解析")),
+    );
+    assert_eq!(
+        a.workspace.canonicalize().unwrap_or_default(),
+        b.workspace.canonicalize().unwrap_or_default(),
+        "subagent- 前缀归一：两形态同根"
+    );
+    assert_eq!(a.read_only.len(), b.read_only.len());
+    hook(&fx.glue).release(&prefixed);
+}
+
+// ── ⑨ 维护任务：无主回收（会话已删 → 补收尾+清副本） ────────────────────────
+
+#[tokio::test]
+async fn maintenance_reclaims_orphan_worktree_with_backfill() {
+    let fx = fixture().await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    acquire(&fx.glue, &sid.to_string()).await;
+    let wt = wt_dir(&fx, fx.project, sid);
+    // 中断现场（未 commit 增量）+ 会话行硬删（孤儿）
+    std::fs::write(wt.join("half.txt"), "unfinished").unwrap_or_else(|e| panic!("write: {e}"));
+    // attempt 已退出（release 落 refs）且会话行硬删——孤儿前置双满足
+    hook(&fx.glue).release(&sid.to_string());
+    delete_session(&fx, sid).await;
+
+    fx.glue.maintenance_cycle().await;
+
+    assert!(!wt.exists(), "无主副本应回收");
+    // 补收尾：未 commit 增量进分支（防丢承诺底线——worktree 删了分支仍在）
+    let msg = git(
+        &fx.glue.project_dir(&fx.project.to_string()),
+        &["log", "-1", "--format=%s", &format!("adk/session-{sid}")],
+    );
+    assert!(msg.contains("evict backfill"), "补收尾 commit: {msg}");
+}
+
+// ── ⑩ run 钩子 trait 接线面（acquire/finish/release 全生命周期幂等） ────────
+
+#[tokio::test]
+async fn run_workspace_hook_trait_face_lifecycle() {
+    let fx = fixture().await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    let sid_str = sid.to_string();
+
+    let h = hook(&fx.glue);
+    let r = resolver(&fx.glue);
+    // acquire 前解析缺席
+    assert!(r.roots_for(&sid_str).is_none());
+    h.acquire(&sid_str, CancellationToken::new())
+        .await
+        .unwrap_or_else(|e| panic!("acquire: {e:?}"));
+    assert!(r.roots_for(&sid_str).is_some());
+    // 无变更 finish（幂等空跑）+ release 幂等双调
+    h.finish(&sid_str, "r").await;
+    h.release(&sid_str);
+    h.release(&sid_str);
+    // release 后可再 acquire（refs 归零）
+    h.acquire(&sid_str, CancellationToken::new())
+        .await
+        .unwrap_or_else(|e| panic!("re-acquire: {e:?}"));
+    h.release(&sid_str);
+}

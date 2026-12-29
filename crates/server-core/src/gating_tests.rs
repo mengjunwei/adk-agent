@@ -1321,7 +1321,8 @@ async fn g3_real_builtin_registry_wraps_write_and_edit_without_changing_construc
             util::redact::Redactor::new(),
         )),
     );
-    let raw_reg = super::build_builtin_toolset(storage, env.gate.clone(), None, None, tool_results);
+    let raw_reg =
+        super::build_builtin_toolset(storage, env.gate.clone(), None, None, tool_results, None);
     let ts = ApprovalFilterToolset {
         name: "builtin",
         inner: Arc::new(raw_reg),

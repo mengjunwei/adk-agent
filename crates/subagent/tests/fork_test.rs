@@ -107,6 +107,7 @@ async fn seed_session(db: &db_core::Database) -> AppResult<Uuid> {
         created_by: Set(user.id),
         created_at: Set(chrono::Utc::now()),
         updated_at: Set(chrono::Utc::now()),
+        workspace: Set(None), // 工作区 provision 元数据（item229 P1）
     }
     .insert(db.conn())
     .await

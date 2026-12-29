@@ -236,6 +236,8 @@ impl DbSessionService {
             created_by: sea_orm::ActiveValue::Set(owner),
             created_at: sea_orm::ActiveValue::Set(now),
             updated_at: sea_orm::ActiveValue::Set(now),
+            // 工作区 provision 元数据（item229 P1）——未预置 NULL
+            workspace: sea_orm::ActiveValue::Set(None),
         }
         .insert(self.db.conn())
         .await;
