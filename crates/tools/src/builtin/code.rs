@@ -195,16 +195,31 @@ pub struct GrepFilesArgs {
     pub limit: Option<u64>,
 }
 
+/// 每调用根解析（item229 P1 worktree 基座·五注入点之一）：resolver 命中会话 →
+/// 会话 worktree 真根；未装配/未解析回落固定根（legacy 全局根）。resolve 的相对
+/// 解析与绝对拒绝语义零变化——只换根，不换规则。
+fn effective_root(
+    fixed: &Path,
+    resolver: Option<&Arc<dyn crate::SessionRootResolver>>,
+    session_id: &str,
+) -> PathBuf {
+    resolver
+        .and_then(|r| r.root_for(session_id))
+        .unwrap_or_else(|| fixed.to_path_buf())
+}
+
 pub fn code_tools(
     root: PathBuf,
     locks: Arc<FileLocks>,
     governor: Arc<OutputGovernor>,
+    root_resolver: Option<Arc<dyn crate::SessionRootResolver>>,
 ) -> Vec<Arc<dyn Tool>> {
     let mut out: Vec<Arc<dyn Tool>> = Vec::new();
 
     // read_file
     {
         let root = root.clone();
+        let resolver = root_resolver.clone();
         let gov = governor.clone();
         out.push(Arc::new(
             FunctionTool::new(
@@ -215,10 +230,12 @@ pub fn code_tools(
 (absolute paths are rejected). Reads the whole file by default; pass start_line/end_line \
 (1-based, inclusive) for a range when the file is large. Output is capped at ~64,000 \
 characters and then truncated — narrow the range instead of re-reading blindly.",
-                move |_ctx: Arc<dyn ToolContext>, args: Value| {
+                move |ctx: Arc<dyn ToolContext>, args: Value| {
                     let root = root.clone();
+                    let resolver = resolver.clone();
                     let gov = gov.clone();
                     async move {
+                        let root = effective_root(&root, resolver.as_ref(), ctx.session_id());
                         let rel = args
                             .get("path")
                             .and_then(|v| v.as_str())
@@ -254,6 +271,7 @@ characters and then truncated — narrow the range instead of re-reading blindly
     // write_file
     {
         let root = root.clone();
+        let resolver = root_resolver.clone();
         let locks = locks.clone();
         let gov = governor.clone();
         out.push(Arc::new(
@@ -266,11 +284,13 @@ characters and then truncated — narrow the range instead of re-reading blindly
 directories) or overwrites it completely, then echoes a unified diff. Prefer edit_file \
 for modifying existing files — it only sends the changed text; use this for new files \
 or full rewrites only when the request requires it.",
-                move |_ctx: Arc<dyn ToolContext>, args: Value| {
+                move |ctx: Arc<dyn ToolContext>, args: Value| {
                     let root = root.clone();
+                    let resolver = resolver.clone();
                     let locks = locks.clone();
                     let gov = gov.clone();
                     async move {
+                        let root = effective_root(&root, resolver.as_ref(), ctx.session_id());
                         let rel = args
                             .get("path")
                             .and_then(|v| v.as_str())
@@ -321,6 +341,7 @@ or full rewrites only when the request requires it.",
     // edit_file
     {
         let root = root.clone();
+        let resolver = root_resolver.clone();
         let locks = locks.clone();
         let gov = governor.clone();
         out.push(Arc::new(
@@ -335,11 +356,13 @@ not match exactly once the edit is rejected and the error reports the match coun
 so nothing is written. If you already know the exact text to replace, edit directly \
 without re-reading the file — a rejected mismatch is cheap and safe; otherwise read \
 the file first to copy the exact text, indentation included.",
-                move |_ctx: Arc<dyn ToolContext>, args: Value| {
+                move |ctx: Arc<dyn ToolContext>, args: Value| {
                     let root = root.clone();
+                    let resolver = resolver.clone();
                     let locks = locks.clone();
                     let gov = gov.clone();
                     async move {
+                        let root = effective_root(&root, resolver.as_ref(), ctx.session_id());
                         let rel = args
                             .get("path")
                             .and_then(|v| v.as_str())
@@ -376,6 +399,7 @@ the file first to copy the exact text, indentation included.",
     // glob_files
     {
         let root = root.clone();
+        let resolver = root_resolver.clone();
         let gov = governor.clone();
         out.push(Arc::new(
             FunctionTool::new(
@@ -386,10 +410,12 @@ the file first to copy the exact text, indentation included.",
                 "List workspace files matching a glob pattern relative to the \
 workspace root (e.g. \"src/**/*.rs\"). Returns up to `limit` paths (default 200); a \
 truncated result means you should narrow the pattern or raise the limit.",
-                move |_ctx: Arc<dyn ToolContext>, args: Value| {
+                move |ctx: Arc<dyn ToolContext>, args: Value| {
                     let root = root.clone();
+                    let resolver = resolver.clone();
                     let gov = gov.clone();
                     async move {
+                        let root = effective_root(&root, resolver.as_ref(), ctx.session_id());
                         let pattern = args
                             .get("pattern")
                             .and_then(|v| v.as_str())
@@ -430,6 +456,7 @@ truncated result means you should narrow the pattern or raise the limit.",
     // grep_files
     {
         let root = root.clone();
+        let resolver = root_resolver.clone();
         let gov = governor.clone();
         out.push(Arc::new(
             FunctionTool::new(
@@ -439,10 +466,12 @@ expression, optionally limited to files matching a glob (default \"**/*\"). Retu
 `limit` matches (default 100) with path, line number and a 200-character snippet; a result \
 at the limit means the pattern was too broad — narrow the pattern or glob instead of \
 assuming these are all matches. Prefer this over running grep in the shell.",
-                move |_ctx: Arc<dyn ToolContext>, args: Value| {
+                move |ctx: Arc<dyn ToolContext>, args: Value| {
                     let root = root.clone();
+                    let resolver = resolver.clone();
                     let gov = gov.clone();
                     async move {
+                        let root = effective_root(&root, resolver.as_ref(), ctx.session_id());
                         let pattern = args
                             .get("pattern")
                             .and_then(|v| v.as_str())

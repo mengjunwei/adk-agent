@@ -51,6 +51,7 @@ async fn test_deps(db: db_core::Database, dir: &std::path::Path) -> Arc<AgentDep
         durable_runs: None,
         memory: None,
         audit: None,
+        workspace: None,
     })
 }
 

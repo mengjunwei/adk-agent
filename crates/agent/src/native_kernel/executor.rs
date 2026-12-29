@@ -1296,6 +1296,34 @@ impl NativeExecutor {
             Ok(u) => u,
             Err(e) => return Ok(Self::fail_directive(e.to_string(), false, None)),
         };
+        // item229 P1 worktree 基座：acquire 三态（设计 §2.2，判定与决策同 glue
+        // state 锁原子）——run 真正执行前本会话 worktree 就绪（工具面 per-call
+        // 根解析可达）；拒绝（同会话在飞且未全取消）=「上一轮尚未结束」不可重试
+        // 收口。此前的装配失败退出（abort 面）不触 worktree——「run 未实际执行」
+        // 不建副本（设计 §2.4 范围分界）。守卫承担退出释放（Drop——全路径覆盖）。
+        let ws_sid = record
+            .session_id
+            .clone()
+            .unwrap_or_else(|| sid_str.clone());
+        let _ws_guard = match self.deps.workspace.as_ref() {
+            Some(ws) => {
+                if let Err(e) = ws.acquire(&ws_sid, cancel.clone()).await {
+                    let msg = e.to_string();
+                    self.queue_early_error(
+                        &record.run_id,
+                        epoch,
+                        &input,
+                        &util::AppError::Conflict(msg.clone()),
+                    );
+                    return Ok(Self::fail_directive(msg, false, None));
+                }
+                Some(WorkspaceReleaseGuard {
+                    ws: ws.clone(),
+                    sid: ws_sid.clone(),
+                })
+            }
+            None => None,
+        };
         let typed_session = match SessionId::try_from(sid_str.as_str()) {
             Ok(s) => s,
             Err(e) => return Ok(Self::fail_directive(e.to_string(), false, None)),
@@ -1531,6 +1559,11 @@ impl NativeExecutor {
         // 取消优先于一切 stream_err/interrupted 分支收口：取消中断流可能以 Err 结束，
         // 只要取消请求已到达就统一按 Cancelled + 唯一 RunInterrupted 收口。
         if cancel.is_cancelled() || fence_cancelled {
+            // item229 P1：用户主动停止=走完整收尾（「别再跑了」不是「丢已产出文件」
+            // ——设计 §2.4 范围分界），先于终态事件写入
+            if let Some(ws) = self.deps.workspace.as_ref() {
+                ws.finish(&ws_sid, &record.run_id).await;
+            }
             self.queue_terminal_for_run(
                 &record.run_id,
                 epoch,
@@ -1569,6 +1602,12 @@ impl NativeExecutor {
             let retryable = e.is_retryable();
             let exhausted = record.attempt >= record.max_attempts;
             if !retryable || exhausted {
+                // item229 P1：终态失败（不可重试/重试耗尽）先完整收尾再写终态——
+                // 已产出文件进分支与共享区；可重试失败不收尾（现场留 worktree，
+                // 下次 attempt 复用接着干）
+                if let Some(ws) = self.deps.workspace.as_ref() {
+                    ws.finish(&ws_sid, &record.run_id).await;
+                }
                 self.queue_terminal_for_run(
                     &record.run_id,
                     epoch,
@@ -1594,6 +1633,10 @@ impl NativeExecutor {
         }
 
         if interrupted {
+            // item229 P1：上游中断按停止语义完整收尾（同用户取消），先于终态写入
+            if let Some(ws) = self.deps.workspace.as_ref() {
+                ws.finish(&ws_sid, &record.run_id).await;
+            }
             self.queue_terminal_for_run(
                 &record.run_id,
                 epoch,
@@ -1608,6 +1651,12 @@ impl NativeExecutor {
             return Ok(directive_value(json!({ "kind": "cancelled" })));
         }
 
+        // item229 P1：成功收尾（finish 七步：分支 commit + 变更集回写 + 主线推进）
+        // 先于终态事件写入、先于集群 checkpoint 上传（P4 挂点）——checkpoint 才能
+        // 捕获回写后的共享区（终态序规格，conflict-matrix 集成点 3）
+        if let Some(ws) = self.deps.workspace.as_ref() {
+            ws.finish(&ws_sid, &record.run_id).await;
+        }
         self.queue_terminal_for_run(
             &record.run_id,
             epoch,
@@ -1749,6 +1798,20 @@ impl NativeExecutor {
             }
         }
         user_content
+    }
+}
+
+/// worktree 在飞计数释放守卫（item229 P1 worktree 基座）：attempt 退出恒调
+/// release（Drop 承担——覆盖全部退出路径含 panic/取消安全；finish 在守卫存活
+/// 期内显式调用，序 = finish → drop(release)，与 cortex ProjectLeaseGuard 同形）。
+struct WorkspaceReleaseGuard {
+    ws: std::sync::Arc<dyn crate::workspace_hook::RunWorkspace>,
+    sid: String,
+}
+
+impl Drop for WorkspaceReleaseGuard {
+    fn drop(&mut self) {
+        self.ws.release(&self.sid);
     }
 }
 

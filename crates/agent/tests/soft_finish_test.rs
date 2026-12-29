@@ -71,6 +71,7 @@ async fn setup() -> AgentDeps {
         durable_runs: None,
         memory: None,
         audit: None,
+        workspace: None,
     }
 }
 

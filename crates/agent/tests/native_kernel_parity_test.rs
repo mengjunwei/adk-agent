@@ -91,6 +91,7 @@ fn deps_with_board(
         durable_runs: None,
         memory: None,
         audit: None,
+        workspace: None,
     })
 }
 

@@ -265,6 +265,7 @@ impl Rig {
             durable_runs: None,
             memory: None,
             audit: None,
+            workspace: None,
         });
 
         let llm_calls = Arc::new(AtomicUsize::new(0));
@@ -1093,6 +1094,7 @@ async fn cross_node_approve(rig: &Rig, session: Uuid, call_id: &str) -> bool {
         durable_runs: None,
         memory: None,
         audit: None,
+        workspace: None,
     });
     let slice = Arc::new(SliceRunStore::new(rig.stores.inner_runs.clone()));
     let control = NativeControlPlane::new(

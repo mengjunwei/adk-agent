@@ -128,6 +128,7 @@ async fn write_file_survives_attended_assembly_with_bridge() {
                 64 * 1024,
                 util::redact::Redactor::new(),
             )),
+            None,
         ) {
             reg.register(t);
         }

@@ -826,6 +826,23 @@ impl ApprovalGateImpl {
         cmd: &str,
         cwd: Option<&str>,
     ) -> AppResult<Verdict> {
+        self.adjudicate_scoped_with_cwd_session(tenant_id, session_team, None, tool, cmd, cwd)
+            .await
+    }
+
+    /// [`Self::adjudicate_scoped_with_cwd`] 的会话感知内部形态（item229 P1
+    /// worktree 基座·五注入点之五）：`session_id` 在场时第三层沙箱白名单直判
+    /// 按会话 worktree 根集合校验 cwd（cwd=None 缺省落会话 worktree 真根）——
+    /// worktree 内 cwd 不再错失白名单直放；会话缺席语义与旧入口一致。
+    async fn adjudicate_scoped_with_cwd_session(
+        &self,
+        tenant_id: Uuid,
+        session_team: Option<Uuid>,
+        session_id: Option<Uuid>,
+        tool: &str,
+        cmd: &str,
+        cwd: Option<&str>,
+    ) -> AppResult<Verdict> {
         if let Some(v) = self.rule_decision(tenant_id, session_team, cmd).await? {
             return Ok(v);
         }
@@ -835,7 +852,12 @@ impl ApprovalGateImpl {
         {
             return Ok(v);
         }
-        if sandbox_gate::can_sandbox_with_cwd(tool, cmd, cwd) {
+        if sandbox_gate::can_sandbox_with_cwd_session(
+            tool,
+            cmd,
+            cwd,
+            session_id.map(|s| s.to_string()).as_deref(),
+        ) {
             return Ok(Verdict::Allow);
         }
         Ok(Verdict::Ask)
@@ -939,8 +961,16 @@ impl ApprovalGateImpl {
                 });
             }
         }
-        self.adjudicate_scoped_with_cwd(tenant_id, session_team, tool, cmd, cwd)
-            .await
+        // 会话感知第三层（worktree 基座 P1）：白名单直判按会话 worktree 根集合校验 cwd
+        self.adjudicate_scoped_with_cwd_session(
+            tenant_id,
+            session_team,
+            Some(session_id),
+            tool,
+            cmd,
+            cwd,
+        )
+        .await
     }
 
     /// 会话行 → 归属团队（团队锚定规则的会话侧匹配面；行缺席 → None）。
@@ -2373,6 +2403,21 @@ mod sandbox_gate {
             .map(|g| g.can_sandbox_with_cwd(tool, cmd, cwd))
             .unwrap_or(false)
     }
+
+    /// 会话感知 cwd 直判（item229 P1 worktree 基座·五注入点之五）：`session_id`
+    /// 在场时实现方按会话 worktree 根集合校验 cwd（cwd=None 缺省落会话 worktree
+    /// 真根），gate/会话缺席回落 [`can_sandbox_with_cwd`] 固定根语义。
+    pub fn can_sandbox_with_cwd_session(
+        tool: &str,
+        cmd: &str,
+        cwd: Option<&str>,
+        session_id: Option<&str>,
+    ) -> bool {
+        match (SANDBOX_GATE.get(), session_id) {
+            (Some(g), Some(sid)) => g.can_sandbox_with_cwd_for(tool, cmd, cwd, Some(sid)),
+            _ => can_sandbox_with_cwd(tool, cmd, cwd),
+        }
+    }
 }
 
 /// 沙箱调度 gate 窄接口：白名单直判准入（实现方须完成复合命令先验与后端真沙箱
@@ -2386,6 +2431,20 @@ pub trait SandboxGate: Send + Sync {
     fn can_sandbox_with_cwd(&self, tool: &str, cmd: &str, cwd: Option<&str>) -> bool {
         let _ = cwd;
         self.can_sandbox(tool, cmd)
+    }
+
+    /// 会话感知 cwd 直判（item229 P1 worktree 基座·五注入点之五，默认回落
+    /// `can_sandbox_with_cwd`；实现方注入会话根解析器后覆写——cwd 校验按会话
+    /// worktree 根集合，worktree 内 cwd 不再错失白名单直放）。
+    fn can_sandbox_with_cwd_for(
+        &self,
+        tool: &str,
+        cmd: &str,
+        cwd: Option<&str>,
+        session_id: Option<&str>,
+    ) -> bool {
+        let _ = session_id;
+        self.can_sandbox_with_cwd(tool, cmd, cwd)
     }
 }
 

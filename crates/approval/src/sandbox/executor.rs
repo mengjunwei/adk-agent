@@ -54,6 +54,11 @@ pub struct SandboxShellExecutor {
     workspace_root: PathBuf,
     extra_writable_roots: Vec<PathBuf>,
     read_only_roots: Vec<PathBuf>,
+    /// 会话工作区根解析器（item229 P1 worktree 基座·五注入点之二）：Some 时
+    /// `exec_for`/cwd 校验按会话解析 ResolvedRoots（writable=会话 worktree，
+    /// read_only=主仓+legacy）；None/未解析回落固定根集合。逐调用解析——
+    /// 同进程多会话各写各的 worktree，互不越界。
+    roots_resolver: Option<std::sync::Arc<dyn tools::SessionRootResolver>>,
     /// 完全访问档（full_access）执行面判定门（四档审批扩展，可选）：`Some` 时
     /// `exec_for` 逐调用现读会话审批策略（与包装层 `session_approval_policy`
     /// 同一单源函数），命中 `full_access` 走 [`Self::exec_unconfined`] 直执面；
@@ -64,7 +69,7 @@ pub struct SandboxShellExecutor {
 
 impl SandboxShellExecutor {
     /// 缺省绑定宿主进程当前目录；服务端装配必须走 [`Self::with_workspace_root`]
-    /// 显式绑定会话/项目工作区根（server-core 传 `{data}/workspace`）。
+    /// 显式绑定会话/项目工作区根。
     pub fn new() -> Self {
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
         Self::with_workspace_root(cwd)
@@ -76,8 +81,20 @@ impl SandboxShellExecutor {
             workspace_root: root,
             extra_writable_roots: Vec::new(),
             read_only_roots: Vec::new(),
+            roots_resolver: None,
             full_access_gate: None,
         }
+    }
+
+    /// 注入会话工作区根解析器（item229 P1）：每调用按会话解析根集合（worktree
+    /// 真根）；未解析回落固定根集合。服务端装配传 workspace glue 的 RootResolver
+    /// 门面（tools::SessionRootResolver 实现）。
+    pub fn with_root_resolver(
+        mut self,
+        resolver: std::sync::Arc<dyn tools::SessionRootResolver>,
+    ) -> Self {
+        self.roots_resolver = Some(resolver);
+        self
     }
 
     /// 注入完全访问档判定门（四档审批扩展）：服务端装配传审批门实现（同实例也
@@ -126,11 +143,57 @@ impl SandboxShellExecutor {
         self.resolve_work_dir(cwd).is_ok() && self.allows_direct(cmd)
     }
 
+    /// 会话感知 cwd 直判（item229 P1·五注入点之五 gate 桥承接）：`session_id`
+    /// 在场且解析器命中时按会话 worktree 根集合校验 cwd（cwd=None 缺省落会话
+    /// worktree 真根），未解析回落 [`Self::allows_direct_with_cwd`] 固定根语义。
+    pub fn allows_direct_with_cwd_for(
+        &self,
+        cmd: &str,
+        cwd: Option<&str>,
+        session_id: Option<&str>,
+    ) -> bool {
+        let cwd_ok = match (self.roots_resolver.as_ref(), session_id) {
+            (Some(resolver), Some(sid)) => resolver.roots_for(sid).and_then(|set| {
+                self.canonical_roots(&set.workspace, &set.writable, &set.read_only)
+                    .ok()
+                    .and_then(|roots| resolve_in_roots(cwd, &roots).ok())
+            }),
+            _ => None,
+        };
+        match cwd_ok {
+            Some(_) => self.allows_direct(cmd),
+            // 未解析（无解析器/会话缺席/根不可用）回落固定根口径
+            None => self.allows_direct_with_cwd(cmd, cwd),
+        }
+    }
+
     pub fn resolved_roots(&self) -> AppResult<ResolvedRoots> {
-        let ws = self.workspace_root.canonicalize().map_err(|e| {
+        self.canonical_roots(&self.workspace_root, &self.extra_writable_roots, &self.read_only_roots)
+    }
+
+    /// 每调用根解析（item229 P1·五注入点之二）：`session_id` 在场且解析器命中 →
+    /// 会话根集合（writable=会话 worktree，read_only=主仓+legacy）；否则固定根。
+    pub fn resolved_roots_for(&self, session_id: Option<&str>) -> AppResult<ResolvedRoots> {
+        if let (Some(resolver), Some(sid)) = (&self.roots_resolver, session_id)
+            && let Some(set) = resolver.roots_for(sid)
+        {
+            return self.canonical_roots(&set.workspace, &set.writable, &set.read_only);
+        }
+        self.resolved_roots()
+    }
+
+    /// 根集合规范化（canonicalize + 可写去重 + 只读剔除可写内冗余）——固定根与
+    /// 会话根两路共用同一判定链。
+    fn canonical_roots(
+        &self,
+        workspace: &Path,
+        extra_writable: &[PathBuf],
+        read_only: &[PathBuf],
+    ) -> AppResult<ResolvedRoots> {
+        let ws = workspace.canonicalize().map_err(|e| {
             AppError::Invalid(format!(
                 "工作区根目录不存在或不可解析：{}（{e}）",
-                self.workspace_root.display()
+                workspace.display()
             ))
         })?;
         if !ws.is_dir() {
@@ -140,12 +203,12 @@ impl SandboxShellExecutor {
             )));
         }
         let mut writable = vec![ws.clone()];
-        for extra in canonical_existing_dirs(&self.extra_writable_roots) {
+        for extra in canonical_existing_dirs(extra_writable) {
             if !writable.contains(&extra) {
                 writable.push(extra);
             }
         }
-        let ro_cands = canonical_existing_dirs(&self.read_only_roots);
+        let ro_cands = canonical_existing_dirs(read_only);
         let mut read_only = Vec::new();
         for ro in ro_cands {
             if !writable.iter().any(|w| ro.starts_with(w)) && !read_only.contains(&ro) {
@@ -163,6 +226,17 @@ impl SandboxShellExecutor {
     /// canonicalize 后必须位于允许可写根或只读根内，否则 `AppError::Invalid`。
     pub fn resolve_work_dir(&self, cwd: Option<&str>) -> AppResult<PathBuf> {
         let roots = self.resolved_roots()?;
+        resolve_in_roots(cwd, &roots)
+    }
+
+    /// [`Self::resolve_work_dir`] 的会话感知形态（item229 P1）：解析器命中时按
+    /// 会话根集合校验（cwd=None 缺省落会话 worktree 真根）。
+    pub fn resolve_work_dir_for(
+        &self,
+        cwd: Option<&str>,
+        session_id: Option<&str>,
+    ) -> AppResult<PathBuf> {
+        let roots = self.resolved_roots_for(session_id)?;
         resolve_in_roots(cwd, &roots)
     }
 
@@ -184,13 +258,13 @@ impl SandboxShellExecutor {
         command: &str,
         cwd: Option<&str>,
         timeout: Duration,
+        roots: &ResolvedRoots,
     ) -> AppResult<ShellOutput> {
         if command.trim().is_empty() {
             return Err(AppError::Invalid("shell 命令为空".into()));
         }
         // cwd 允许根校验恒在（档位只卸沙箱，不放开路径逃逸面）
-        let roots = self.resolved_roots()?;
-        let work_dir = resolve_in_roots(cwd, &roots)?;
+        let work_dir = resolve_in_roots(cwd, roots)?;
         let child = spawn_unconfined(command, &work_dir).await?;
         wait_child_output_capped(child, timeout).await
     }
@@ -680,13 +754,51 @@ impl ShellExecutor for SandboxShellExecutor {
         cwd: Option<&str>,
         timeout: Duration,
     ) -> AppResult<ShellOutput> {
+        let roots = self.resolved_roots()?;
+        self.exec_in(command, cwd, timeout, &roots).await
+    }
+
+    /// 会话感知执行面（四档审批扩展 + item229 P1 worktree 基座）：判定门注入时
+    /// 逐调用现读会话审批策略（与包装层/裁决链同一 `session_approval_policy`
+    /// 单源，mid-run 改档下一调用即生效），命中 `full_access` 走
+    /// [`Self::exec_unconfined`] 直执面；其余档与门/会话 id 缺席一律沙箱 `exec`
+    /// （fail-safe 方向恒收紧）。根集合逐调用解析（worktree 基座·五注入点之二）
+    /// ——解析器命中按会话 worktree 根集合（cwd=None 缺省落会话 worktree 真根），
+    /// 未解析回落固定根集合。
+    async fn exec_for(
+        &self,
+        session_id: Option<&str>,
+        command: &str,
+        cwd: Option<&str>,
+        timeout: Duration,
+    ) -> AppResult<ShellOutput> {
+        let roots = self.resolved_roots_for(session_id)?;
+        if let (Some(gate), Some(sid)) = (&self.full_access_gate, session_id)
+            && let Ok(session) = uuid::Uuid::parse_str(sid)
+            // 逐调用现读（无缓存快照）——mid-run 变档语义的执行面支点
+            && gate.session_approval_policy(session).await == "full_access"
+        {
+            return self.exec_unconfined(command, cwd, timeout, &roots).await;
+        }
+        self.exec_in(command, cwd, timeout, &roots).await
+    }
+}
+
+impl SandboxShellExecutor {
+    /// 执行主体（根集合由调用方解析传入——固定根与会话根两路共用同一执行链）。
+    async fn exec_in(
+        &self,
+        command: &str,
+        cwd: Option<&str>,
+        timeout: Duration,
+        roots: &ResolvedRoots,
+    ) -> AppResult<ShellOutput> {
         if command.trim().is_empty() {
             return Err(AppError::Invalid("shell 命令为空".into()));
         }
         // 先校验 cwd 越界（越界恒在执行前以 InvalidInput/Invalid 拒绝，即便宿主沙箱
         // 不可用也不放行）；再查 enforcer 可用性——fail-closed 不降级无沙箱直执。
-        let roots = self.resolved_roots()?;
-        let work_dir = resolve_in_roots(cwd, &roots)?;
+        let work_dir = resolve_in_roots(cwd, roots)?;
         if !self.backend.available() {
             return Err(AppError::Sandbox(format!(
                 "沙箱后端不可用：{}",
@@ -696,33 +808,12 @@ impl ShellExecutor for SandboxShellExecutor {
         #[cfg(target_os = "windows")]
         {
             windows_acl_prep::ensure_writable_roots_labelable(&roots.writable);
-            windows_exec::exec_confined(command, &work_dir, &roots, timeout).await
+            windows_exec::exec_confined(command, &work_dir, roots, timeout).await
         }
         #[cfg(not(target_os = "windows"))]
         {
-            unix_exec::exec_enforced(command, &work_dir, &roots, timeout).await
+            unix_exec::exec_enforced(command, &work_dir, roots, timeout).await
         }
-    }
-
-    /// 会话感知执行面（四档审批扩展）：判定门注入时逐调用现读会话审批策略
-    /// （与包装层/裁决链同一 `session_approval_policy` 单源，mid-run 改档下一
-    /// 调用即生效），命中 `full_access` 走 [`Self::exec_unconfined`] 直执面；
-    /// 其余档与门/会话 id 缺席一律沙箱 `exec`（fail-safe 方向恒收紧）。
-    async fn exec_for(
-        &self,
-        session_id: Option<&str>,
-        command: &str,
-        cwd: Option<&str>,
-        timeout: Duration,
-    ) -> AppResult<ShellOutput> {
-        if let (Some(gate), Some(sid)) = (&self.full_access_gate, session_id)
-            && let Ok(session) = uuid::Uuid::parse_str(sid)
-            // 逐调用现读（无缓存快照）——mid-run 变档语义的执行面支点
-            && gate.session_approval_policy(session).await == "full_access"
-        {
-            return self.exec_unconfined(command, cwd, timeout).await;
-        }
-        self.exec(command, cwd, timeout).await
     }
 }
 

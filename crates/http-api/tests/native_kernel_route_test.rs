@@ -122,6 +122,7 @@ fn deps_for(
         durable_runs: None,
         memory: None,
         audit: None,
+        workspace: None,
     })
 }
 

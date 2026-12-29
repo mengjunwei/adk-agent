@@ -766,6 +766,9 @@ pub(crate) async fn build_domain_services(
         audit: Some(adk_audit_trail.clone()),
         #[cfg(not(feature = "audit"))]
         audit: None,
+        // run 工作区钩子（item229 P1 worktree 基座）：装配段接线 workspace glue
+        // （acquire 三态/finish 七步/在飞释放；run_attempt 挂点契约 agent 侧单源）
+        workspace: None,
     });
     // board pending 清理（二期 P4）：每小时清 7 天前已消费通知。幂等无害，
     // 多实例并发安全（各实例独立跑，DELETE 幂等），不进 Leader singleton 清单
@@ -2896,6 +2899,9 @@ fn build_builtin_toolset(
         // 注册面随 feature 与捕获器在场而唤醒）
         #[cfg(feature = "screenshot")]
         capturer: crate::screenshot::capturer_if_enabled(),
+        // 会话工作区根解析器（item229 P1 worktree 基座·五注入点之一）——装配点
+        // 接线在 workspace glue 装配段（恒 Some；None = 注入面缺席回落固定根）
+        root_resolver: None,
     });
     let _ = storage; // 附件/产物域工具（V1 上传走 http 代理读，执行层不消费 storage）
     registry
@@ -2936,6 +2942,8 @@ fn build_builtin_toolset(
         tool_results: None,
         #[cfg(feature = "screenshot")]
         capturer: crate::screenshot::capturer_if_enabled(),
+        // 会话工作区根解析器（item229 P1）——无沙箱装配路径同接线（恒 Some）
+        root_resolver: None,
     });
     let _ = storage;
     registry

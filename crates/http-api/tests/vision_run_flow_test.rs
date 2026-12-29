@@ -231,6 +231,7 @@ impl Rig {
             durable_runs: None,
             memory: None,
             audit: None,
+            workspace: None,
         });
 
         let queue = cfg.queue.clone();

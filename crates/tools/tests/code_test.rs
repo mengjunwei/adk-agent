@@ -68,6 +68,7 @@ fn tools_under(root: &std::path::Path) -> Vec<Arc<dyn Tool>> {
         root.to_path_buf(),
         Arc::new(FileLocks::new()),
         Arc::new(OutputGovernor::new(4096, Redactor::new())),
+        None,
     )
 }
 
@@ -444,6 +445,7 @@ async fn write_and_edit_file_atomic_overwrite_no_temp_residue() {
         root.clone(),
         Arc::new(FileLocks::new()),
         Arc::new(OutputGovernor::new(4096, Redactor::new())),
+        None,
     );
     let w = find(&tools, "write_file").unwrap_or_else(|| panic!("write_file"));
     let e = find(&tools, "edit_file").unwrap_or_else(|| panic!("edit_file"));
