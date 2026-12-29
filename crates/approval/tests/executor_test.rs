@@ -443,3 +443,38 @@ async fn non_full_access_sessions_stay_sandboxed_probe_not_written() {
     );
     let _ = std::fs::remove_file(&probe);
 }
+
+/// P1 定点回归（评审③红态锁定）：完全访问档静默长命令 + 短 timeout 必须**限时**
+/// 返回 timed_out=true。缺陷形态：`wait_child_output_capped` 先 join 读侧管道任务
+/// 后才在超时臂 kill——输出未及 1MiB 上限时 `read_to_end` 等 EOF，kill 永不执行
+/// → exec_for 悬挂至子进程自然退出（红态实测 ≈ 长命令全程秒数，无视 timeout）。
+/// 修复序 = 超时先收树再 join 读侧（与同文件 confined 面 terminate→join 对齐）。
+#[tokio::test]
+async fn unconfined_timeout_returns_within_bound_silent_long_command() {
+    let (gate, db) = gate_fixture().await;
+    let sid = seed_session_with_policy(&db, "full_access").await;
+    let ws = tempfile::tempdir().unwrap_or_else(|e| panic!("工作区临时目录失败: {e}"));
+    let ex = SandboxShellExecutor::with_workspace_root(ws.path().to_path_buf())
+        .with_full_access_gate(std::sync::Arc::new(gate));
+    // 静默长命令（输出远小于 1MiB 上限；平台分派——红态悬挂时长≈命令全程）
+    #[cfg(target_os = "windows")]
+    let long = "ping -n 12 127.0.0.1";
+    #[cfg(not(target_os = "windows"))]
+    let long = "sleep 8";
+    let started = std::time::Instant::now();
+    let out = ex
+        .exec_for(
+            Some(&sid.to_string()),
+            long,
+            None,
+            Duration::from_millis(800),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("超时必须限时返回而非悬挂: {e:?}"));
+    let elapsed = started.elapsed();
+    assert!(out.timed_out, "超时必须标记 timed_out: {out:?}");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "超时收束必须在时限量级返回（红态≈子进程自然退出全程）: {elapsed:?}"
+    );
+}

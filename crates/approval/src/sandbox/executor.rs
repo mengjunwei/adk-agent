@@ -247,7 +247,9 @@ fn unconfined_shell_program() -> AppResult<PathBuf> {
 }
 
 /// 直执等待与收束：管道读侧上限截断（与沙箱路径同口径）、超时 timed_out 标记 +
-/// kill（无 enforcer 收树原语——kill_on_drop + 直接子进程 kill 尽力而为）。
+/// 收树。P1 定点（评审③）：超时臂必须**先收树再 join 读侧**——原序先 join 后
+/// kill，静默长命令输出未及 1MiB 上限时 `read_to_end` 等 EOF 而 kill 永不执行
+/// → 无视 timeout 悬挂至子进程自然退出（回归测试红态锁定）。
 async fn wait_child_output_capped(
     mut child: tokio::process::Child,
     timeout: Duration,
@@ -255,11 +257,15 @@ async fn wait_child_output_capped(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     drop(child.stdin.take());
-    // tokio 管道为异步类型：独立任务并发收集（EOF=子进程退出 / 上限截断即返回；
-    // 超时 kill 后管道 EOF，任务自然收束）
+    // tokio 管道为异步类型：独立任务并发收集（EOF=子进程退出 / 上限截断即返回）
     let out_t = tokio::spawn(read_capped_pipe(stdout));
     let err_t = tokio::spawn(read_capped_pipe(stderr));
     let outcome = tokio::time::timeout(timeout, child.wait()).await;
+    // 超时（或 wait 自身失败、子进程态不明）→ 先收树关管道 EOF，读侧任务即刻
+    // 收束，再 join——与 confined 面 timeout→terminate→join 正确序对齐
+    if !matches!(outcome, Ok(Ok(_))) {
+        close_unconfined_tree(&mut child).await;
+    }
     let stdout = out_t.await.unwrap_or_default();
     let stderr = err_t.await.unwrap_or_default();
     match outcome {
@@ -271,16 +277,30 @@ async fn wait_child_output_capped(
             timed_out: false,
         }),
         Ok(Err(e)) => Err(util::AppError::Internal(format!("直执进程等待失败：{e}"))),
-        Err(_elapsed) => {
-            let _ = child.kill().await;
-            Ok(ShellOutput {
-                stdout,
-                stderr,
-                exit_code: -1,
-                timed_out: true,
-            })
+        Err(_elapsed) => Ok(ShellOutput {
+            stdout,
+            stderr,
+            exit_code: -1,
+            timed_out: true,
+        }),
+    }
+}
+
+/// 直执面收树（超时收束原语）：Windows 无 Job Object，`cmd /D /C` 的命令孙进程
+/// 持有管道写柄——单杀 cmd 不产生 EOF，必须 taskkill /T /F 收整棵树；其余平台
+/// `sh -c` 单命令经 exec 优化使直子进程即整树，kill 直杀即 EOF。taskkill 失败
+/// （pid 退出竞态等）回落 child.kill()，kill_on_drop 为最终兜底。
+async fn close_unconfined_tree(child: &mut tokio::process::Child) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(pid) = child.id() {
+            let _ = tokio::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .output()
+                .await;
         }
     }
+    let _ = child.kill().await;
 }
 
 /// 异步管道读侧上限收集（直执路径共用；与沙箱 windows_exec::read_capped 同语义）。
