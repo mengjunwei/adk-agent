@@ -28,8 +28,8 @@ use super::fence::{
 };
 use super::node::{PendingTerminal, enqueue_native_run_inner};
 use super::stores::{directive_value, format_dispatched_ref, split_dispatched_ref};
+use super::{HeldResponseVerdict, NativeKernelConfig, NativeStores, SliceRunStore};
 use super::{NATIVE_TARGET, SessionFrameBus};
-use super::{NativeKernelConfig, NativeStores, SliceRunStore};
 use crate::builder::{AgentBuildContext, build_agent};
 use crate::deps::AgentDeps;
 use crate::deps::{RunInput, TeamTools};
@@ -1659,23 +1659,40 @@ impl NativeExecutor {
         let mut fingerprints: Vec<String> = Vec::with_capacity(held.len());
         for req in held {
             let fingerprint = req.fingerprint();
-            // ⓪ F2 重挂重置（QA item234 三轮返工）：每次停靠（含批准后恢复重入的
-            //    再停靠）先作废该 call 的 held-key ledger 旧记录（任意 outcome——
-            //    含「恢复重入返回 pending 响应被框架 completion 误记为 Succeeded」
-            //    的虚报残迹）——重挂 = 审批单回到 hold 态，call 从未执行，任何
-            //    历史 ledger 记录都是被打断重入的残迹；不清除则下次恢复重入
-            //    begin 撞记录被防重护栏以 already_succeeded/outcome_unknown 拒绝。
-            //    键 = held_call_ledger_key(app/user/session/call_id/指纹)，与恢复
-            //    重入 begin 键同构；重挂后由携带批准决定的恢复重入重新 begin。
+            // ⓪ F2 重挂重置（QA item234 三轮返工 + 定点复审收窄）：停靠时该 call
+            //    的 held-key ledger 记录按「可辨虚报」收窄清除——**绝不清除无法
+            //    证明为虚报的行**。判别依据 transcript 该 call 的最终 function
+            //    响应形态（park 时点响应已持久化，无读取时序窗口）：
+            //    - 最终响应=confirmation_pending（held 回执）→ 该重入从未执行，
+            //      其 Succeeded 行必为「completion 误记 pending 响应」的虚报 → 清；
+            //    - 最终响应=真实执行回执（stdout/exitCode）→ 真执行已持久化，
+            //      Succeeded 行 = 真执行终态，**任何时序下不可清除**（非原子窗口
+            //      complete→append→park 正常序 append 先于 sweep；append 缺失=
+            //      transcript 完整性破坏，超本修复面，随框架演化项登记）；
+            //    - 无响应记录（最早窗）→ 无法证明为虚报 → 保守不清（resume
+            //      begin 撞记录走重放拒绝=诚实幂等，不虚报成功）。
+            let held_key = adk_core::held_call_ledger_key(
+                &tenant_id.to_string(),
+                &owner_user_id.to_string(),
+                &session_id.to_string(),
+                req.function_call_id.as_deref().unwrap_or(""),
+                &fingerprint,
+            );
             {
-                let held_key = adk_core::held_call_ledger_key(
-                    &tenant_id.to_string(),
-                    &owner_user_id.to_string(),
-                    &session_id.to_string(),
-                    req.function_call_id.as_deref().unwrap_or(""),
-                    &fingerprint,
-                );
-                self.stores.sweep_held_ledger_record(&held_key).await;
+                // 读取失败（会话缺失/DB 错）按 Unrecorded 保守处理：不清除。
+                let verdict = match identity_of(tenant_id, owner_user_id, session_id) {
+                    Ok(identity) => match self.deps.sessions.get_for_identity(&identity).await {
+                        Ok(session) => super::stores::classify_held_call_response(
+                            &session.events().all(),
+                            req.function_call_id.as_deref(),
+                        ),
+                        Err(_) => HeldResponseVerdict::Unrecorded,
+                    },
+                    Err(_) => HeldResponseVerdict::Unrecorded,
+                };
+                if matches!(verdict, HeldResponseVerdict::PendingHold) {
+                    self.stores.sweep_held_ledger_record(&held_key).await;
+                }
             }
             // ① 框架 SQL ApprovalStore（governed 恢复扫描 / take_approval 的事实源）。
             if let Err(e) = self.stores.approvals.record_pending(&scope, req).await {
