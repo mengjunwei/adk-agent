@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use adk_core::run_store::{RUN_NOT_FOUND_CODE, RUN_STALE_EPOCH_CODE, run_not_found_error};
 use adk_core::{
-    ActionLedger, ApprovalStore, DurableRunStore, Enqueued, NewRun, RunCheckpointRef, RunFilter,
-    RunOutcome, RunRecord, RunState,
+    ActionLedger, ActionOutcome, ActionRecord, ApprovalStore, DurableRunStore, Enqueued, NewRun,
+    RunCheckpointRef, RunFilter, RunOutcome, RunRecord, RunState,
 };
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
@@ -61,12 +61,16 @@ impl NativeStores {
         approvals.migrate().await.map_err(|e| adk_to_app(&e))?;
         let ledger = adk_session::SqliteActionLedger::from_pool(pool.clone());
         ledger.migrate().await.map_err(|e| adk_to_app(&e))?;
+        let ledger = Arc::new(HeldResumableActionLedger::new(
+            Arc::new(ledger),
+            LedgerPool::Sqlite(pool.clone()),
+        ));
         let steer = SteerInboxStore::Sqlite(pool);
         steer.migrate().await?;
         Ok(Self {
             inner_runs: Arc::new(runs),
             approvals: Arc::new(approvals),
-            action_ledger: Arc::new(ledger),
+            action_ledger: ledger,
             steer,
         })
     }
@@ -87,14 +91,115 @@ impl NativeStores {
         approvals.migrate().await.map_err(|e| adk_to_app(&e))?;
         let ledger = adk_session::PostgresActionLedger::from_pool(pool.clone());
         ledger.migrate().await.map_err(|e| adk_to_app(&e))?;
+        let ledger = Arc::new(HeldResumableActionLedger::new(
+            Arc::new(ledger),
+            LedgerPool::Postgres(pool.clone()),
+        ));
         let steer = SteerInboxStore::Postgres(pool);
         steer.migrate().await?;
         Ok(Self {
             inner_runs: Arc::new(runs),
             approvals: Arc::new(approvals),
-            action_ledger: Arc::new(ledger),
+            action_ledger: ledger,
             steer,
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HeldResumableActionLedger：护栏判定面豁免装饰器（QA item234 F2 返工定点）
+// ---------------------------------------------------------------------------
+
+/// F2 护栏豁免语义（审批恢复重入的合法化，非放行一切）：
+///
+/// 框架防重护栏（`begin_ledgered_call`）对「ledger 中已存在 begun-no-outcome
+/// 记录」的重放调用一律以 `outcome_unknown` 拒绝。审批恢复链上该判定存在一个
+/// 结构性误伤面：**审批单状态机**为 hold（SQL pending 在册 + 窄卡未决）→
+/// approve（窄/SQL 决定写入，单次消费）→ **恢复重入（执行）** → 终态；而恢复
+/// 重入的 ledger 键恒为 held-family（`…/held/{call_id}/{指纹}`）——此前任何一次
+/// 「begin 之后未到终态即被决定面割裂打断」的重入（恢复扫描取空后再停靠、双
+/// attempt 竞态等）都会在 held 键下留下 begun-no-outcome 残迹，令**携带批准
+/// 决定的合法重入**被护栏当成「可能已生效的重复调用」拒绝 → 批准后永不执行
+/// （QA item226/234 F2，4/4 真机复现）。
+///
+/// 豁免判据（三重限定，非无条件放行）：
+/// ① 键必须属 held-family（`…/held/…`——只有走过审批停靠的调用才有该形态键）；
+/// ② 残迹必须为 NULL-outcome（begun-no-outcome——**已终态记录不受影响**：
+///    Succeeded/Failed 的重放仍被 `already_succeeded`/`already_failed` 拒绝，
+///    真重复调用的防重保护完整保留）；
+/// ③ 放行后的执行恰一次性仍由窄决定单次消费（`take_decision` CAS）承担。
+///
+/// 即：审批单 approve 之后，held 键下的 NULL-outcome 残迹 = 「前次恢复被打断
+/// 的残迹」而非「已执行证据」，begin 时清除让位给携带批准决定的重入。
+#[derive(Debug)]
+pub(crate) struct HeldResumableActionLedger {
+    inner: Arc<dyn ActionLedger>,
+    pool: LedgerPool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum LedgerPool {
+    Sqlite(sqlx::SqlitePool),
+    #[cfg(feature = "postgres")]
+    Postgres(sqlx::PgPool),
+}
+
+impl LedgerPool {
+    /// 清除指定 held 键下 NULL-outcome 残迹（已完成记录不受影响）。
+    async fn sweep_stale_held_begin(&self, key: &str) -> u64 {
+        let sql = "DELETE FROM adk_action_ledger \
+             WHERE idempotency_key = PLACEHOLDER AND outcome IS NULL";
+        let sql = sql.replace(
+            "PLACEHOLDER",
+            match self {
+                Self::Sqlite(_) => "?",
+                #[cfg(feature = "postgres")]
+                Self::Postgres(_) => "$1",
+            },
+        );
+        match self {
+            Self::Sqlite(pool) => sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+                .bind(key)
+                .execute(pool)
+                .await
+                .map(|r| r.rows_affected())
+                .unwrap_or(0),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+                .bind(key)
+                .execute(pool)
+                .await
+                .map(|r| r.rows_affected())
+                .unwrap_or(0),
+        }
+    }
+}
+
+impl HeldResumableActionLedger {
+    pub(crate) fn new(inner: Arc<dyn ActionLedger>, pool: LedgerPool) -> Self {
+        Self { inner, pool }
+    }
+}
+
+#[async_trait::async_trait]
+impl ActionLedger for HeldResumableActionLedger {
+    async fn begin(&self, record: &ActionRecord) -> adk_core::Result<()> {
+        self.inner.begin(record).await
+    }
+
+    async fn complete(&self, key: &str, outcome: ActionOutcome) -> adk_core::Result<()> {
+        self.inner.complete(key, outcome).await
+    }
+
+    async fn get(&self, key: &str) -> adk_core::Result<Option<ActionRecord>> {
+        // 护栏判定面豁免（F2）在判定读取处生效：held 键 + NULL-outcome 残迹
+        // （前次恢复被决定面割裂打断的残迹，从未执行）先清再读——重放判定由
+        // 「无记录」转为放行 begin，携带批准决定的恢复重入得以真执行。已终态
+        // 记录（Succeeded/Failed）不受影响，真重复调用的防重保护完整保留。
+        if key.contains("/held/") {
+            self.pool.sweep_stale_held_begin(key).await;
+        }
+        self.inner.get(key).await
     }
 }
 
