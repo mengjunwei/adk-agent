@@ -35,7 +35,9 @@ async fn plugin_link_migration_preserves_existing_rows_and_unique_index() {
         .await
         .unwrap_or_else(|e| panic!("sqlite: {e}"));
     let total = Migrator::migrations().len() as u32;
-    Migrator::up(db.conn(), Some(total - 1))
+    // 本迁移（m20261225_000001_plugin_archive_link，链上第 20 个）之前一步——
+    // 尾部追加的后续迁移（item229 P1 projects.workspace 等）不改变本测试的「迁前」锚点
+    Migrator::up(db.conn(), Some(total - 2))
         .await
         .unwrap_or_else(|e| panic!("迁到前版失败: {e:?}"));
     assert!(!has_col(&db, "skills", "plugin_id").await);
@@ -109,8 +111,9 @@ async fn plugin_link_migration_preserves_existing_rows_and_unique_index() {
     )
     .await;
 
-    // down 一版 + 再 up 往返
-    Migrator::down(db.conn(), Some(1))
+    // down 两版 + 再 up 往返（尾部追加的 item229 projects.workspace 迁移一并回滚——
+    // 本测试锚定 plugin_id 列结构，回滚深度须覆盖到本迁移）
+    Migrator::down(db.conn(), Some(2))
         .await
         .unwrap_or_else(|e| panic!("down 失败: {e:?}"));
     assert!(!has_col(&db, "skills", "plugin_id").await);

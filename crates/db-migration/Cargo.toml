@@ -29,6 +29,7 @@ tracing.workspace = true
 sqlx = { workspace = true, optional = true }
 
 [dev-dependencies]
+serde_json.workspace = true
 db-entities.workspace = true
 chrono.workspace = true
 tokio.workspace = true

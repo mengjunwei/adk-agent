@@ -604,6 +604,80 @@ pub struct VisionSection {
     pub enabled: bool,
 }
 
+/// `[workspace]` 工作区层配置（item229 P1 worktree 基座）。**恒启用无开关**（设计
+/// §8.1/ADR-01 owner 定案：开关=双执行面长期共存前科；git CLI 升为必备部署依赖，
+/// serve 启动自检 fail-closed）——本段只有调参键，无 enabled 键。缺省值沿 cortex
+/// 生产缺省（设计 D4），全量 clamp 防御（0/超限回落默认）；reports 配额 v1 默认关
+/// （D9：产物面=对象存储抄送已有治理）。
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default, rename_all = "lowercase")]
+pub struct WorkspaceSection {
+    /// worktree 空闲淘汰阈值（小时）：`now - last_finish` 超阈 → 补收尾 + remove_worktree。
+    pub worktree_idle_evict_hours: u64,
+    /// 大文件防线阈值（MB）：finish staged 单文件超阈出列不进分支（经变更集回写送达）。
+    pub worktree_large_file_mb: u64,
+    /// 已删会话分支后悔窗（天）：收历史对已删会话分支过窗删除。
+    pub worktree_branch_retain_days: u64,
+    /// 后台维护任务周期（小时）：淘汰/无主回收/收历史/index.lock 清理同一遍固定串行。
+    pub worktree_harvest_interval_hours: u64,
+    /// 共享区 `reports/` 总量上限（MB；0 = 配额关——D9 v1 默认关）。
+    pub reports_max_mb: u64,
+    /// 共享区 `reports/` 保留期（天；0 = 不按期清理）。
+    pub reports_retention_days: u64,
+}
+
+impl Default for WorkspaceSection {
+    fn default() -> Self {
+        Self {
+            worktree_idle_evict_hours: 24,
+            worktree_large_file_mb: 50,
+            worktree_branch_retain_days: 7,
+            worktree_harvest_interval_hours: 24,
+            reports_max_mb: 0,
+            reports_retention_days: 0,
+        }
+    }
+}
+
+impl WorkspaceSection {
+    /// clamp 防御读取（0/超限回落默认——配置脏值不放大为行为异常）。
+    /// 上限取「30 天」系合理运维上界：淘汰/收历史周期不可能比一个月还疏。
+    fn clamped(value: u64, default: u64) -> u64 {
+        if value == 0 || value > 24 * 30 {
+            default
+        } else {
+            value
+        }
+    }
+
+    pub fn worktree_idle_evict_secs(&self) -> u64 {
+        Self::clamped(self.worktree_idle_evict_hours, 24) * 3600
+    }
+
+    pub fn worktree_large_file_bytes(&self) -> u64 {
+        let mb = Self::clamped(self.worktree_large_file_mb, 50);
+        mb.saturating_mul(1024 * 1024)
+    }
+
+    pub fn worktree_branch_retain_secs(&self) -> u64 {
+        Self::clamped(self.worktree_branch_retain_days, 7) * 86400
+    }
+
+    pub fn worktree_harvest_interval_secs(&self) -> u64 {
+        Self::clamped(self.worktree_harvest_interval_hours, 24) * 3600
+    }
+
+    /// reports/ 配额（字节；0=关）。上限语义：纯上限非周期值，0 是合法的「关」——
+    /// 不走 clamped（0 语义不同），只防 u64 溢出换算。
+    pub fn reports_max_bytes(&self) -> u64 {
+        self.reports_max_mb.saturating_mul(1024 * 1024)
+    }
+
+    pub fn reports_retention_secs(&self) -> u64 {
+        self.reports_retention_days.saturating_mul(86400)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, rename_all = "lowercase")]
 pub struct AppConfig {
@@ -638,6 +712,9 @@ pub struct AppConfig {
     /// vision 域（item 186 期C1）：默认关闭——enabled=true（且编译面 feature
     /// `vision` 开）时装配 ImagePrivacyGuardrail 出站审计与 `vision` 能力位
     pub vision: VisionSection,
+    /// 工作区层（item229 P1 worktree 基座）：恒启用无开关——本段只有调参键，
+    /// 缺省沿 cortex 生产缺省（D4），clamp 防御 0/超限回落默认
+    pub workspace: WorkspaceSection,
     /// hooks 域：默认关闭——enabled=true 时工具调用前后执行管理员配置的命令
     ///（[[hooks.rules]] 审计/护栏脚本）
     pub hooks: HooksSection,
@@ -943,4 +1020,43 @@ impl AppConfig {
 /// 导出 JSON Schema（供编辑器校验配置文件）。
 pub fn schema_json() -> String {
     serde_json::to_string_pretty(&schemars::schema_for!(AppConfig)).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod workspace_section_tests {
+    use super::WorkspaceSection;
+
+    /// D4 缺省（cortex 生产缺省同款）+ clamp 防御（0/超限回落默认）。
+    #[test]
+    fn workspace_section_defaults_and_clamps() {
+        let d = WorkspaceSection::default();
+        assert_eq!(d.worktree_idle_evict_secs(), 24 * 3600);
+        assert_eq!(d.worktree_large_file_bytes(), 50 * 1024 * 1024);
+        assert_eq!(d.worktree_branch_retain_secs(), 7 * 86400);
+        assert_eq!(d.worktree_harvest_interval_secs(), 24 * 3600);
+        // D9：reports 配额 v1 默认关
+        assert_eq!(d.reports_max_bytes(), 0);
+        assert_eq!(d.reports_retention_secs(), 0);
+
+        let mut c = d.clone();
+        c.worktree_idle_evict_hours = 0;
+        c.worktree_large_file_mb = 24 * 30 + 1;
+        c.worktree_branch_retain_days = 0;
+        c.worktree_harvest_interval_hours = u64::MAX;
+        assert_eq!(c.worktree_idle_evict_secs(), 24 * 3600, "0 回落默认");
+        assert_eq!(c.worktree_large_file_bytes(), 50 * 1024 * 1024, "超限回落默认");
+        assert_eq!(c.worktree_branch_retain_secs(), 7 * 86400);
+        assert_eq!(c.worktree_harvest_interval_secs(), 24 * 3600);
+
+        // 合法在界值原样生效
+        let mut v = d;
+        v.worktree_idle_evict_hours = 6;
+        v.worktree_large_file_mb = 10;
+        v.reports_max_mb = 512;
+        v.reports_retention_days = 3;
+        assert_eq!(v.worktree_idle_evict_secs(), 6 * 3600);
+        assert_eq!(v.worktree_large_file_bytes(), 10 * 1024 * 1024);
+        assert_eq!(v.reports_max_bytes(), 512 * 1024 * 1024);
+        assert_eq!(v.reports_retention_secs(), 3 * 86400);
+    }
 }

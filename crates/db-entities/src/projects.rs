@@ -23,6 +23,14 @@ pub struct Model {
     pub created_by: Uuid, // 创建者溯源列（2026-12-20 起 FK 退役，不再约束删除）
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
+    /// 工作区 provision 元数据（item229 P1 worktree 基座·DB 一列，单向追加迁移
+    /// 零存量回填）：`{kind: "managed"|"git_clone", state: "empty"|"provisioning"|
+    /// "ready"|"failed", provisioned_at, error}`——主仓惰性 provision（acquire 锁内
+    /// ensure_main_repo）完成后 best-effort 落 ready；state 兼作跨节点乐观占位
+    /// （P4 集群 claim：UPDATE … WHERE state IN ('empty','failed')）。git_clone
+    /// kind 为 P5 另票（D8）。
+    #[sea_orm(column_type = "JsonBinary", nullable)]
+    pub workspace: Option<Json>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
