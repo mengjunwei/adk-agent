@@ -256,3 +256,190 @@ async fn enforcer_absence_fails_closed() {
     );
     assert!(!ex.allows_direct("rm -rf /"), "白名单外命令必须拒");
 }
+
+// ---------------------------------------------------------------------------
+// 四档审批扩展：full_access 直执面（沙箱卸除）——面判定 / 环境与 FS 约束差异 /
+// cwd 允许根最小约束保留。探针=工作区外落文件：直执面成功、沙箱面（或 fail-closed
+// 报错）不产生文件——与宿主沙箱后端可用性无关的确定性判定。
+// ---------------------------------------------------------------------------
+
+use approval::ApprovalGateImpl;
+use sea_orm::ConnectionTrait;
+
+async fn gate_fixture() -> (ApprovalGateImpl, db_core::Database) {
+    // temp 文件 SQLite（form 同 session_policy_test——test_sqlite 属 server-core
+    // dev 形态不在 db-core 公共面）
+    let file =
+        std::env::temp_dir().join(format!("adk-execface-{}.db", uuid::Uuid::now_v7().simple()));
+    let dsn = format!(
+        "sqlite:///{path}?mode=rwc",
+        path = file.to_string_lossy().replace('\\', "/")
+    );
+    let db = db_core::Database::connect(&config::DatabaseSection {
+        backend: "sqlite".into(),
+        dsn,
+    })
+    .await
+    .unwrap_or_else(|e| panic!("连接失败: {e}"));
+    db_migration::migrate(&db)
+        .await
+        .unwrap_or_else(|e| panic!("迁移失败: {e:?}"));
+    (ApprovalGateImpl::new(db.clone()), db)
+}
+
+/// sessions.settings 全父链播种（FK=ON；形态同 session_policy_test）。
+async fn seed_session_with_policy(db: &db_core::Database, policy: &str) -> uuid::Uuid {
+    let tid = uuid::Uuid::now_v7().simple().to_string();
+    let uid = uuid::Uuid::now_v7().simple().to_string();
+    let team = uuid::Uuid::now_v7().simple().to_string();
+    let proj = uuid::Uuid::now_v7().simple().to_string();
+    let prov = uuid::Uuid::now_v7().simple().to_string();
+    let sid = uuid::Uuid::now_v7().simple().to_string();
+    let now = "2026-12-29T00:00:00Z";
+    for sql in [
+        format!(
+            "INSERT INTO tenants (id, name, brand_ref, created_by, created_at) VALUES (X'{tid}', 'fx-t', NULL, NULL, '{now}')"
+        ),
+        format!(
+            "INSERT INTO users (id, username, password_hash, display_name, is_platform_admin, created_at, disabled_at) VALUES (X'{uid}', 'fx-owner', 'x', 'fx', 0, '{now}', NULL)"
+        ),
+        format!(
+            "INSERT INTO teams (id, tenant_id, name, created_by, created_at, archived_at) VALUES (X'{team}', X'{tid}', 'fx-team', X'{uid}', '{now}', NULL)"
+        ),
+        format!(
+            "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, created_at, updated_at) VALUES (X'{proj}', X'{tid}', X'{team}', 'fx-proj', NULL, X'{uid}', '{now}', '{now}')"
+        ),
+        format!(
+            "INSERT INTO llm_providers (id, tenant_id, team_id, name, protocol, base_url, api_key_enc, key_suffix, enabled, owner_user_id) VALUES (X'{prov}', X'{tid}', X'{team}', 'fx-prov', 1, 'https://example.invalid', NULL, NULL, 1, X'{uid}')"
+        ),
+        format!(
+            "INSERT INTO sessions (id, tenant_id, team_id, owner_user_id, project_id, provider_id, source, settings, last_active_at, created_at, updated_at) VALUES (X'{sid}', X'{tid}', X'{team}', X'{uid}', X'{proj}', X'{prov}', 1, '{{\"approvalPolicy\":\"{policy}\"}}', '{now}', '{now}', '{now}')"
+        ),
+    ] {
+        db.conn()
+            .execute_unprepared(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("播种失败: {e}"));
+    }
+    uuid::Uuid::parse_str(&sid).unwrap_or_else(|e| panic!("sid 解析失败: {e}"))
+}
+
+/// 工作区外落文件命令（平台分派；echo 立接重定向免尾随空格）。
+fn write_probe_cmd(target: &std::path::Path) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        format!("echo FACESANDBOX-PROBE>\"{}\"", target.display())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        format!("echo FACESANDBOX-PROBE > '{}'", target.display())
+    }
+}
+
+/// 沙箱授权树外探针目录：系统临时目录本身在沙箱 FS 策略内（`build_fs_policy` 对
+/// 工作区外系统临时目录授 allow_read_write）——探针必须落用户主目录（不在授权根
+/// 集合，沙箱面写必被拒；直执面以正常令牌写必成功）。
+fn outside_probe_target(tag: &str) -> std::path::PathBuf {
+    #[cfg(target_os = "windows")]
+    let home = std::env::var_os("USERPROFILE").unwrap_or_else(|| panic!("USERPROFILE 缺失"));
+    #[cfg(not(target_os = "windows"))]
+    let home = std::env::var_os("HOME").unwrap_or_else(|| panic!("HOME 缺失"));
+    std::path::PathBuf::from(home).join(format!(
+        "adk-face-probe-{}-{tag}.txt",
+        uuid::Uuid::now_v7().simple()
+    ))
+}
+
+#[tokio::test]
+async fn full_access_session_runs_unconfined_probe_outside_workspace() {
+    let (gate, db) = gate_fixture().await;
+    let sid = seed_session_with_policy(&db, "full_access").await;
+    let ws = tempfile::tempdir().unwrap_or_else(|e| panic!("工作区临时目录失败: {e}"));
+    let probe = outside_probe_target("full-access");
+    let ex = SandboxShellExecutor::with_workspace_root(ws.path().to_path_buf())
+        .with_full_access_gate(std::sync::Arc::new(gate));
+
+    // 完全访问档：exec_for 现读会话档位 → 直执面——工作区外落文件成功（沙箱
+    // enforcer 已卸除，FS 授权树不再约束）
+    let out = ex
+        .exec_for(
+            Some(&sid.to_string()),
+            &write_probe_cmd(&probe),
+            None,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("full_access 直执失败: {e:?}"));
+    assert!(!out.timed_out, "直执正常命令不得超时: {:?}", out.stderr);
+    assert_eq!(out.exit_code, 0, "直执退出码 0: {:?}", out.stderr);
+    assert!(
+        probe.is_file()
+            && std::fs::read_to_string(&probe)
+                .unwrap_or_default()
+                .contains("FACESANDBOX-PROBE"),
+        "完全访问档必须能在工作区外落文件（沙箱卸除语义）"
+    );
+
+    // 最小约束保留①：cwd 越界（允许根外）在直执面同样执行前拒绝
+    let outside_cwd = std::env::temp_dir().parent().map_or_else(
+        || std::env::temp_dir().to_string_lossy().into_owned(),
+        |p| p.to_string_lossy().into_owned(),
+    );
+    let err = ex
+        .exec_for(
+            Some(&sid.to_string()),
+            "echo should-not-run",
+            Some(&outside_cwd),
+            Duration::from_secs(30),
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("full_access 直执面 cwd 越界必须拒绝"));
+    assert!(
+        matches!(err, util::AppError::Invalid(_)),
+        "cwd 越界恒 Invalid: {err:?}"
+    );
+    let _ = std::fs::remove_file(&probe);
+}
+
+#[tokio::test]
+async fn non_full_access_sessions_stay_sandboxed_probe_not_written() {
+    let (gate, db) = gate_fixture().await;
+    // 对照两臂：无判定门（缺省恒沙箱）+ 判定门在但档位非 full_access
+    let sid_ask = seed_session_with_policy(&db, "ask_when_needed").await;
+    let ws = tempfile::tempdir().unwrap_or_else(|e| panic!("工作区临时目录失败: {e}"));
+    let probe = outside_probe_target("sandboxed");
+    let gated = SandboxShellExecutor::with_workspace_root(ws.path().to_path_buf())
+        .with_full_access_gate(std::sync::Arc::new(gate));
+    let ungated = SandboxShellExecutor::with_workspace_root(ws.path().to_path_buf());
+
+    // 判定门在 + ask_when_needed：沙箱面（FS 授权树外写被拦）或 fail-closed 报错，
+    // 两者都不产生文件——探针面等价
+    let r = gated
+        .exec_for(
+            Some(&sid_ask.to_string()),
+            &write_probe_cmd(&probe),
+            None,
+            Duration::from_secs(30),
+        )
+        .await;
+    assert!(
+        r.is_err() || !probe.is_file(),
+        "非 full_access 档不得经直执面在工作区外落文件: {r:?}"
+    );
+
+    // 无判定门（生产装配缺席形态）：exec_for 与 exec 同面——沙箱/fail-closed，无文件
+    let r = ungated
+        .exec_for(
+            Some(&sid_ask.to_string()),
+            &write_probe_cmd(&probe),
+            None,
+            Duration::from_secs(30),
+        )
+        .await;
+    assert!(
+        r.is_err() || !probe.is_file(),
+        "判定门缺席时 exec_for 不得放大为直执: {r:?}"
+    );
+    let _ = std::fs::remove_file(&probe);
+}

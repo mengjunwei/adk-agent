@@ -18,7 +18,7 @@ use tools::ApprovalStore as _;
 use tools::gating::{GatedTool, GatedToolset, GatingDomain, PREVIEW_MAX_CHARS};
 use uuid::Uuid;
 
-use super::ApprovalFilterToolset;
+use super::{ApprovalFilterToolset, ApprovalShellTool, ApprovalUrlTool};
 
 const SUBAGENT_NAMES: [&str; 4] = [
     "start_subagent",
@@ -678,8 +678,15 @@ async fn g1_mcp_always_confirm_and_explicit_deny_across_policies() {
         "always_confirm 未被批准不得执行"
     );
 
-    // 显式 Deny 恒拒：三档策略（含 auto_approve）均拒绝且不执行内层，审计 .denied/Denied
-    for policy in ["auto_approve", "ask_when_needed", "always_confirm"] {
+    // 显式 Deny 恒拒：五值白名单全档（含 auto_approve 与新增 accept_edits/full_access）
+    // 均拒绝且不执行内层，审计 .denied/Denied
+    for policy in [
+        "auto_approve",
+        "ask_when_needed",
+        "always_confirm",
+        "accept_edits",
+        "full_access",
+    ] {
         let (t, u, s) = env.fork_tenant(policy).await;
         env.shell_rule(t, "mcp+tool:mcp__srv__echo:", 0).await;
         let rec = Arc::new(InMemoryAuditRecorder::new());
@@ -881,8 +888,14 @@ async fn g2_subagent_four_tools_all_gated_and_three_tier_policy() {
         "always_confirm 不被显式 Allow 直放"
     );
 
-    // 显式 Deny（action=0）在 ask_when_needed / always_confirm / auto_approve 下恒拒
-    for policy in ["ask_when_needed", "always_confirm", "auto_approve"] {
+    // 显式 Deny（action=0）在全档（四档扩展：含 accept_edits / full_access）下恒拒
+    for policy in [
+        "ask_when_needed",
+        "always_confirm",
+        "auto_approve",
+        "accept_edits",
+        "full_access",
+    ] {
         let (td, ud, sd) = env.fork_tenant(policy).await;
         env.shell_rule(td, "subagent+tool:", 0).await;
         for (i, t) in tools.iter().enumerate() {
@@ -1262,8 +1275,15 @@ async fn g3_file_write_three_tiers_namespace_and_fingerprint_isolation() {
     assert_eq!(err_empty.code, "tool.invalid_arguments");
     assert!(ctx_empty.held_confirmation().is_none());
 
-    // ⑤ 显式 Deny 恒拒（三档全测 edit_file 命名空间 Deny 不误伤 write_file）
-    for policy in ["auto_approve", "ask_when_needed", "always_confirm"] {
+    // ⑤ 显式 Deny 恒拒（全档测 edit_file 命名空间 Deny 不误伤 write_file——
+    //    含新增 accept_edits / full_access：档位不改写显式规则）
+    for policy in [
+        "auto_approve",
+        "ask_when_needed",
+        "always_confirm",
+        "accept_edits",
+        "full_access",
+    ] {
         let (td, ud, sd) = env.fork_tenant(policy).await;
         env.shell_rule(td, "file+write:edit_file:", 0).await;
         let err = ef
@@ -1409,4 +1429,422 @@ async fn assembly_gating_no_ungated_passthrough_and_declaration_forwarded() {
     )
     .await;
     assert_eq!(sub_tools.len(), 4);
+}
+
+// ---------------------------------------------------------------------------
+// 四档审批策略扩展（Composer 对齐 Claude Code）：四档 × 文件/命令/子代理/URL
+// 四域 × 挂卡/直放/审计断言矩阵 + 显式 Deny 恒拒跨档 + mid-run 改档下一调用生效
+// ---------------------------------------------------------------------------
+
+/// 单域期望形态断言：auto=true 期望免卡直放（内层执行一次 + `{label}.auto_approved`
+/// 审计 / `policy:{tier}`）；auto=false 期望挂确认卡（内层零执行）。
+#[allow(clippy::too_many_arguments)] // 显式观测面注入契约（tier/domain/outcome/执行计次/审计各一参）
+fn assert_tier_outcome(
+    tier: &str,
+    domain: &str,
+    auto: bool,
+    out: &Value,
+    ctx: &TestToolCtx,
+    fired: &AtomicUsize,
+    rec: &InMemoryAuditRecorder,
+    label: &str,
+) {
+    if auto {
+        assert_eq!(
+            out.get("ok").and_then(Value::as_bool),
+            Some(true),
+            "[{tier}/{domain}] 自动放行档应返回内层执行结果: {out}"
+        );
+        assert_eq!(
+            fired.load(Ordering::SeqCst),
+            1,
+            "[{tier}/{domain}] 自动放行档必须真实执行内层一次"
+        );
+        assert!(
+            ctx.held_confirmation().is_none(),
+            "[{tier}/{domain}] 自动放行档不得挂卡"
+        );
+        assert_audit(
+            rec,
+            &format!("{label}.auto_approved"),
+            AuditDecision::Allowed,
+            &format!("policy:{tier}"),
+        );
+    } else {
+        assert_eq!(
+            out.get("status").and_then(Value::as_str),
+            Some("confirmation_pending"),
+            "[{tier}/{domain}] 未放行档应挂卡: {out}"
+        );
+        assert_eq!(
+            fired.load(Ordering::SeqCst),
+            0,
+            "[{tier}/{domain}] 未放行档不得执行内层"
+        );
+        assert!(
+            ctx.held_confirmation().is_some(),
+            "[{tier}/{domain}] 未放行档必须挂确认卡"
+        );
+    }
+}
+
+#[tokio::test]
+async fn four_tier_policy_matrix_over_file_shell_subagent_url() {
+    // (policy, 文件写域, shell 域, 子代理域, URL 域) —— 档位语义矩阵：
+    // ask_when_needed=请求批准✋（全挂卡）；accept_edits=接受编辑📝（仅文件写直放）；
+    // auto_approve=替我批准👤（全域直放，沙箱保留）；full_access=完全访问⚡
+    // （全域直放，执行面沙箱卸除——审计与挂卡面与 auto_approve 同形）。
+    let matrix: [(&str, bool, bool, bool, bool); 4] = [
+        ("ask_when_needed", false, false, false, false),
+        ("accept_edits", true, false, false, false),
+        ("auto_approve", true, true, true, true),
+        ("full_access", true, true, true, true),
+    ];
+    for (policy, file_auto, shell_auto, sub_auto, url_auto) in matrix {
+        let env = new_env(policy).await;
+
+        // —— 文件写域（GatedTool/FileWrite：write_file）——
+        let file_fired = Arc::new(AtomicUsize::new(0));
+        let file_tool: Arc<dyn Tool> = Arc::new(GatedTool::new(
+            SpyTool::new("write_file", file_fired.clone()),
+            env.gate.clone(),
+            GatingDomain::FileWrite,
+        ));
+        let rec = Arc::new(InMemoryAuditRecorder::new());
+        let ctx = TestToolCtx::new(
+            env.tenant,
+            env.owner,
+            env.session,
+            "mtx-file",
+            Some(rec.clone()),
+        );
+        let out = file_tool
+            .execute(ctx.clone(), json!({ "path": "m.txt", "content": "x" }))
+            .await
+            .unwrap_or_else(|e| panic!("[{policy}] 文件写执行失败: {e}"));
+        assert_tier_outcome(
+            policy,
+            "file",
+            file_auto,
+            &out,
+            ctx.as_ref(),
+            &file_fired,
+            rec.as_ref(),
+            "write_file",
+        );
+
+        // —— shell 域（ApprovalShellTool；`&&` 复合命令沙箱白名单恒失格 → 必经 Ask 臂
+        //    分流，与进程级 sandbox gate 注入状态无关，矩阵判定确定性锚）——
+        let shell_fired = Arc::new(AtomicUsize::new(0));
+        let shell_tool = ApprovalShellTool {
+            inner: SpyTool::new("shell", shell_fired.clone()),
+            gate: env.gate.clone(),
+        };
+        let rec = Arc::new(InMemoryAuditRecorder::new());
+        let ctx = TestToolCtx::new(
+            env.tenant,
+            env.owner,
+            env.session,
+            "mtx-shell",
+            Some(rec.clone()),
+        );
+        let out = shell_tool
+            .execute(ctx.clone(), json!({ "command": "echo a && echo b" }))
+            .await
+            .unwrap_or_else(|e| panic!("[{policy}] shell 执行失败: {e}"));
+        assert_tier_outcome(
+            policy,
+            "shell",
+            shell_auto,
+            &out,
+            ctx.as_ref(),
+            &shell_fired,
+            rec.as_ref(),
+            "shell",
+        );
+
+        // —— 子代理域（wrap_tools/Subagent：start_subagent）——
+        let sub_fired = Arc::new(AtomicUsize::new(0));
+        let sub_tool: Arc<dyn Tool> = Arc::new(GatedTool::new(
+            SpyTool::new("start_subagent", sub_fired.clone()),
+            env.gate.clone(),
+            GatingDomain::Subagent,
+        ));
+        let rec = Arc::new(InMemoryAuditRecorder::new());
+        let ctx = TestToolCtx::new(
+            env.tenant,
+            env.owner,
+            env.session,
+            "mtx-sub",
+            Some(rec.clone()),
+        );
+        let out = sub_tool
+            .execute(ctx.clone(), json!({ "name": "x", "prompt": "p" }))
+            .await
+            .unwrap_or_else(|e| panic!("[{policy}] 子代理执行失败: {e}"));
+        assert_tier_outcome(
+            policy,
+            "subagent",
+            sub_auto,
+            &out,
+            ctx.as_ref(),
+            &sub_fired,
+            rec.as_ref(),
+            "start_subagent",
+        );
+
+        // —— URL 域（ApprovalUrlTool/web_fetch）——
+        let url_fired = Arc::new(AtomicUsize::new(0));
+        let url_tool = ApprovalUrlTool {
+            inner: SpyTool::new("web_fetch", url_fired.clone()),
+            gate: env.gate.clone(),
+            label: "web_fetch",
+            err_code: "tool.web_fetch.denied",
+        };
+        let rec = Arc::new(InMemoryAuditRecorder::new());
+        let ctx = TestToolCtx::new(
+            env.tenant,
+            env.owner,
+            env.session,
+            "mtx-url",
+            Some(rec.clone()),
+        );
+        let out = url_tool
+            .execute(
+                ctx.clone(),
+                json!({ "url": "https://example.invalid/mtx-target" }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("[{policy}] URL 执行失败: {e}"));
+        assert_tier_outcome(
+            policy,
+            "url",
+            url_auto,
+            &out,
+            ctx.as_ref(),
+            &url_fired,
+            rec.as_ref(),
+            "web_fetch",
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_deny_rule_denies_in_accept_edits_and_full_access() {
+    // 显式 Deny 恒拒跨档（安全优先）：新增两档（accept_edits / full_access）与既有
+    // 三档同面——档位只放宽未命中规则的默认动作，绝不改写显式拒绝。锁 shell 与
+    // 文件写两域（MCP 命名空间 Deny 跨档已由 g1_mcp_always_confirm_and_explicit_deny 覆盖）。
+    let env = new_env("full_access").await;
+    env.shell_rule(env.tenant, "git", 0).await; // ACTION_DENY
+    let fired = Arc::new(AtomicUsize::new(0));
+
+    // shell 域：Deny 规则先行，两档全拒
+    for policy in ["accept_edits", "full_access"] {
+        let (t, u, s) = env.fork_tenant(policy).await;
+        env.shell_rule(t, "git", 0).await;
+        let rec = Arc::new(InMemoryAuditRecorder::new());
+        let shell_tool = ApprovalShellTool {
+            inner: SpyTool::new("shell", fired.clone()),
+            gate: env.gate.clone(),
+        };
+        let ctx = TestToolCtx::new(t, u, s, &format!("shell-deny-{policy}"), Some(rec.clone()));
+        let err = shell_tool
+            .execute(ctx, json!({ "command": "git status" }))
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("[{policy}] 显式 Deny 规则必须拒绝"));
+        assert!(
+            err.message.contains("rejected by rule"),
+            "[{policy}] 拒绝文案应指明规则拒绝：{err}"
+        );
+        assert_audit(&rec, "shell.denied", AuditDecision::Denied, "rule");
+    }
+
+    // 文件写域：命名空间 Deny 规则（`file+write:` 域级）在两档全拒
+    for policy in ["accept_edits", "full_access"] {
+        let (t, u, s) = env.fork_tenant(policy).await;
+        env.shell_rule(t, "file+write:", 0).await;
+        let rec = Arc::new(InMemoryAuditRecorder::new());
+        let file_tool: Arc<dyn Tool> = Arc::new(GatedTool::new(
+            SpyTool::new("write_file", fired.clone()),
+            env.gate.clone(),
+            GatingDomain::FileWrite,
+        ));
+        let ctx = TestToolCtx::new(t, u, s, &format!("file-deny-{policy}"), Some(rec.clone()));
+        let err = file_tool
+            .execute(ctx, json!({ "path": "a.txt", "content": "x" }))
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("[{policy}] 命名空间 Deny 必须拒绝"));
+        assert!(
+            err.message.contains("rejected by rule"),
+            "[{policy}] 拒绝文案应指明规则拒绝：{err}"
+        );
+        assert_audit(&rec, "write_file.denied", AuditDecision::Denied, "rule");
+    }
+    assert_eq!(fired.load(Ordering::SeqCst), 0, "Deny 恒拒：内层零执行");
+}
+
+#[tokio::test]
+async fn policy_change_midrun_takes_effect_next_tool_call() {
+    // mid-run 变档语义：settings PATCH 下一轮生效（不打断在途轮——PATCH 是纯库写，
+    // 无 run 取消面），运行时无缓存快照：包装层与执行面逐调用现读。
+    let env = new_env("ask_when_needed").await;
+    let fired = Arc::new(AtomicUsize::new(0));
+    let shell_tool = ApprovalShellTool {
+        inner: SpyTool::new("shell", fired.clone()),
+        gate: env.gate.clone(),
+    };
+    let file_tool: Arc<dyn Tool> = Arc::new(GatedTool::new(
+        SpyTool::new("write_file", fired.clone()),
+        env.gate.clone(),
+        GatingDomain::FileWrite,
+    ));
+
+    // 第 1 轮（ask_when_needed）：shell 复合命令挂卡、文件写挂卡
+    let rec = Arc::new(InMemoryAuditRecorder::new());
+    let ctx = TestToolCtx::new(
+        env.tenant,
+        env.owner,
+        env.session,
+        "mr-1",
+        Some(rec.clone()),
+    );
+    let out = shell_tool
+        .execute(ctx.clone(), json!({ "command": "echo a && echo b" }))
+        .await
+        .unwrap_or_else(|e| panic!("ask 轮 shell 应挂卡: {e}"));
+    assert_eq!(
+        out.get("status").and_then(Value::as_str),
+        Some("confirmation_pending")
+    );
+    assert!(ctx.held_confirmation().is_some(), "ask 轮 shell 必须挂卡");
+    assert_eq!(fired.load(Ordering::SeqCst), 0);
+    let rec = Arc::new(InMemoryAuditRecorder::new());
+    let ctx = TestToolCtx::new(
+        env.tenant,
+        env.owner,
+        env.session,
+        "mr-1f",
+        Some(rec.clone()),
+    );
+    let out = file_tool
+        .execute(ctx, json!({ "path": "a.txt", "content": "x" }))
+        .await
+        .unwrap_or_else(|e| panic!("ask 轮文件写应挂卡: {e}"));
+    assert_eq!(
+        out.get("status").and_then(Value::as_str),
+        Some("confirmation_pending")
+    );
+
+    // mid-run 改档 → auto_approve：下一轮 shell 直放（policy:auto_approve 审计）
+    set_raw_session_policy(&env.db, env.session, "auto_approve").await;
+    let rec = Arc::new(InMemoryAuditRecorder::new());
+    let ctx = TestToolCtx::new(
+        env.tenant,
+        env.owner,
+        env.session,
+        "mr-2",
+        Some(rec.clone()),
+    );
+    let out = shell_tool
+        .execute(ctx.clone(), json!({ "command": "echo a && echo b" }))
+        .await
+        .unwrap_or_else(|e| panic!("auto_approve 轮 shell 应直放: {e}"));
+    assert_eq!(out.get("ok").and_then(Value::as_bool), Some(true));
+    assert!(ctx.held_confirmation().is_none(), "auto_approve 轮不挂卡");
+    assert_audit(
+        &rec,
+        "shell.auto_approved",
+        AuditDecision::Allowed,
+        "policy:auto_approve",
+    );
+
+    // mid-run 再切 accept_edits：shell 回落挂卡（非文件写域照 ask_when_needed），
+    // 文件写域同轮切换为直放（域感知分流）
+    set_raw_session_policy(&env.db, env.session, "accept_edits").await;
+    let rec = Arc::new(InMemoryAuditRecorder::new());
+    let ctx = TestToolCtx::new(
+        env.tenant,
+        env.owner,
+        env.session,
+        "mr-3",
+        Some(rec.clone()),
+    );
+    let out = shell_tool
+        .execute(ctx.clone(), json!({ "command": "echo a && echo b" }))
+        .await
+        .unwrap_or_else(|e| panic!("accept_edits 轮 shell 应挂卡: {e}"));
+    assert_eq!(
+        out.get("status").and_then(Value::as_str),
+        Some("confirmation_pending")
+    );
+    assert!(
+        ctx.held_confirmation().is_some(),
+        "accept_edits 轮 shell 必须挂卡"
+    );
+    let rec = Arc::new(InMemoryAuditRecorder::new());
+    let ctx = TestToolCtx::new(
+        env.tenant,
+        env.owner,
+        env.session,
+        "mr-3f",
+        Some(rec.clone()),
+    );
+    let out = file_tool
+        .execute(ctx.clone(), json!({ "path": "a.txt", "content": "x" }))
+        .await
+        .unwrap_or_else(|e| panic!("accept_edits 轮文件写应直放: {e}"));
+    assert_eq!(out.get("ok").and_then(Value::as_bool), Some(true));
+    assert!(ctx.held_confirmation().is_none());
+    assert_audit(
+        &rec,
+        "write_file.auto_approved",
+        AuditDecision::Allowed,
+        "policy:accept_edits",
+    );
+
+    // mid-run 再切 full_access：shell 下一轮直放（policy:full_access 审计——
+    // 审批旁路≠审计旁路）
+    set_raw_session_policy(&env.db, env.session, "full_access").await;
+    let rec = Arc::new(InMemoryAuditRecorder::new());
+    let ctx = TestToolCtx::new(
+        env.tenant,
+        env.owner,
+        env.session,
+        "mr-4",
+        Some(rec.clone()),
+    );
+    let out = shell_tool
+        .execute(ctx.clone(), json!({ "command": "echo a && echo b" }))
+        .await
+        .unwrap_or_else(|e| panic!("full_access 轮 shell 应直放: {e}"));
+    assert_eq!(out.get("ok").and_then(Value::as_bool), Some(true));
+    assert!(ctx.held_confirmation().is_none());
+    assert_audit(
+        &rec,
+        "shell.auto_approved",
+        AuditDecision::Allowed,
+        "policy:full_access",
+    );
+    assert_eq!(
+        fired.load(Ordering::SeqCst),
+        3,
+        "全程仅三轮内层执行：auto_approve shell + accept_edits 文件写 + full_access shell（其余轮全部挂卡零执行）"
+    );
+}
+
+/// mid-run 变档的 settings 直写（与 lib 测试 set_session_policy 同形态：PATCH→
+/// merge_settings 的落库终态即 `{approvalPolicy}` 单键）。
+async fn set_raw_session_policy(db: &db_core::Database, session: Uuid, policy: &str) {
+    use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _};
+    db_entities::sessions::Entity::update_many()
+        .col_expr(
+            db_entities::sessions::Column::Settings,
+            sea_orm::sea_query::Expr::value(json!({ "approvalPolicy": policy })),
+        )
+        .filter(db_entities::sessions::Column::Id.eq(session))
+        .exec(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("settings 切换失败: {e}"));
 }
