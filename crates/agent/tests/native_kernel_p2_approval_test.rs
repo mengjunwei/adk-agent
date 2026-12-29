@@ -2669,3 +2669,36 @@ async fn sweep_if_unexecuted_removes_provable_falsified_row() {
     assert!(left.is_empty(), "虚报行必须删除：{left:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// F2 四轮返工回归（QA item234 r4）：native worker 租约 TTL 必须覆盖审批恢复轮
+/// 实际时长。goal DurableWorker claim 循环无周期租约续期（claim 一次性写租约），
+/// TTL 内未完成的恢复轮（glm 模型轮常见分钟级）会被 run store 判过期、由同一
+/// worker 循环以 epoch+1 重 claim（单机「另一 worker」=claim 循环自身，QA r4
+/// 实证 epoch 2→6、lease lost 30s 周期）→ 旧 attempt 以 LeaseLost 中止丢弃执行
+/// 结果 → 恢复重入重跑 → wrapper 再停靠（30s 重挂循环）→ 烧尽。TTL=300s ≥
+/// 最长恢复轮（run_timeout 600s 的一半），轮内不再过期；真 crash 接管等待=TTL
+/// （单机部署无多节点接管面，取舍已登记配置注释）。
+#[test]
+fn native_worker_lease_ttl_covers_approval_resume_rounds() {
+    let cfg = agent::native_kernel::NativeKernelConfig::default();
+    assert!(
+        cfg.lease_ttl >= Duration::from_secs(300),
+        "native lease_ttl 必须 ≥300s（覆盖 glm 恢复轮分钟级时长，杜绝 30s 租约过期\
+         → 同 worker epoch+1 重 claim 的 lease lost 循环）：{:?}",
+        cfg.lease_ttl
+    );
+    // 框架 DurableWorkerConfig 继承同一 TTL（worker_config 换算面锁定）
+    let wc = cfg.worker_config("lease-ttl-lock");
+    let as_secs = wc.lease_ttl.as_secs();
+    assert!(
+        as_secs >= 300,
+        "DurableWorkerConfig.lease_ttl 必须同步 ≥300s：{as_secs}s"
+    );
+    // 恢复轮安全裕度：TTL ≥ run_timeout 的一半（run_timeout 600s 为单 attempt 上限）
+    assert!(
+        cfg.lease_ttl >= cfg.run_timeout / 2,
+        "lease_ttl 应 ≥ run_timeout/2（恢复轮含模型轮，不得超过租约存活期）：{:?} vs {:?}",
+        cfg.lease_ttl,
+        cfg.run_timeout
+    );
+}
