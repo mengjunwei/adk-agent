@@ -44,6 +44,11 @@ pub trait ShellExecutor: Send + Sync {
     }
 }
 
+/// shell 单次执行时长硬上限（秒，item229 D2 修复）：调用方 `timeout_sec` 在上限内
+/// 必须生效——框架层 tool_timeout 背板（native kernel/goal 装配链）与本常量单源，
+/// 背板必须 ≥ 本上限，否则超上限的 timeout_sec 会被背板提前杀死（「上限无视」病）。
+pub const SHELL_TIMEOUT_MAX_SECS: u64 = 600;
+
 /// shell 工具参数（command 必填——schema 缺席时模型发空调用，空命令直达
 /// 三层裁决 Ask 挂起，与 write_file 空 path 炸弹同源，见 code.rs 参数 schema 段注）。
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -54,7 +59,7 @@ pub struct ShellArgs {
     /// it; default: the workspace root). Paths outside the workspace are rejected.
     #[serde(default)]
     pub cwd: Option<String>,
-    /// Per-call timeout in seconds (default: 60).
+    /// Per-call timeout in seconds (default: 60; hard cap 600).
     #[serde(default)]
     pub timeout_sec: Option<u64>,
 }
@@ -111,10 +116,13 @@ inside the workspace root; paths outside it are rejected); times out after \
                         .get("cwd")
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string());
+                    // timeout_sec 语义尊重（item229 D2 修复）：调用方值在上限内
+                    // 原样生效，超上限钳到硬上限（缺省 60 不变）
                     let timeout = Duration::from_secs(
                         args.get("timeout_sec")
                             .and_then(|v| v.as_u64())
-                            .unwrap_or(60),
+                            .unwrap_or(60)
+                            .min(crate::builtin::shell::SHELL_TIMEOUT_MAX_SECS),
                     );
                     let out = executor
                         // 会话感知执行面：实现方按会话档位选形态（full_access 直执；

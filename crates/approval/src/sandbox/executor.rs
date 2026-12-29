@@ -36,8 +36,13 @@ pub struct ResolvedRoots {
     pub workspace: PathBuf,
     /// 可写根集合（首位为 workspace）
     pub writable: Vec<PathBuf>,
-    /// 只读根集合（已剔除落在可写根内的冗余条目）
+    /// 只读根集合（已剔除落在可写根内的冗余条目）——cwd 校验面
     pub read_only: Vec<PathBuf>,
+    /// 只读授权面（item229 D1 修复）：沙箱 ACL grant 实际下放的子树（消费子树
+    /// ——如主仓 `.git`/legacy `.tool-results`），空 = 回落 `read_only` 整集合。
+    /// 受限令牌授权经 SetNamedSecurityInfoW 写继承 ACE，每 exec 重写传播代价
+    /// ∝ 子树规模（Windows 无 identical-skip）——授权面必须远小于校验面。
+    pub read_grants: Vec<PathBuf>,
 }
 
 fn canonical_existing_dirs(paths: &[PathBuf]) -> Vec<PathBuf> {
@@ -59,6 +64,12 @@ pub struct SandboxShellExecutor {
     /// read_only=主仓+legacy）；None/未解析回落固定根集合。逐调用解析——
     /// 同进程多会话各写各的 worktree，互不越界。
     roots_resolver: Option<std::sync::Arc<dyn tools::SessionRootResolver>>,
+    /// 沙箱临时目录（item229 D1 修复）： confined 子进程的 TMP/TEMP 与授权面
+    /// 用的小专用目录——替代整棵 `%TEMP%` 根的授权（受限令牌授权经
+    /// SetNamedSecurityInfoW 写继承 ACE，代价 ∝ 授权子树规模且每 exec 重写
+    /// 传播无 skip；`%TEMP%` 根在大临时树机器上是每 exec 秒级到分钟级的
+    /// 楔死源）。缺省 = `%TEMP%/adk-sandbox-tmp`（小专用目录，随用随建）。
+    sandbox_temp_dir: PathBuf,
     /// 完全访问档（full_access）执行面判定门（四档审批扩展，可选）：`Some` 时
     /// `exec_for` 逐调用现读会话审批策略（与包装层 `session_approval_policy`
     /// 同一单源函数），命中 `full_access` 走 [`Self::exec_unconfined`] 直执面；
@@ -82,6 +93,7 @@ impl SandboxShellExecutor {
             extra_writable_roots: Vec::new(),
             read_only_roots: Vec::new(),
             roots_resolver: None,
+            sandbox_temp_dir: default_sandbox_temp_dir(),
             full_access_gate: None,
         }
     }
@@ -94,6 +106,13 @@ impl SandboxShellExecutor {
         resolver: std::sync::Arc<dyn tools::SessionRootResolver>,
     ) -> Self {
         self.roots_resolver = Some(resolver);
+        self
+    }
+
+    /// 覆盖沙箱临时目录（item229 D1 修复面）： confined 子进程 TMP/TEMP 与
+    /// 授权面用它（小专用目录——勿指向 `%TEMP%` 根等大树，见字段注）。
+    pub fn with_sandbox_temp_dir(mut self, dir: PathBuf) -> Self {
+        self.sandbox_temp_dir = dir;
         self
     }
 
@@ -154,9 +173,14 @@ impl SandboxShellExecutor {
     ) -> bool {
         let cwd_ok = match (self.roots_resolver.as_ref(), session_id) {
             (Some(resolver), Some(sid)) => resolver.roots_for(sid).and_then(|set| {
-                self.canonical_roots(&set.workspace, &set.writable, &set.read_only)
-                    .ok()
-                    .and_then(|roots| resolve_in_roots(cwd, &roots).ok())
+                self.canonical_roots(
+                    &set.workspace,
+                    &set.writable,
+                    &set.read_only,
+                    set.read_grant_roots.as_deref(),
+                )
+                .ok()
+                .and_then(|roots| resolve_in_roots(cwd, &roots).ok())
             }),
             _ => None,
         };
@@ -172,6 +196,7 @@ impl SandboxShellExecutor {
             &self.workspace_root,
             &self.extra_writable_roots,
             &self.read_only_roots,
+            None,
         )
     }
 
@@ -181,7 +206,12 @@ impl SandboxShellExecutor {
         if let (Some(resolver), Some(sid)) = (&self.roots_resolver, session_id)
             && let Some(set) = resolver.roots_for(sid)
         {
-            return self.canonical_roots(&set.workspace, &set.writable, &set.read_only);
+            return self.canonical_roots(
+                &set.workspace,
+                &set.writable,
+                &set.read_only,
+                set.read_grant_roots.as_deref(),
+            );
         }
         self.resolved_roots()
     }
@@ -193,6 +223,7 @@ impl SandboxShellExecutor {
         workspace: &Path,
         extra_writable: &[PathBuf],
         read_only: &[PathBuf],
+        read_grants: Option<&[PathBuf]>,
     ) -> AppResult<ResolvedRoots> {
         let ws = workspace.canonicalize().map_err(|e| {
             AppError::Invalid(format!(
@@ -219,10 +250,18 @@ impl SandboxShellExecutor {
                 read_only.push(ro);
             }
         }
+        let grant_cands = canonical_existing_dirs(read_grants.unwrap_or(&read_only));
+        let mut read_grants = Vec::new();
+        for rg in grant_cands {
+            if !writable.iter().any(|w| rg.starts_with(w)) && !read_grants.contains(&rg) {
+                read_grants.push(rg);
+            }
+        }
         Ok(ResolvedRoots {
             workspace: ws,
             writable,
             read_only,
+            read_grants,
         })
     }
 
@@ -248,7 +287,8 @@ impl SandboxShellExecutor {
     /// cwd 子目录或根外目录下发 `allow_read_write`）。
     pub fn filesystem_policy(&self) -> AppResult<adk_sandbox::sandbox::SandboxPolicy> {
         let roots = self.resolved_roots()?;
-        Ok(build_fs_policy(&roots).build())
+        let sandbox_temp = ensure_sandbox_temp(&self.sandbox_temp_dir);
+        Ok(build_fs_policy(&roots, &sandbox_temp).build())
     }
 
     /// 完全访问档（full_access）直执面（四档审批扩展，沙箱卸除）：不经沙箱
@@ -419,24 +459,58 @@ fn resolve_in_roots(cwd: Option<&str>, roots: &ResolvedRoots) -> AppResult<PathB
     Ok(canon)
 }
 
-fn build_fs_policy(roots: &ResolvedRoots) -> adk_sandbox::sandbox::SandboxPolicyBuilder {
-    let temp = std::env::temp_dir();
+fn build_fs_policy(
+    roots: &ResolvedRoots,
+    sandbox_temp: &Path,
+) -> adk_sandbox::sandbox::SandboxPolicyBuilder {
     let mut builder = adk_sandbox::sandbox::SandboxPolicyBuilder::new();
     for w in &roots.writable {
         builder = builder.allow_read_write(w);
     }
-    for r in &roots.read_only {
+    // 只读授权面 = read_grants（消费子树收窄，item229 D1 修复）——**不授** read_only
+    // 整集合：受限令牌授权经 SetNamedSecurityInfoW 写继承 ACE，每 exec 重写传播
+    // 代价 ∝ 子树规模（Windows 无 identical-skip，实测 %TEMP% 根 32s/次），整仓
+    // 授权会把每次 shell 执行拖进工具超时。cwd 校验仍按 read_only 全集合（可进
+    // 可看目录列表；子树外文件读=受限令牌 access denied 快速失败，非楔死）。
+    for r in &roots.read_grants {
         if !roots.writable.iter().any(|w| r.starts_with(w)) {
             builder = builder.allow_read(r);
         }
     }
-    // 编译器临时文件仍用系统临时目录（受控宿主临时目录，非调用方任意 cwd）
-    let temp_canon = temp.canonicalize().unwrap_or_else(|_| temp.clone());
+    // 编译器临时文件走小专用沙箱临时目录（D1 修复：不授 `%TEMP%` 根——同机制
+    // 下大树授权即楔死源）；子进程 TMP/TEMP 由执行链覆写指向同一目录。
+    let temp_canon =
+        std::fs::canonicalize(sandbox_temp).unwrap_or_else(|_| sandbox_temp.to_path_buf());
     let temp_covered = roots.writable.iter().any(|w| temp_canon.starts_with(w));
     if !temp_covered {
-        builder = builder.allow_read_write(&temp);
+        builder = builder.allow_read_write(&temp_canon);
     }
     builder
+}
+
+/// 沙箱临时目录缺省值（`%TEMP%/adk-sandbox-tmp` 小专用目录——随用随建）。
+fn default_sandbox_temp_dir() -> PathBuf {
+    std::env::temp_dir().join("adk-sandbox-tmp")
+}
+
+/// 确保沙箱临时目录在位（策略构建/执行前；失败仅回落原值——执行链逐调用报错）。
+fn ensure_sandbox_temp(dir: &Path) -> PathBuf {
+    let _ = std::fs::create_dir_all(dir);
+    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if canonical.is_dir() {
+        canonical
+    } else {
+        dir.to_path_buf()
+    }
+}
+
+/// confined 子进程 TMP/TEMP 覆写（指向沙箱临时目录——与授权面同一小目录）。
+fn temp_env_overrides(sandbox_temp: &Path) -> Vec<(String, String)> {
+    let text = sandbox_temp.to_string_lossy().into_owned();
+    vec![
+        ("TEMP".to_string(), text.clone()),
+        ("TMP".to_string(), text),
+    ]
 }
 
 /// Windows `label_low` 权限前置准备（盘根子目录路径敏感失败根因修复）。
@@ -596,7 +670,7 @@ mod windows_exec {
     use tools::builtin::ShellOutput;
     use util::{AppError, AppResult};
 
-    use super::{PIPE_READ_CAP, ResolvedRoots, build_fs_policy, minimal_env};
+    use super::{PIPE_READ_CAP, ResolvedRoots, build_fs_policy, minimal_env, temp_env_overrides};
 
     /// System32 下的 cmd.exe 绝对路径：CreateProcessAsUserW 对 bare name 的搜索顺序
     /// 含本进程与工作目录（劫持面），受限令牌路径必须用绝对路径；缺失即 fail-closed。
@@ -631,19 +705,27 @@ mod windows_exec {
         command: &str,
         work_dir: &Path,
         roots: &ResolvedRoots,
+        sandbox_temp: &Path,
+        sandbox_temp_raw: &Path,
         timeout: Duration,
     ) -> AppResult<ShellOutput> {
         let program = cmd_exe()?;
         // work_dir 已由 resolve_work_dir 校验在工作区允许根内（cwd=None 落工作区根，
-        // 绝不回落系统临时目录）；文件系统策略只授绑定根集合，不再按任意 cwd 授权。
+        // 绝不回落系统临时目录）；文件系统策略只授绑定根集合（只读=消费子树授权
+        // 面，item229 D1 修复），不再按任意 cwd 授权。
         // 网络 Open（restricted-token 无网络过滤器，restrictive 模式会被 Unenforceable
         // 拒绝）与 process_spawn（cmd /C 链式子进程）保持既有口径。
         const CMD_ENV_KEY: &str = "ADK_AGENT_SHELL_CMD";
-        let mut builder = build_fs_policy(roots)
+        let mut builder = build_fs_policy(roots, sandbox_temp)
             .allow_network()
             .allow_process_spawn()
             .env(CMD_ENV_KEY, command);
         for (key, value) in minimal_env() {
+            builder = builder.env(key, value);
+        }
+        // 子进程 TMP/TEMP 覆写（指向小专用沙箱临时目录——与授权面同目录，
+        // 编译器临时文件落在已授权小树内，D1 修复面；原始形态免 verbatim 前缀）
+        for (key, value) in temp_env_overrides(sandbox_temp_raw) {
             builder = builder.env(key, value);
         }
         let policy = builder.build();
@@ -713,14 +795,21 @@ mod unix_exec {
         command: &str,
         work_dir: &Path,
         roots: &ResolvedRoots,
+        sandbox_temp: &Path,
+        sandbox_temp_raw: &Path,
         timeout: Duration,
     ) -> AppResult<ShellOutput> {
         let enforcer = adk_sandbox::get_enforcer()
             .map_err(|e| AppError::Sandbox(format!("沙箱 enforcer 不可用：{e}")))?;
-        // 策略：绑定根集合读写/只读授权 + 系统临时目录 + spawn（sh -c fork 多命令）；
-        // 网络默认 Denied。ExecRequest 无 cwd 字段：恒经 `cd <work_dir> &&` 进入已校验
-        // 工作目录（cwd=None 亦 cd 到工作区根，绝不落宿主服务进程 cwd）。
-        let builder = build_fs_policy(roots).allow_process_spawn();
+        // 策略：绑定根集合读写/只读授权（只读=消费子树授权面，item229 D1 修复）+
+        // 小专用沙箱临时目录 + spawn（sh -c fork 多命令）；网络默认 Denied。
+        // ExecRequest 无 cwd 字段：恒经 `cd <work_dir> &&` 进入已校验工作目录
+        // （cwd=None 亦 cd 到工作区根，绝不落宿主服务进程 cwd）。
+        let mut env = minimal_env();
+        for (key, value) in temp_env_overrides(sandbox_temp_raw) {
+            env.insert(key, value);
+        }
+        let builder = build_fs_policy(roots, sandbox_temp).allow_process_spawn();
         let policy = builder.build();
         let code = format!("cd {} && {}", shell_quote(work_dir), command);
         let backend = ProcessBackend::with_sandbox(ProcessConfig::default(), enforcer, policy);
@@ -730,7 +819,7 @@ mod unix_exec {
             stdin: None,
             timeout,
             memory_limit_mb: None,
-            env: minimal_env(),
+            env,
         };
         match backend.execute(request).await {
             Ok(result) => Ok(ShellOutput {
@@ -809,14 +898,35 @@ impl SandboxShellExecutor {
                 self.backend.backend_name()
             )));
         }
+        // 沙箱临时目录就绪（D1 修复：小专用目录授权 + 子进程 TMP/TEMP 覆写）。
+        // 授权面用 canonical 形态；env 覆写用原始形态（verbatim `\\?\` 前缀在
+        // 环境变量里对部分子进程工具不友好）。
+        let sandbox_temp = ensure_sandbox_temp(&self.sandbox_temp_dir);
+        let sandbox_temp_raw = self.sandbox_temp_dir.clone();
         #[cfg(target_os = "windows")]
         {
             windows_acl_prep::ensure_writable_roots_labelable(&roots.writable);
-            windows_exec::exec_confined(command, &work_dir, roots, timeout).await
+            windows_exec::exec_confined(
+                command,
+                &work_dir,
+                roots,
+                &sandbox_temp,
+                &sandbox_temp_raw,
+                timeout,
+            )
+            .await
         }
         #[cfg(not(target_os = "windows"))]
         {
-            unix_exec::exec_enforced(command, &work_dir, roots, timeout).await
+            unix_exec::exec_enforced(
+                command,
+                &work_dir,
+                roots,
+                &sandbox_temp,
+                &sandbox_temp_raw,
+                timeout,
+            )
+            .await
         }
     }
 }

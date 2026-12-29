@@ -2202,7 +2202,11 @@ impl goal::RunnerProvider for TeamRunnerProvider {
             .instruction(instruction)
             .toolset(team_tools.toolset.clone())
             .max_iterations(8)
-            .tool_timeout(std::time::Duration::from_secs(60));
+            // tool_timeout 背板（item229 D2 修复）：与 shell 硬上限单源（600s）——
+            // 60s 旧背板会无视调用方 timeout_sec 在上限内的取值
+            .tool_timeout(std::time::Duration::from_secs(
+                tools::builtin::shell::SHELL_TIMEOUT_MAX_SECS,
+            ));
         // 子代理四工具注入（subagent P3 Task 4，goal 链）：与 attended 链同一
         // SubagentTools 源，并包同一 `GatedTool`（Subagent 域）接三档策略门——
         // Ask 经 hold_or_take_decision 挂 tool_confirmation → 本 worker 记

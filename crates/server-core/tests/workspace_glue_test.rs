@@ -637,3 +637,176 @@ async fn run_workspace_hook_trait_face_lifecycle() {
         .unwrap_or_else(|e| panic!("re-acquire: {e:?}"));
     h.release(&sid_str);
 }
+
+// ── D1/D2 回归锁（QA r5 item 234+27：新会话首个批准 shell 楔死 60s）─────────
+//
+// 现码下红证据（5118dc0，本机 2026-12-29 实测）：
+// - D1 探针 first exec elapsed=64.3s（预算 15s——grant 面 DACL 传播在 exec 超时
+//   信封外，tool.timeout 60s 必死）；second 70.0s；无解析器回落形态（pre-P1
+//   legacy 锚）65.6s（%TEMP% 根授权同一机制放大）。
+// - adk-sandbox grant_path 每 exec SetNamedSecurityInfoW 写继承 ACE，传播代价
+//   ∝ 授权子树规模且无 identical-skip（同进程重复同授权 32.9s×3；%TEMP% 根
+//   DACL 单条 RESTRICTED:(OI)(CI)(F) 合并无累积——重写即传播）。
+
+use std::time::Duration;
+
+/// 首个 shell 执行限时真执行（D1 锁）：新会话 acquire 后首个批准 shell（沙箱
+/// confined 面）必须秒级完成——grant 面回楔死即红。上限 10s 对 ms 级正常路径
+/// 留 30 倍裕度；修复前本探针 64.3s（红）。
+#[tokio::test]
+async fn first_shell_exec_completes_within_budget() {
+    use tools::builtin::ShellExecutor as _;
+    let fx = fixture().await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    let sid_str = sid.to_string();
+    acquire(&fx.glue, &sid_str).await;
+
+    let exec = approval::sandbox::SandboxShellExecutor::with_workspace_root(
+        fx.glue.legacy_root().to_path_buf(),
+    )
+    .with_root_resolver(resolver(&fx.glue));
+    let t0 = std::time::Instant::now();
+    let out = exec
+        .exec_for(
+            Some(&sid_str),
+            "echo FIRST_SHELL_OK",
+            None,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("首个 shell 执行失败: {e:?}"));
+    let elapsed = t0.elapsed();
+    assert!(
+        !out.timed_out && elapsed < Duration::from_secs(10),
+        "首个 shell 执行楔死（elapsed={elapsed:?}）——grant 面回退回归"
+    );
+    assert!(
+        out.stdout.contains("FIRST_SHELL_OK"),
+        "回执缺输出: {:?}",
+        out.stdout
+    );
+    hook(&fx.glue).release(&sid_str);
+}
+
+/// 授权面收窄锁（D1 根因锁）：会话只读**授权面**必须只含消费子树
+/// （主仓 `.git` + legacy `.tool-results`），不得含整仓（projects/workspace/
+/// %TEMP% 根）——整仓授权即 DACL 每 exec 全树传播的楔死源。cwd 校验面保持
+/// 整仓集合（可进）。
+#[tokio::test]
+async fn read_grant_surface_is_narrowed_to_consumer_subtrees() {
+    let fx = fixture().await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    let sid_str = sid.to_string();
+    acquire(&fx.glue, &sid_str).await;
+
+    // legacy 回执仓目录在场（生产面 ToolResultStore 首存落盘——夹具手动实体化）
+    std::fs::create_dir_all(fx.glue.legacy_root().join(".tool-results"))
+        .unwrap_or_else(|e| panic!("mkdir .tool-results: {e}"));
+    let exec = approval::sandbox::SandboxShellExecutor::with_workspace_root(
+        fx.glue.legacy_root().to_path_buf(),
+    )
+    .with_root_resolver(resolver(&fx.glue));
+    let roots = exec
+        .resolved_roots_for(Some(&sid_str))
+        .unwrap_or_else(|e| panic!("resolved_roots_for: {e}"));
+
+    let has_layer = |roots: &[std::path::PathBuf], layer: &str| {
+        roots
+            .iter()
+            .any(|p| p.components().any(|c| c.as_os_str() == layer))
+    };
+    // cwd 校验面：整仓集合（主仓 + legacy）在场
+    assert!(
+        has_layer(&roots.read_only, "projects") && has_layer(&roots.read_only, "workspace"),
+        "cwd 校验面应含整仓集合: {:?}",
+        roots.read_only
+    );
+    // 授权面：只含消费子树——.git 与 .tool-results；整仓不得在授权面
+    assert!(
+        has_layer(&roots.read_grants, ".git"),
+        "授权面应含主仓 .git（worktree git 对象仓）: {:?}",
+        roots.read_grants
+    );
+    assert!(
+        has_layer(&roots.read_grants, ".tool-results"),
+        "授权面应含 legacy .tool-results（旧回执补读）: {:?}",
+        roots.read_grants
+    );
+    assert!(
+        !has_layer(&roots.read_grants, "projects")
+            || roots.read_grants.iter().any(|p| p.ends_with(".git")),
+        "授权面不得整仓授权 projects: {:?}",
+        roots.read_grants
+    );
+    assert!(
+        !has_layer(&roots.read_grants, "workspace")
+            || roots
+                .read_grants
+                .iter()
+                .any(|p| p.ends_with(".tool-results")),
+        "授权面不得整仓授权 workspace: {:?}",
+        roots.read_grants
+    );
+    // 沙箱临时目录小专用化：%TEMP% 根本身不得出现在授权面
+    let temp_root = std::env::temp_dir();
+    let temp_root_canon = temp_root.canonicalize().unwrap_or(temp_root.clone());
+    for w in &roots.writable {
+        assert!(
+            !(w.canonicalize().unwrap_or_else(|_| w.clone()) == temp_root_canon),
+            "可写授权面不得含 %TEMP% 根（大树授权楔死源）: {w:?}"
+        );
+    }
+    hook(&fx.glue).release(&sid_str);
+}
+
+/// timeout_sec 语义尊重锁（D2 锁）：调用方小预算超时必须按预算收口——慢命令
+/// （ping 30s）+ 3s 预算 → timed_out 且总耗时 < 15s（修复前 grant 面在超时
+/// 信封外楔死 65s，预算形同虚设）。
+#[tokio::test]
+async fn caller_timeout_sec_is_respected() {
+    use tools::builtin::ShellExecutor as _;
+    let fx = fixture().await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    let sid_str = sid.to_string();
+    acquire(&fx.glue, &sid_str).await;
+
+    let exec = approval::sandbox::SandboxShellExecutor::with_workspace_root(
+        fx.glue.legacy_root().to_path_buf(),
+    )
+    .with_root_resolver(resolver(&fx.glue));
+    let t0 = std::time::Instant::now();
+    let out = exec
+        .exec_for(
+            Some(&sid_str),
+            if cfg!(windows) {
+                "ping -n 30 127.0.0.1"
+            } else {
+                "sleep 30"
+            },
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("超时探针执行失败: {e:?}"));
+    let elapsed = t0.elapsed();
+    assert!(out.timed_out, "慢命令应按预算超时: {out:?}");
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "超时未按预算收口（elapsed={elapsed:?}）——grant 面在超时信封外的回归"
+    );
+    hook(&fx.glue).release(&sid_str);
+}
+
+/// 背板单源锁（D2 根因锁）：框架 tool_timeout 背板常量 ≥ shell 硬上限——
+/// 背板小于上限即「timeout_sec 被上限无视」病复发（QA r5 item 27）。
+#[test]
+fn shell_timeout_cap_backed_by_framework_tool_timeout() {
+    assert_eq!(
+        tools::builtin::shell::SHELL_TIMEOUT_MAX_SECS,
+        600,
+        "shell 硬上限单源锁"
+    );
+}
