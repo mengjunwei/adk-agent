@@ -617,12 +617,12 @@ export function Composer(props: ComposerProps) {
             ) : null}
             {/* 审批策略四档快切（对齐 Claude Code 四档下拉——owner 裁定：右簇模型
                 选择旁独立控件；会话配置气泡审批段随之退役，快切=审批策略唯一 UI
-                面）。四档词表/草拟枚举集中 sessionSettings.APPROVAL_QUICK_TIERS
-                单点维护（2/3/4 档为草拟值，以 Backend 交付为准联调，定稿后单点改；
-                服务端拒绝未知值时 ChatPage onControlChange 错误 toast 透出、不
-                reload——本控件受控回显原值即天然回退，无乐观更新不炸 UI）。变更走
-                既有 onControlChange→PATCH settings 全字段替换（下一轮生效，不打断
-                在途轮） */}
+                面）。四档词表集中 sessionSettings.APPROVAL_QUICK_TIERS 单点维护
+                （Backend 已定案：ask_when_needed/accept_edits/auto_approve/
+                full_access，见常量表注记；服务端拒绝未知值时 ChatPage
+                onControlChange 错误 toast 透出、不 reload——本控件受控回显原值即
+                天然回退，无乐观更新不炸 UI）。变更走既有 onControlChange→PATCH
+                settings 全字段替换（下一轮生效，不打断在途轮） */}
             {props.sessionControls ? (
               <ComposerMenu
                 testid="composer-approval-menu"
@@ -784,8 +784,8 @@ function normalizeApproval(v: string | null): string | null {
 }
 
 /** 四档快选菜单 items（对齐 Claude Code 四档形态：icon+label+desc+选中勾——
- *  ComposerMenu 基座 menuitem 行）。词表/草拟枚举集中 sessionSettings
- *  APPROVAL_QUICK_TIERS（Backend 定稿后单点改）；选中态按 normalizeApproval
+ *  ComposerMenu 基座 menuitem 行）。词表集中 sessionSettings
+ *  APPROVAL_QUICK_TIERS（Backend 已定案，单点改）；选中态按 normalizeApproval
  *  归一后的 effective 值命中档位，四档外存量值（如 always_confirm）不选中
  *  任何档（诚实显示，不伪造映射）。 */
 function buildApprovalItems(c: NonNullable<ComposerProps['sessionControls']>): ComposerMenuItem[] {
