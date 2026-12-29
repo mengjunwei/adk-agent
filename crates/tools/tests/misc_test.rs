@@ -335,3 +335,79 @@ async fn shell_large_output_saved_whole_via_store_and_invalid_cwd_maps_invalid_i
         "Invalid 映射 input_err: {err:?}"
     );
 }
+
+/// item229 P2 评审 O-C 锁：会话锚表提供器在场时，大结果治理行内文本按会话锚表
+/// 出口改写（MCP 大结果面覆盖；宿主真值零出面）。
+#[tokio::test]
+async fn govern_text_rewrites_via_session_anchor_table() {
+    let ws = std::env::temp_dir().join("p2-gov-probe");
+    std::fs::create_dir_all(&ws).unwrap_or_else(|e| panic!("mkdir: {e}"));
+    let store = tools::ToolResultStore::new(
+        ws.clone(),
+        Arc::new(tools::OutputGovernor::new(
+            64 * 1024,
+            util::redact::Redactor::new(),
+        )),
+    );
+    let table_ws = ws.clone();
+    let host_file = table_ws
+        .clone()
+        .join("worktrees")
+        .join("p")
+        .join("s")
+        .join("out.txt");
+    let store = store.with_anchor_tables(Arc::new(move |sid: &str| {
+        (sid == "s-anchor").then(|| {
+            vec![(
+                table_ws.join("worktrees\\p\\s"),
+                tools::path_anchor::WORKSPACE_ANCHOR.to_string(),
+            )]
+        })
+    }));
+    let g = store
+        .govern_text(
+            "s-anchor",
+            "mcp_tool",
+            &format!("result at {} done", host_file.display()),
+            "txt",
+        )
+        .await;
+    assert!(
+        g.text.contains(tools::path_anchor::WORKSPACE_ANCHOR) && !g.text.contains("C:"),
+        "行内文本应锚化: {:?}",
+        g.text
+    );
+    // 会话不在锚表内：原文透传（无锚零改写）
+    let g2 = store
+        .govern_text("s-other", "mcp_tool", "plain content no paths", "txt")
+        .await;
+    assert_eq!(g2.text, "plain content no paths");
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// item229 P2 评审 定点3 锁：回执路径 relative-or-skip（strip 失败不回退宿主
+/// 绝对形态——设计 §五.3④ 原文）。
+#[tokio::test]
+async fn tool_results_receipt_never_absolute() {
+    let ws = std::env::temp_dir().join("p2-rel-probe");
+    std::fs::create_dir_all(&ws).unwrap_or_else(|e| panic!("mkdir: {e}"));
+    let store = tools::ToolResultStore::new(
+        ws.clone(),
+        Arc::new(tools::OutputGovernor::new(
+            64 * 1024,
+            util::redact::Redactor::new(),
+        )),
+    );
+    // 大文本触发落盘（超 64Ki 阈值——with_limits 调小阈值避免大内存）
+    let store = store.with_limits(64, 1024 * 1024, 10, 1024 * 1024);
+    let big = "x".repeat(2000);
+    let g = store.govern_text("s-rel", "mcp_tool", &big, "txt").await;
+    let path = g
+        .saved_path
+        .unwrap_or_else(|| panic!("应已落盘: {:?}", g.text));
+    assert!(
+        !std::path::Path::new(&path).is_absolute(),
+        "回执路径必须工作区相对: {path}"
+    );
+    let _ = std::fs::remove_dir_all(&ws);
+}

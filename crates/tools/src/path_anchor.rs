@@ -16,6 +16,9 @@ pub const LEGACY_ANCHOR: &str = "/legacy";
 /// 出口改写锚表：`(宿主根, 锚)` 对——会话 worktree 与 legacy 根两元（设计 §五.3③）。
 pub type AnchorTable = Vec<(std::path::PathBuf, String)>;
 
+/// 会话锚表提供器（session_id → 锚表）：大结果治理面（MCP 通道）按会话取表改写。
+pub type SessionAnchorTables = std::sync::Arc<dyn Fn(&str) -> Option<AnchorTable> + Send + Sync>;
+
 /// 剥离 canonicalize 产生的 `\?\` 前缀（verbatim 形态）——锚表宿主根必须为
 /// 常规形态：confined 子进程回显的是 normalized 路径（无前缀），带前缀的
 /// needle 永不失配（cmd.exe 会归一化输出）。
@@ -52,13 +55,28 @@ pub fn rewrite_host_paths(text: &str, table: &[(std::path::PathBuf, String)]) ->
 fn rewrite_line(line: &str, table: &[(std::path::PathBuf, String)]) -> String {
     let mut out = String::with_capacity(line.len());
     let mut cursor = 0usize;
-    'scan: while cursor < line.len() {
+    while cursor < line.len() {
+        // 评审定点2 修：收集游标起**全部表项×全部形态**的边界合法命中，取最早
+        // pos（同 pos 取最长 needle——防嵌套根歧义），消费后自新游标重扫——
+        // 表序优先+前跳会让首表项命中把「游标→命中点」段内其他根 occurrence
+        // 原文透传（跨根同行漏改写实证：diff 头行先 legacy 后 worktree）。
+        let mut best: Option<(usize, usize, &str)> = None;
         for (root, anchor) in table {
-            let root_str = root.to_string_lossy();
-            // 三形态按长度降序（verbatim 最长先试）
+            let root_str = strip_verbatim_prefix(root).to_string_lossy().into_owned();
+            // 四形态（评审 O-B 修+UNC）：本地 verbatim / UNC verbatim（网络盘根）/
+            // 反斜杠 / 正斜杠
             let forward = root_str.replace('\\', "/");
             let verbatim = format!(r"\\?\{root_str}");
-            let forms: [&str; 3] = [verbatim.as_str(), root_str.as_ref(), forward.as_str()];
+            let unc_verbatim = root_str
+                .strip_prefix(r"\\")
+                .map(|rest| format!(r"\\?\UNC\{rest}"));
+            let mut forms: Vec<&str> = Vec::with_capacity(4);
+            if let Some(u) = unc_verbatim.as_ref() {
+                forms.push(u.as_str());
+            }
+            forms.push(verbatim.as_str());
+            forms.push(root_str.as_str());
+            forms.push(forward.as_str());
             for needle in forms {
                 let Some(rel) = find_case_fold_ascii(&line[cursor..], needle) else {
                     continue;
@@ -66,38 +84,51 @@ fn rewrite_line(line: &str, table: &[(std::path::PathBuf, String)]) -> String {
                 let pos = cursor + rel;
                 let after = &line[pos + needle.len()..];
                 if !is_path_boundary(after) {
-                    // 前缀兄弟段（如 …s1 与 …s12）：本形态不命中，试下一形态/根
+                    // 前缀兄弟段（如 …s1 与 …s12）：本形态不命中
                     continue;
                 }
-                out.push_str(&line[cursor..pos]);
-                out.push_str(anchor);
-                let (tail, consumed) = normalize_path_tail(after);
-                out.push_str(&tail);
-                cursor = pos + needle.len() + consumed;
-                continue 'scan;
+                let better = match best {
+                    None => true,
+                    Some((bpos, blen, _)) => pos < bpos || (pos == bpos && needle.len() > blen),
+                };
+                if better {
+                    best = Some((pos, needle.len(), anchor));
+                }
             }
         }
-        // 游标处无根命中：放行一个字符（UTF-8 安全）
-        let step = line[cursor..]
-            .chars()
-            .next()
-            .map(|c| c.len_utf8())
-            .unwrap_or(1);
-        out.push_str(&line[cursor..cursor + step]);
-        cursor += step;
+        match best {
+            Some((pos, len, anchor)) => {
+                out.push_str(&line[cursor..pos]);
+                out.push_str(anchor);
+                let after = &line[pos + len..];
+                let (tail, consumed) = normalize_path_tail(after);
+                out.push_str(&tail);
+                cursor = pos + len + consumed;
+            }
+            None => {
+                // 游标处无任何根命中：放行一个字符（UTF-8 安全）
+                let step = line[cursor..]
+                    .chars()
+                    .next()
+                    .map(|c| c.len_utf8())
+                    .unwrap_or(1);
+                out.push_str(&line[cursor..cursor + step]);
+                cursor += step;
+            }
+        }
     }
     out
 }
 
-/// 命中边界：后随分隔符/引号/换行（CRLF——shell 输出行尾）/串尾（防前缀兄弟误吞）。
+/// 命中边界（评审 O-A 修·召回补齐）：后随字符**不在路径续接字符集**（字母数字/
+/// `.`/`_`/`-`/`~`）即命中——分隔符、引号、空格、冒号、等号、CRLF、串尾全为
+/// 命中面（裸根后随空格/`:行:列`/`=值` 形态收复）；前缀兄弟保护不受损
+/// （`…s12` 后随数字=续接字符→不命中）。
 fn is_path_boundary(after: &str) -> bool {
-    after.is_empty()
-        || after.starts_with('\\')
-        || after.starts_with('/')
-        || after.starts_with('"')
-        || after.starts_with('\'')
-        || after.starts_with('\r')
-        || after.starts_with('\n')
+    match after.chars().next() {
+        None => true,
+        Some(c) => !(c.is_alphanumeric() || c == '.' || c == '_' || c == '-' || c == '~'),
+    }
 }
 
 /// 路径余段归一：`\`→`/`（其余字符原样），限路径字符集（字母数字/分隔符/`.`/`_`/
@@ -239,6 +270,99 @@ mod tests {
             rewrite_host_paths("D:\\other\\path.txt", &table()),
             "D:\\other\\path.txt"
         );
+    }
+
+    /// 评审定点2 锁：跨根同行（diff 头行形态——表序首项命中前跳漏改写复现形态）
+    /// 两根全改写。
+    #[test]
+    fn cross_root_same_line_all_rewritten() {
+        let t = table(); // 表序：worktree 在前、legacy 在后（复现顺序敏感形态）
+        assert_eq!(
+            rewrite_host_paths(
+                r"Files C:\data\workspace\a.txt and C:\data\worktrees\p1\s1\b.txt differ",
+                &t
+            ),
+            "Files /legacy/a.txt and /workspace/b.txt differ"
+        );
+        // 反序同样全改写
+        assert_eq!(
+            rewrite_host_paths(
+                r"Files C:\data\worktrees\p1\s1\b.txt and C:\data\workspace\a.txt differ",
+                &t
+            ),
+            "Files /workspace/b.txt and /legacy/a.txt differ"
+        );
+    }
+
+    /// 评审 O-A 锁：裸根后随非路径字符（空格/冒号/等号/句点外字符）形态召回。
+    #[test]
+    fn bare_root_followed_by_non_path_chars_recalled() {
+        let t = vec![(PathBuf::from(r"C:\wt\s1"), WORKSPACE_ANCHOR.to_string())];
+        assert_eq!(
+            rewrite_host_paths(r"C:\wt\s1:5:3 missing", &t),
+            "/workspace:5:3 missing"
+        );
+        assert_eq!(rewrite_host_paths(r"C:\wt\s1 done", &t), "/workspace done");
+        assert_eq!(
+            rewrite_host_paths(r"set X=C:\wt\s1", &t),
+            "set X=/workspace"
+        );
+        // 召回不破兄弟保护：数字续接（s12）与点续接（s1.txt）仍不命中
+        assert_eq!(rewrite_host_paths(r"C:\wt\s12\f", &t), r"C:\wt\s12\f");
+        assert_eq!(rewrite_host_paths(r"C:\wt\s1.txt", &t), r"C:\wt\s1.txt");
+    }
+
+    /// 评审 O-B 锁：UNC 根（网络盘部署）普通与 verbatim 两形态。
+    #[test]
+    fn unc_root_forms_rewritten() {
+        let t = vec![(
+            PathBuf::from(r"\\nas\share\ws"),
+            WORKSPACE_ANCHOR.to_string(),
+        )];
+        assert_eq!(
+            rewrite_host_paths(r"\\nas\share\ws\f.txt", &t),
+            "/workspace/f.txt"
+        );
+        assert_eq!(
+            rewrite_host_paths(r"\\?\UNC\nas\share\ws\f.txt", &t),
+            "/workspace/f.txt"
+        );
+    }
+
+    /// 评审 §三 前缀兄弟八形态对抗矩阵（防误改写方向全量锁）。
+    #[test]
+    fn prefix_sibling_adversarial_matrix_all_passthrough() {
+        let t = table();
+        let hosts = [
+            r"C:\data\worktrees\p1\s10\f",
+            r"C:\data\worktrees\p1\s1x\f",
+            "C:/data/worktrees/p1/s12/f",
+            r"C:\data\workspace-backup\f",
+            r"C:\data\workspaceX\f",
+            r"D:\data\workspace\f",
+            r"C:\data\worktreez\f",
+        ];
+        for host in hosts {
+            assert_eq!(
+                rewrite_host_paths(host, &t),
+                host,
+                "前缀兄弟不得误改写: {host}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_resolve_cwd_payload_rewritten() {
+        // 评审定点1 补面（resolve_cwd 错误载体）：verbatim 候选 payload + 非verbatim
+        // 锚表根——verbatim needle 形态命中
+        let root = PathBuf::from(
+            r"C:\Users\mengj\AppData\Local\Temp\.tmp64fJ8E\worktrees\01a2c395-6ccc-7384-86e9-453d334bd5c6",
+        );
+        let payload: &str = "cwd 不存在或不是目录：\\\\?\\C:\\Users\\mengj\\AppData\\Local\\Temp\\.tmp64fJ8E\\worktrees\\01a2c395-6ccc-7384-86e9-453d334bd5c6\\other-sid";
+
+        let out = rewrite_host_paths(payload, &[(root, "/workspace".to_string())]);
+        assert!(out.contains("/workspace"), "改写未生效: {out:?}");
+        assert!(!out.contains("AppData"), "宿主真值残留: {out:?}");
     }
 
     #[test]

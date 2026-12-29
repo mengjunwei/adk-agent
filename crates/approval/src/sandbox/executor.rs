@@ -475,18 +475,33 @@ fn resolve_in_roots(cwd: Option<&str>, roots: &ResolvedRoots) -> AppResult<PathB
         // 相对 cwd 相对工作区根（而非宿主进程 cwd）解析
         roots.workspace.join(p)
     };
-    let canon = resolve_cwd(&candidate.to_string_lossy())?;
+    // resolve_cwd 错误面处理（评审定点1 补面·比锚表改写更强）：候选为别名展开的
+    // 宿主真值（verbatim join 消费 `..` 后可落**兄弟会话真路径**——在锚表外，
+    // 改写恒 no-op，存在性/结构 oracle 面），payload 内候选整体替换为模型侧
+    // 锚形态 raw（模型只见过锚，自回显零新增信息面）。
+    let candidate_str = candidate.to_string_lossy().into_owned();
+    let canon = match resolve_cwd(&candidate_str) {
+        Ok(c) => c,
+        Err(e) => {
+            let payload = match &e {
+                AppError::Invalid(m) | AppError::Internal(m) => m.clone(),
+                other => other.to_string(),
+            };
+            let replaced = payload.replace(&candidate_str, raw);
+            let replaced = tools::path_anchor::rewrite_host_paths(&replaced, &roots.path_anchors);
+            return Err(AppError::Invalid(replaced));
+        }
+    };
     let in_writable = roots.writable.iter().any(|w| canon.starts_with(w));
     let in_read_only = roots.read_only.iter().any(|r| canon.starts_with(r));
     if !in_writable && !in_read_only {
-        // 错误原文去宿主真值（item178 C3b）：锚表改写（会话形态）+ 兜底措辞去根
+        // 错误原文去宿主真值（item178 C3b；P2 评审定点1 修）：解析后路径按构造
+        // 在锚表外（越界=锚表根外），「三值锚化」对其恒 no-op——**不放宿主形态**
+        // （`/workspace/..` 探测与兄弟会话探测的 worktrees 真值泄露通道根除）；
+        // raw 为模型侧输入（锚形态），工作区根重写为锚形态。
         let rewritten = format!(
-            "cwd 越出允许的工作区根范围，拒绝执行：{}（解析后 {} 不在允许根内；工作区根 = {}）",
+            "cwd 越出允许的工作区根范围，拒绝执行：{}（解析后路径不在允许根内；工作区根 = {}）",
             tools::path_anchor::rewrite_host_paths(raw, &roots.path_anchors),
-            tools::path_anchor::rewrite_host_paths(
-                &canon.display().to_string(),
-                &roots.path_anchors
-            ),
             tools::path_anchor::rewrite_host_paths(
                 &roots.workspace.display().to_string(),
                 &roots.path_anchors
@@ -526,6 +541,11 @@ fn sanitize_error(e: AppError, anchors: &[(PathBuf, String)]) -> AppError {
         }
         AppError::Sandbox(m) => {
             AppError::Sandbox(tools::path_anchor::rewrite_host_paths(&m, anchors))
+        }
+        // 直执 spawn/wait 失败的 io 错误变体（评审 O-D）：payload 顺手改写
+        // （io 文本一般无路径，残余极小；Display 面脱敏不与此冲突）
+        AppError::Internal(m) => {
+            AppError::Internal(tools::path_anchor::rewrite_host_paths(&m, anchors))
         }
         other => other,
     }

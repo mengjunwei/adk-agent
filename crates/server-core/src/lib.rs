@@ -523,6 +523,15 @@ pub(crate) async fn build_domain_services(
             util::redact::Redactor::new(),
         ));
         tools::ToolResultStore::new(ws, gov)
+            // 会话锚表提供器（item229 P2·评审 O-C 修）：MCP 大结果面（不经 shell
+            // 执行器出口的唯一大结果通道）行内与落盘文本按会话锚表改写
+            .with_anchor_tables(std::sync::Arc::new({
+                let glue = std::sync::Arc::clone(&workspace_glue);
+                move |sid: &str| {
+                    use tools::SessionRootResolver as _;
+                    glue.roots_for(sid).and_then(|s| s.anchor_table)
+                }
+            }))
     };
     // 审计实现单实例构造（登记项 1 装配面上提）：原 ⑧ 段 assemble_http_state 本地
     // 构造移入域装配段——DomainServices.audit 携出，http state 双填（audit/

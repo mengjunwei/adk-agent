@@ -43,6 +43,11 @@ struct StoreInner {
     base_dir: PathBuf,
     workspace_root: PathBuf,
     governor: Arc<OutputGovernor>,
+    /// 会话锚表提供器（item229 P2·路径虚拟化·评审 O-C 修）：Some 时大结果治理的
+    /// 行内与落盘文本经该会话锚表出口改写（宿主真值→锚形态）——MCP 大结果面
+    /// （不经 shell 执行器出口的唯一大结果通道）由此覆盖；shell 面执行器出口
+    /// 已改写，二次改写幂等无害。
+    anchor_tables: Option<crate::path_anchor::SessionAnchorTables>,
     max_inline_chars: usize,
     max_save_bytes: usize,
     max_files: usize,
@@ -158,6 +163,7 @@ impl ToolResultStore {
                 base_dir,
                 workspace_root,
                 governor,
+                anchor_tables: None,
                 max_inline_chars: DEFAULT_MAX_INLINE_CHARS,
                 max_save_bytes: DEFAULT_MAX_SAVE_BYTES,
                 max_files: DEFAULT_MAX_FILES,
@@ -179,6 +185,7 @@ impl ToolResultStore {
                 base_dir: self.inner.base_dir.clone(),
                 workspace_root: self.inner.workspace_root.clone(),
                 governor: self.inner.governor.clone(),
+                anchor_tables: self.inner.anchor_tables.clone(),
                 max_inline_chars: max_inline_chars.max(1),
                 max_save_bytes,
                 max_files: max_files.max(1),
@@ -199,16 +206,27 @@ impl ToolResultStore {
         &self.inner.workspace_root
     }
 
+    /// 会话锚表提供器（item229 P2·评审 O-C 修）：Some 时大结果治理行内与落盘
+    /// 文本按会话锚表出口改写（MCP 大结果面覆盖；宿主真值零出面）。仅 Arc 独占
+    /// 时可设（构造后立即调用——共享前装配惯例）。
+    pub fn with_anchor_tables(mut self, tables: crate::path_anchor::SessionAnchorTables) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.anchor_tables = Some(tables);
+        }
+        self
+    }
+
     pub fn session_dir(&self, session_id: &str) -> PathBuf {
         self.inner.base_dir.join(sanitize_part(session_id, 64))
     }
 
-    fn relative_path(&self, abs: &Path) -> String {
+    /// 工作区相对回执路径（item229 P2 定点3 落实设计 §五.3④ 原文：strip_prefix
+    /// 失败 = skip——绝不回退宿主绝对形态；实参恒 base_dir 子孙，失败分支为
+    /// 防御性不可达面）。
+    fn relative_path(&self, abs: &Path) -> Option<String> {
         abs.strip_prefix(&self.inner.workspace_root)
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|_| abs.to_path_buf())
-            .to_string_lossy()
-            .replace('\\', "/")
+            .ok()
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
     }
 
     /// 落盘完整文本（原子写 + 保留上限淘汰）；空内容 / 超单文件上限 / IO 失败返回 None。
@@ -243,8 +261,9 @@ impl ToolResultStore {
             return None;
         }
         enforce_retention(&dir, self.inner.max_files, self.inner.max_total_bytes);
+        let rel_path = self.relative_path(&abs)?;
         Some(SavedToolResult {
-            rel_path: self.relative_path(&abs),
+            rel_path,
             abs_path: abs,
             bytes: content.len(),
         })
@@ -259,7 +278,18 @@ impl ToolResultStore {
         raw: &str,
         ext: &str,
     ) -> GovernedText {
-        let cleaned = self.inner.governor.clean(raw);
+        // 出口改写（item229 P2·评审 O-C 修）：MCP 大结果面（不经 shell 执行器
+        // 出口的通道）行内与落盘文本按会话锚表改写——宿主真值零出面（C6 增量）
+        let raw = match self
+            .inner
+            .anchor_tables
+            .as_ref()
+            .and_then(|f| f(session_id))
+        {
+            Some(table) => crate::path_anchor::rewrite_host_paths(raw, &table),
+            None => raw.to_string(),
+        };
+        let cleaned = self.inner.governor.clean(&raw);
         if cleaned.chars().count() <= self.max_inline_chars() {
             return GovernedText {
                 text: cleaned,

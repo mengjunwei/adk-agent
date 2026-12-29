@@ -931,6 +931,31 @@ async fn shell_output_host_paths_rewritten_to_anchor() {
         !err_text.contains(&wt_host),
         "越界错误不得携带宿主真值: {err_text}"
     );
+    // 评审定点1 加强（canon 残余根除）：越界 canon 按构造在锚表外，「解析后」值
+    // 改写恒 no-op——修法=该值整体不放宿主形态。锚形态探测两形态（QA 评审复现
+    // 形态：`/workspace/..` 与兄弟 `/workspace/../other-sid`）真执行面验证：
+    // 错误不得携带数据根全串/ worktrees 真值结构（canon 泄露面根除后此断言
+    // 方可成立——raw 为模型侧自回显，恒锚形态）。
+    let data_root = fx._dir.path().to_string_lossy().to_string();
+    for probe_cwd in ["/workspace/..", "/workspace/../other-sid"] {
+        let e2 = match exec.resolve_work_dir_for(Some(probe_cwd), Some(&sid_str)) {
+            Err(e) => e,
+            Ok(_) => panic!("越界探测 {probe_cwd} 必须拒绝"),
+        };
+        let t2 = e2.to_string();
+        let roots_dbg2 = exec
+            .resolved_roots_for(Some(&sid_str))
+            .unwrap_or_else(|e| panic!("roots: {e:?}"));
+        assert!(
+            !t2.contains(&data_root),
+            "探测错误不得携带数据根全串 {probe_cwd}: {t2}\nanchors={:?}",
+            roots_dbg2.path_anchors
+        );
+        assert!(
+            !t2.contains("worktrees"),
+            "探测错误不得携带 worktrees 真值结构 {probe_cwd}: {t2}"
+        );
+    }
     hook(&fx.glue).release(&sid_str);
 }
 
