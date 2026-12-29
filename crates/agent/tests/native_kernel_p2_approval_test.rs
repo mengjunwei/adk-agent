@@ -1894,3 +1894,390 @@ async fn p2_wrapper_hold_resume_executes_approved_tool_exactly_once() {
     }
     fx.cleanup().await;
 }
+
+// ---------------------------------------------------------------------------
+// ⑦ F2 回落形态回归（piranha 复审 ①）：**pending 缺席形态**——O1 停靠落位前
+// 批准窗口/审计面清理导致 `approve_by_call` ① 查无 SQL pending → Ok(false) →
+// run.rs 回落分支。修前：legacy 回落 = decide_native（决定写内存宽视图 + apply 内
+// wake 先行）+ 窄决定后写——SQL 面（`has_decision` 精确查 decisions 行）决定恒
+// 缺席 → 恢复扫描取空 → held call 不派发 → 模型直收尾 → **0 执行**
+// （deterministic，与窄写时序无关——SQL pending 删除构造使窄写时序失效；红态
+// 锁证见文末 `red_lock` 用例）。修后：窄决定先行 → approve_sql_backfill
+// （transcript held 请求重建登记 + SQL decide + wake_matching_park）→ 恢复扫描
+// 见决定 → **恰 1 次执行**。
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_wrapper_hold_resume_fallback_backfill_executes_approved_tool_exactly_once() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate_cell: std::sync::OnceLock<Arc<approval::ApprovalGateImpl>> =
+        std::sync::OnceLock::new();
+    let calls_for_registry = Arc::clone(&calls);
+    let fx = ClusterFixture::with_toolset_fn(|db| {
+        let gate = Arc::new(approval::ApprovalGateImpl::new(db.clone()));
+        let inner = Arc::new(CountedApprovalTool {
+            name: "gen_file".into(),
+            require_confirm: false,
+            calls: calls_for_registry,
+        });
+        let _ = gate_cell.set(Arc::clone(&gate));
+        build_registry(vec![Arc::new(tools::gating::GatedTool::new(
+            inner,
+            gate as Arc<dyn tools::gating::PolicyGate>,
+            tools::gating::GatingDomain::FileWrite,
+        )) as Arc<dyn adk_core::Tool>])
+    })
+    .await;
+    let gate = gate_cell
+        .get()
+        .cloned()
+        .unwrap_or_else(|| panic!("夹具门未装配"));
+    let (tenant, _team, owner) = fx.add_tenant().await;
+    let session = fx.session(tenant, owner).await;
+
+    let cfg = simple_cfg();
+    let stores_a = fx.stores().await;
+    let _ = gate.init_approval_service(Some(Arc::clone(&stores_a.inner_runs) as Arc<_>));
+    let node_a = fx.spawn_node_full(
+        &cfg,
+        stores_a.clone(),
+        Arc::new(MapModelProvider::with_default(Arc::new(ScriptedLlm::new(
+            "p2-wrapper-fallback",
+            vec![
+                ScriptedResponse::function_call("gen_file", serde_json::json!({"path": "x.txt"})),
+                ScriptedResponse::text("approved-and-done"),
+            ],
+        )))),
+        true,
+        None,
+        Some(Arc::clone(&gate) as Arc<dyn tools::ApprovalStore>),
+    );
+    let stores_b = fx.stores().await;
+    let control_b = fx.node_control_full(
+        &cfg,
+        stores_b.clone(),
+        Some(Arc::clone(&gate) as Arc<dyn tools::ApprovalStore>),
+    );
+    let mut bus_b = control_b
+        .subscribe_session(session)
+        .await
+        .unwrap_or_else(|e| panic!("sub: {e}"));
+
+    let input = run_input("biz-p2-wrapper-fallback", "写文件");
+    let sub = control_b
+        .submit(
+            tenant,
+            team_of(&fx, tenant, owner).await,
+            owner,
+            session,
+            &input,
+            OnConflict::Reject,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("submit: {e}"));
+
+    // ── 停靠（同 ⑤ 形态）──
+    let events = next_terminal(&mut bus_b).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, wire::SseEvent::RunInterrupted { .. })),
+        "wrapper 停靠必须发 Held 帧：{events:?}"
+    );
+    let cards = open_narrow_rows(&fx, session).await;
+    assert_eq!(cards.len(), 1, "窄表未决卡片恰 1 条：{cards:?}");
+    let call_id = cards[0].function_call_id.clone();
+    let scope = scope_of(tenant, owner, session);
+    assert_eq!(
+        stores_b
+            .approvals
+            .pending(&scope)
+            .await
+            .unwrap_or_else(|e| panic!("pending: {e}"))
+            .len(),
+        1,
+        "park 双视图登记：SQL pending 在册"
+    );
+
+    // ── pending 缺席构造（O1/审计面）：先轮询等 park 双视图登记完成（Held 帧先于
+    //    park SQL 写到达，直接删会命中空表），再删行 → approve_by_call ① 查无 →
+    //    Ok(false) → 回落分支 ──
+    let mut sql_pending_seen = false;
+    for _ in 0..100 {
+        if !stores_b
+            .approvals
+            .pending(&scope)
+            .await
+            .unwrap_or_else(|e| panic!("pending: {e}"))
+            .is_empty()
+        {
+            sql_pending_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        sql_pending_seen,
+        "park 双视图登记必须完成（SQL pending 在册）"
+    );
+    stores_b
+        .steer
+        .delete_approval_pending(session)
+        .await
+        .unwrap_or_else(|e| panic!("pending 缺席构造失败: {e}"));
+    let applied = control_b
+        .approve_by_call(
+            tenant,
+            owner,
+            session,
+            &call_id,
+            &tools::ApprovalDecision::Approve { answer: None },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("approve_by_call: {e}"));
+    assert!(
+        !applied,
+        "pending 缺席形态必须走回落（approve_by_call Ok(false)）"
+    );
+
+    // ── 修后回落序（run.rs Ok(false) 分支）：窄决定先行 → approve_sql_backfill
+    //    （transcript held 请求重建登记 + SQL decide + wake_matching_park）──
+    let narrow_hit = tools::ApprovalStore::decide_by_call(
+        gate.as_ref(),
+        &call_id,
+        tools::ApprovalDecision::Approve { answer: None },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("窄决定先行: {e}"));
+    assert!(narrow_hit, "窄决定先行必须命中（wrapper 消费面）");
+    let backfilled = control_b
+        .approve_sql_backfill(
+            tenant,
+            owner,
+            session,
+            &call_id,
+            &tools::ApprovalDecision::Approve { answer: None },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("approve_sql_backfill: {e}"));
+    assert!(
+        backfilled,
+        "SQL 回填必须受理（transcript held 请求重建登记路径）"
+    );
+
+    // ── 恢复 attempt 断言：恢复扫描见 SQL 决定 → 派发 → 恰执行 1 次 → 真收尾 ──
+    let events2 = next_terminal(&mut bus_b).await;
+    let finished = events2
+        .iter()
+        .any(|e| matches!(e, wire::SseEvent::RunFinished { .. }));
+    let executed = calls.load(Ordering::SeqCst);
+    let rec = stores_b
+        .inner_runs
+        .get(&sub.durable_run_id)
+        .await
+        .unwrap_or_else(|e| panic!("get: {e}"))
+        .unwrap_or_else(|| panic!("missing run"));
+    let held_rows = held_ledger_rows(&fx).await;
+
+    assert_eq!(
+        executed, 1,
+        "批准后内层必须恰执行 1 次（F2 回落缺陷形态=0 执行模型直收尾；本轮 \
+         executed={executed}，frames={events2:?}，run={:?}）",
+        rec.state
+    );
+    assert!(finished, "批准后 run 必须以 RunFinished 真收尾");
+    assert_eq!(
+        rec.state,
+        RunState::Completed,
+        "恢复轮真收尾：{:?}",
+        rec.state
+    );
+    assert!(
+        held_rows.iter().all(|(_, outcome)| outcome.is_some()),
+        "held-key ledger 记录必须带 outcome（begun-no-outcome 残留=防重护栏将拒绝一切后续 resume）：{held_rows:?}"
+    );
+
+    if let Some(w) = node_a.worker.as_ref() {
+        w.abort();
+    }
+    fx.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// 【F2 红态机制锚（`--ignored` 显式运行；默认跳过）】pending 缺席形态 + legacy
+// 回落序（`decide_native` 内存宽视图 decide + apply 内 wake 先行 → 窄决定后写）
+// 的确定性失败签名：SQL 面（`has_decision` 精确查 decisions 行）决定恒缺席 →
+// 恢复扫描取空 → held call 不派发 → **模型直收尾 0 执行**（RunFinished +
+// Completed + `adk_approval_decisions` 恒空——与窄写时序无关，结构割裂）。
+// 生产 native 回落已在 4fdc1d6 改序为窄决定先行 + `approve_sql_backfill`
+// （SQL decide + wake），本用例保留为缺陷机制回归锚。修前红复现配方：
+// `git checkout 4fdc1d6^ -- crates/agent/src/native_kernel/node.rs
+//  crates/agent/src/native_kernel/executor.rs crates/http-api/src/routes/run.rs
+//  crates/agent/tests/native_kernel_p2_approval_test.rs` 后将本用例追加回测试
+// 文件，`cargo test -p agent --features native-kernel --test
+// native_kernel_p2_approval_test -- --ignored` → 0 执行红签名（本任务实跑记录）。
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "F2 缺陷机制锁定（红态锚）：断言 legacy decide_native 回落序的 0 执行失败签名——该序已从生产回落路径移除，显式 --ignored 运行复核机制"]
+async fn red_lock_legacy_decide_native_fallback_yields_zero_executions() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate_cell: std::sync::OnceLock<Arc<approval::ApprovalGateImpl>> =
+        std::sync::OnceLock::new();
+    let calls_for_registry = Arc::clone(&calls);
+    let fx = ClusterFixture::with_toolset_fn(|db| {
+        let gate = Arc::new(approval::ApprovalGateImpl::new(db.clone()));
+        let inner = Arc::new(CountedApprovalTool {
+            name: "gen_file".into(),
+            require_confirm: false,
+            calls: calls_for_registry,
+        });
+        let _ = gate_cell.set(Arc::clone(&gate));
+        build_registry(vec![Arc::new(tools::gating::GatedTool::new(
+            inner,
+            gate as Arc<dyn tools::gating::PolicyGate>,
+            tools::gating::GatingDomain::FileWrite,
+        )) as Arc<dyn adk_core::Tool>])
+    })
+    .await;
+    let gate = gate_cell
+        .get()
+        .cloned()
+        .unwrap_or_else(|| panic!("夹具门未装配"));
+    let (tenant, _team, owner) = fx.add_tenant().await;
+    let session = fx.session(tenant, owner).await;
+
+    let cfg = simple_cfg();
+    let stores_a = fx.stores().await;
+    let _ = gate.init_approval_service(Some(Arc::clone(&stores_a.inner_runs) as Arc<_>));
+    let node_a = fx.spawn_node_full(
+        &cfg,
+        stores_a.clone(),
+        Arc::new(MapModelProvider::with_default(Arc::new(ScriptedLlm::new(
+            "red-lock-fallback",
+            vec![
+                ScriptedResponse::function_call("gen_file", serde_json::json!({"path": "x.txt"})),
+                ScriptedResponse::text("approved-and-done"),
+            ],
+        )))),
+        true,
+        None,
+        Some(Arc::clone(&gate) as Arc<dyn tools::ApprovalStore>),
+    );
+    let stores_b = fx.stores().await;
+    let control_b = fx.node_control_full(
+        &cfg,
+        stores_b.clone(),
+        Some(Arc::clone(&gate) as Arc<dyn tools::ApprovalStore>),
+    );
+    let mut bus_b = control_b
+        .subscribe_session(session)
+        .await
+        .unwrap_or_else(|e| panic!("sub: {e}"));
+
+    let input = run_input("biz-red-lock-fallback", "写文件");
+    let sub = control_b
+        .submit(
+            tenant,
+            team_of(&fx, tenant, owner).await,
+            owner,
+            session,
+            &input,
+            OnConflict::Reject,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("submit: {e}"));
+
+    // 停靠 + pending 缺席构造（同步等 park 双视图登记后删行）
+    let events = next_terminal(&mut bus_b).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, wire::SseEvent::RunInterrupted { .. })),
+        "停靠必须发 Held 帧：{events:?}"
+    );
+    let cards = open_narrow_rows(&fx, session).await;
+    assert_eq!(cards.len(), 1);
+    let call_id = cards[0].function_call_id.clone();
+    let scope = scope_of(tenant, owner, session);
+    let mut sql_pending_seen = false;
+    for _ in 0..50 {
+        if !stores_b
+            .approvals
+            .pending(&scope)
+            .await
+            .unwrap_or_else(|e| panic!("pending: {e}"))
+            .is_empty()
+        {
+            sql_pending_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(sql_pending_seen, "park 双视图登记必须完成");
+    stores_b
+        .steer
+        .delete_approval_pending(session)
+        .await
+        .unwrap_or_else(|e| panic!("pending 缺席构造失败: {e}"));
+
+    // legacy 回落序（修前形态）：decide_native wake 先行 → 窄决定后写 →
+    // start('') 契约 resume_target
+    let resolved = gate
+        .decide_native(&call_id, approval::NativeAction::Approve)
+        .await
+        .unwrap_or_else(|e| panic!("decide_native: {e}"));
+    assert!(resolved.is_some());
+    let narrow_hit = tools::ApprovalStore::decide_by_call(
+        gate.as_ref(),
+        &call_id,
+        tools::ApprovalDecision::Approve { answer: None },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("窄决定: {e}"));
+    assert!(narrow_hit);
+    let _st = control_b
+        .resume_target(tenant, session)
+        .await
+        .unwrap_or_else(|e| panic!("resume_target: {e}"));
+
+    // 红态签名断言：恢复扫描取空 → 模型直收尾 → 0 执行 + SQL 决定面恒缺席
+    let events2 = next_terminal(&mut bus_b).await;
+    let executed = calls.load(Ordering::SeqCst);
+    let rec = stores_b
+        .inner_runs
+        .get(&sub.durable_run_id)
+        .await
+        .unwrap_or_else(|e| panic!("get: {e}"))
+        .unwrap_or_else(|| panic!("missing run"));
+    assert!(
+        events2
+            .iter()
+            .any(|e| matches!(e, wire::SseEvent::RunFinished { .. })),
+        "legacy 序：模型直收尾（RunFinished）：{events2:?}"
+    );
+    assert_eq!(
+        executed, 0,
+        "红态签名：legacy decide_native 回落序 = 批准后 0 执行（恢复扫描取空）"
+    );
+    assert_eq!(
+        rec.state,
+        RunState::Completed,
+        "模型直收尾：{:?}",
+        rec.state
+    );
+    let sql_decisions = stores_b
+        .steer
+        .count_session_decisions(session)
+        .await
+        .unwrap_or_else(|e| panic!("decisions 计数: {e}"));
+    assert_eq!(
+        sql_decisions, 0,
+        "SQL 决定面恒缺席（decide_native 写内存面，恢复扫描读 SQL 面——割裂锁证）"
+    );
+
+    if let Some(w) = node_a.worker.as_ref() {
+        w.abort();
+    }
+    fx.cleanup().await;
+}
