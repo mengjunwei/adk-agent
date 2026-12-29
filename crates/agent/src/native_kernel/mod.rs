@@ -74,7 +74,10 @@ pub(crate) const DIRECTIVE_KEY: &str = "__adk_native_kernel_directive";
 pub struct NativeKernelConfig {
     /// 消费队列（固定/默认 `attended-native`，蓝绿隔离键）。
     pub queue: String,
-    /// 租约 TTL（F2 item234 四轮复验定点：**30s→300s**）。
+    /// 租约 TTL（F2 item234 四轮复验定点：**30s→300s；语义=真崩溃检测阈值，
+    /// 非执行预算**——执行期间由框架并发心跳任务持续续租（ttl/3 节奏），
+    /// 恢复轮跨 TTL 存活靠续租（回归：heartbeat_renewal_survives_ttl_crossing_
+    /// rounds）；TTL 只在心跳停止（真 crash/进程死亡）后判死接管）。
     ///
     /// 机制叙述（与框架代码一致，adk-server background/worker.rs:1086-1090
     /// execute 的 select 并发心跳任务 + :1283-1291 heartbeat 循环 sleep ttl/3 调
