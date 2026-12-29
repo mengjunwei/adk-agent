@@ -74,7 +74,22 @@ pub(crate) const DIRECTIVE_KEY: &str = "__adk_native_kernel_directive";
 pub struct NativeKernelConfig {
     /// 消费队列（固定/默认 `attended-native`，蓝绿隔离键）。
     pub queue: String,
-    /// 租约 TTL（框架心跳周期 = ttl/3）。
+    /// 租约 TTL（F2 item234 四轮复验定点：**30s→300s**）。
+    ///
+    /// 机制叙述（与框架代码一致，adk-server background/worker.rs:1086-1090
+    /// execute 的 select 并发心跳任务 + :1283-1291 heartbeat 循环 sleep ttl/3 调
+    /// runs.heartbeat + adk-session run_store.rs:184 续租 UPDATE——续租路径显式
+    /// 存在）：心跳周期 = ttl/3。**TTL 30s/节奏 10s 对审批恢复轮容忍不足**：
+    /// 恢复轮含 glm 分钟级模型调用与 SQLite 写竞争（心跳 UPDATE 的 busy 重试，
+    /// worker.rs:1308「heartbeat failed; retrying」），任一 ≥TTL 的心跳空窗即令
+    /// RUNNING 行租约过期、被 claim 循环以 epoch+1 重 claim（单机下「另一
+    /// worker」=claim 循环自身下一迭代，QA r4 实证 epoch 2→6、lease lost 30s
+    /// 周期）→ 旧 attempt 以 LeaseLost 中止、执行进度丢弃 → 恢复重入重跑 →
+    /// wrapper 再停靠（同 callId 重挂新卡循环）→ max_attempts 烧尽。TTL 300s
+    /// 把容忍窗放宽到分钟级恢复轮（心跳节奏随 ttl/3 自动放宽至 ~100s）。代价：
+    /// 真 crash 后同队列接管等待=TTL（单机部署无多节点接管面，可接受）；
+    /// Waiting 停靠行不受 TTL 影响（claim_candidate 的 waiting 分支仅
+    /// not_before 到期命中，停靠无 not_before 永不重claim）。
     pub lease_ttl: Duration,
     /// 空闲轮询间隔。
     pub poll_interval: Duration,
@@ -110,7 +125,7 @@ impl Default for NativeKernelConfig {
     fn default() -> Self {
         Self {
             queue: NATIVE_QUEUE.to_string(),
-            lease_ttl: Duration::from_secs(30),
+            lease_ttl: Duration::from_secs(300),
             poll_interval: Duration::from_millis(200),
             max_concurrent_runs: 4,
             max_attempts: 3,
