@@ -780,21 +780,64 @@ async fn apply_one_decision(
                 (ok_json(serde_json::json!({})), ApplyOutcome::Applied)
             }
             Ok(false) => {
-                // P3 R2-2a/R2-2b：native 会话不再无条件回落 legacy 宽路径——`Ok(false)`
-                // = 已决/已消费/CAS 输家/幽灵卡（窄表无未决行），一律 4101 幂等回执
-                // （恰 1 个 200 的并发契约 + 全拓扑幽灵卡迟到 approve 显式失败）；
-                // 仅窄表仍有该 call 的**未决**行（native 审批面缺席的罕见形态）才允许
-                // legacy 双寻址兜底闭环（与既有 B11 权限 403 语义分层不变）。
-                if narrow_undecided_exists(state, &target.call_id).await {
-                    legacy_apply_one_decision(state, gate, target, approval_id, body, remember)
-                        .await
-                } else {
+                // F2 定点（QA item226）：native 会话回落不再走 decide_native
+                // （apply 内 wake 先行 + 窄决定后写的割裂序——恢复 attempt 的工具
+                // 重入在窄决定落库前取空 → 再停靠 → 框架 action ledger 留
+                // held-key begun-no-outcome 记录 → 后续 resume 重派被确定性防重
+                // 护栏 outcome_unknown 拒绝 → 批准后永不执行）。改与
+                // `approve_by_call` ③④⑤ 同序：窄决定先行 → 控制面 SQL 决定
+                // 回填（approve_sql_backfill：pending 反查 + decide + wake）。
+                // 仅窄表仍有该 call 的**未决**行才回填（native 审批面缺席的罕见
+                // 形态）；SQL pending 缺席（O1 停靠落位前批准窗口）→ backfill
+                // false 留痕，决定仅在窄表由 UI 契约 start('') 重挂收敛（既有口径）。
+                if !narrow_undecided_exists(state, &target.call_id).await {
                     tracing::warn!(
                         approval_id = %approval_id,
                         call_id = %target.call_id,
                         "审批回填丢弃（4101）：native 卡已决/已消费/已清（不再回落 legacy 宽路径）"
                     );
-                    (receipt(), ApplyOutcome::Gone)
+                    return (receipt(), ApplyOutcome::Gone);
+                }
+                let narrow_hit = tools::ApprovalStore::decide_by_call(
+                    gate.as_ref(),
+                    approval_id,
+                    decision.clone(),
+                )
+                .await;
+                let narrow_hit = match narrow_hit {
+                    Ok(v) => v,
+                    Err(e) => return (error_response(e, &new_trace_id()), ApplyOutcome::Failed),
+                };
+                if !narrow_hit {
+                    // 窄表并发输家/复核窗口已清：幂等丢弃（4101 同形）
+                    return (receipt(), ApplyOutcome::Gone);
+                }
+                match rt
+                    .control
+                    .approve_sql_backfill(
+                        target.tenant_id,
+                        target.owner_user_id,
+                        target.session_id,
+                        &target.call_id,
+                        &decision,
+                    )
+                    .await
+                {
+                    Ok(true) => {
+                        remember_rule_after_approve(gate, approval_id, remember).await;
+                        emit_approval_resolved(state, &target, body.approved, body.note.as_deref())
+                            .await;
+                        (ok_json(serde_json::json!({})), ApplyOutcome::Applied)
+                    }
+                    // SQL 面缺席（O1 停靠落位前批准窗口）：窄决定已在（唯一事实源），
+                    // 回执按受理语义返回；停靠收敛走 UI 契约 start('')（既有 O1 口径）
+                    Ok(false) => {
+                        remember_rule_after_approve(gate, approval_id, remember).await;
+                        emit_approval_resolved(state, &target, body.approved, body.note.as_deref())
+                            .await;
+                        (ok_json(serde_json::json!({})), ApplyOutcome::Applied)
+                    }
+                    Err(e) => (error_response(e, &new_trace_id()), ApplyOutcome::Failed),
                 }
             }
             Err(e) => (error_response(e, &new_trace_id()), ApplyOutcome::Failed),

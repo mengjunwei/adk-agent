@@ -70,8 +70,9 @@ fn host_of_base_url(base_url: &str) -> String {
 
 /// 会话事件中仍处于 held（等待确认）状态的全部调用（覆盖所有 author/branch 对——与
 /// 框架 `held_tool_calls`/`scan_all_held_calls` 同口径）。供 D-P2-2 残留决定 GC 判定
-/// 「该指纹是否仍有挂起调用需要该决定」。
-fn all_held_calls(events: &[adk_core::Event]) -> Vec<adk_core::HeldToolCall> {
+/// 「该指纹是否仍有挂起调用需要该决定」与 F2 回落回填（approve_sql_backfill 的
+/// pending 缺席重建）共用。
+pub(crate) fn all_held_calls(events: &[adk_core::Event]) -> Vec<adk_core::HeldToolCall> {
     let mut owners: Vec<(String, String)> = Vec::new();
     for ev in events {
         if ev.actions.tool_confirmation.is_some() {
