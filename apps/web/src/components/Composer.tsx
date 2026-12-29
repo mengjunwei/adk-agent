@@ -11,7 +11,7 @@ import type { MessageAttachment } from '@/state/chat';
 import { formatSize } from '@/utils/attachments';
 import {
   APPROVAL_LABELS,
-  APPROVAL_POLICIES,
+  APPROVAL_QUICK_TIERS,
   THINKING_LABELS,
   THINKING_LEVELS,
 } from '@/utils/sessionSettings';
@@ -22,13 +22,17 @@ import {
   Icon,
   ICON_ARROW_UP,
   ICON_BRAIN,
+  ICON_CHECK,
   ICON_CHEVRON_DOWN,
   ICON_CLOSE,
   ICON_SETTINGS,
+  ICON_FILE_CODE,
   ICON_FILE_TEXT,
+  ICON_HAND,
   ICON_INFO,
   ICON_PLUS,
   ICON_SQUARE_FILL,
+  ICON_TERMINAL,
 } from '@/components/icons';
 
 export interface ComposerProps {
@@ -78,12 +82,12 @@ export interface ComposerProps {
   /** 会话已有消息（占位文案分流——参照 chat.placeholder：新任务「向 … 提问」、
    *  有历史的后续轮「提出后续修改要求」）；缺省按新任务 */
   hasHistory?: boolean;
-  /** 会话配置选择器（收纳重构批——PM 裁定：内联 pill 式菜单+右簇「⚙ 会话配置」
-   *  常驻触发器，底栏两控件管全部会话配置）。两段=思考等级/审批策略（任务类型
-   *  段 owner 裁定整体移除——能力路由是内部机制不暴露 UI，服务端缺省 general
-   *  静默维持）；无「跟随默认」占位（owner 裁定只留具体选项，null=未显式设置
-   *  无选中态、组头显「默认」标签——不伪造全局默认回显）；点 pill 即改经
-   *  ChatPage PATCH settings 全字段替换。缺省隐藏（非会话态不显） */
+  /** 会话配置通道（四档快切批终稿——owner 裁定分工：审批策略走右簇四档快切
+   *  （对齐 Claude Code，见下）；思考等级等细设置留「⚙ 会话配置」气泡——气泡
+   *  审批段退役，不与四档快切重复）。approvalPolicy=生效值（B 档契约：显式值
+   *  优先否则全局默认 ask_when_needed 的 effective 回显，点选仍写显式值）；
+   *  两入口同走 onControlChange→PATCH settings 全字段替换（下一轮生效语义）。
+   *  缺省隐藏（非会话态不显） */
   sessionControls?: {
     thinkingLevel: string | null;
     approvalPolicy: string | null;
@@ -582,21 +586,23 @@ export function Composer(props: ComposerProps) {
             {/* 上下文容量圆环（参照 chat-context-usage-trigger：幽灵图标钮位、
                 悬停显面板） */}
             <UsageIndicator usage={props.usage ?? null} />
-            {/* 会话配置选择器（收纳重构批：右簇常驻触发器「⚙ 会话配置」——底栏
-                两控件管全部会话配置，对齐 zcode 密度）。菜单内联 pill 式两段
-                （思考等级/审批策略——owner 裁定废除 menuitem 纵列与「跟随默认」
-                占位）；点 pill 即改即存不关浮层（连续调两段）；running 期隐藏
-                （不介入在途轮） */}
-            {props.sessionControls && !props.running ? (
+            {/* 会话配置选择器（收纳重构批：右簇常驻触发器「⚙ 会话配置」，对齐
+                zcode 密度）。四档快切批终稿：菜单只留思考等级段（审批策略段
+                退役——审批走下方四档快切唯一面，气泡不与快切重复；owner 裁定
+                思考等级等细设置仍在气泡内）；点 pill 即改即存不关浮层（连续
+                调段）；running 期可见可改（变更走 PATCH settings 下一轮生效，
+                不打断在途轮——owner 裁定推翻旧「运行期隐藏」口径） */}
+            {props.sessionControls ? (
               <ComposerMenu
                 testid="composer-controls-menu"
                 ariaLabel="会话配置"
-                triggerTitle="会话配置（思考等级 / 审批策略）"
+                triggerTitle="会话配置（思考等级）"
                 items={buildControlItems(props.sessionControls)}
                 onSelect={(v) => {
                   const idx = v.indexOf(':');
                   if (idx <= 0) return;
-                  const field = v.slice(0, idx) as 'thinkingLevel' | 'approvalPolicy';
+                  // 气泡只承载思考等级段（审批策略走四档快切独立 onSelect）
+                  const field = v.slice(0, idx) as 'thinkingLevel';
                   const raw = v.slice(idx + 1);
                   props.sessionControls!.onControlChange({ [field]: raw });
                 }}
@@ -609,12 +615,43 @@ export function Composer(props: ComposerProps) {
                 }
               />
             ) : null}
+            {/* 审批策略四档快切（对齐 Claude Code 四档下拉——owner 裁定：右簇模型
+                选择旁独立控件；会话配置气泡审批段随之退役，快切=审批策略唯一 UI
+                面）。四档词表/草拟枚举集中 sessionSettings.APPROVAL_QUICK_TIERS
+                单点维护（2/3/4 档为草拟值，以 Backend 交付为准联调，定稿后单点改；
+                服务端拒绝未知值时 ChatPage onControlChange 错误 toast 透出、不
+                reload——本控件受控回显原值即天然回退，无乐观更新不炸 UI）。变更走
+                既有 onControlChange→PATCH settings 全字段替换（下一轮生效，不打断
+                在途轮） */}
+            {props.sessionControls ? (
+              <ComposerMenu
+                testid="composer-approval-menu"
+                ariaLabel="审批策略"
+                triggerTitle="审批策略（请求批准 / 接受编辑 / 替我批准 / 完全访问）"
+                align="right"
+                items={buildApprovalItems(props.sessionControls)}
+                onSelect={(v) => {
+                  props.sessionControls!.onControlChange({ approvalPolicy: v });
+                }}
+                trigger={
+                  <>
+                    {approvalTriggerIcon(props.sessionControls.approvalPolicy)}
+                    <span className="composer-menu-trigger-label">
+                      {approvalTriggerLabel(props.sessionControls.approvalPolicy)}
+                    </span>
+                    <Icon size={12}>{ICON_CHEVRON_DOWN}</Icon>
+                  </>
+                }
+              />
+            ) : null}
             {/* 模型快切富菜单（控件 zcode 化批：ComposerMenu 基座——菜单项=图标+
                 displayName+供应商次级说明+当前项勾选；触发器 pill=当前模型名+
                 chevron，置发送钮左侧对齐 zcode 底栏右簇）。首项=默认模型占位
                 （value ''，session.modelId null 时后端按 isDefault 锚路由——
-                占位语义保留）；running 期隐藏（快切不介入在途轮，同原 select 语义） */}
-            {props.modelSelector && !props.running ? (
+                占位语义保留）；running 期可见可改（快切只改 settings 下一轮
+                生效，不打断在途轮——owner 裁定推翻旧「快切不介入在途轮」口径，
+                与 steer 队列并存无冲突：队列管消息、控件改 settings） */}
+            {props.modelSelector ? (
               <ComposerMenu
                 testid="composer-model-menu"
                 ariaLabel="切换模型"
@@ -724,20 +761,72 @@ export function Composer(props: ComposerProps) {
   );
 }
 
-/** 会话配置菜单 items 组装（收纳重构批终稿）：两段内联 pill 式（思考等级/
- *  审批策略——任务类型段 owner 裁定移除）。无「跟随默认」占位（owner 裁定
- *  只留具体选项；null=未显式设置无选中态、组头 currentLabel 显「默认」——
- *  服务端运行时尚无全局默认解析回显链，不伪造选中态，A 档诚实显示）。值表
- *  复用 SessionSettingsPage 导出常量（同一受控词表，防双份漂移）。 */
-function buildControlItems(c: NonNullable<ComposerProps['sessionControls']>): ComposerMenuItem[] {
-  // B 档（3b2c85c）：sessionControls 读 ChatPage 传入的 effective* 生效值（显式值
-  // 优先否则全局默认 medium/ask_when_needed）——显式/默认都显具体值，组头「默认」
-  // 标签仅作 effective 缺失防御兜底（正常数据不可达）。审批存量别名归一：历史
-  // 显式值 if_needed ≡ ask_when_needed（同「按需确认」语义——存量会话正确高亮），
-  // 新写入统一 ask_when_needed 与后端定稿同域。
-  const normalizeApproval = (v: string | null) => (v === 'if_needed' ? 'ask_when_needed' : v);
-  const thinking = c.thinkingLevel;
+// ---- 审批策略四档快切（对齐 Claude Code——owner 裁定右簇独立控件，会话配置
+//      气泡审批段退役，快切=审批策略唯一 UI 面）----
+
+/** 四档 icon 键 → 现有 feIcons 集合映射（键源 APPROVAL_QUICK_TIERS[].icon）：
+ *  ICON_HAND 在集即用；缺档从现有集合挑近似（编辑=文件代码 / 批准=勾 / 完全
+ *  访问=终端）——禁新增图标依赖。 */
+const APPROVAL_TIER_ICONS: Record<string, ReactNode> = {
+  hand: <Icon size={14}>{ICON_HAND}</Icon>,
+  edit: <Icon size={14}>{ICON_FILE_CODE}</Icon>,
+  check: <Icon size={14}>{ICON_CHECK}</Icon>,
+  terminal: <Icon size={14}>{ICON_TERMINAL}</Icon>,
+};
+/** 未命中档位图标时的中性兜底（请求批准形态）。 */
+const APPROVAL_TIER_ICON_FALLBACK = <Icon size={14}>{ICON_HAND}</Icon>;
+
+/** 审批存量别名归一（原 buildControlItems 内联逻辑上提共用）：历史显式值
+ *  if_needed ≡ ask_when_needed（同「按需确认」语义——存量会话正确高亮），
+ *  新写入统一 ask_when_needed 与后端定稿同域。 */
+function normalizeApproval(v: string | null): string | null {
+  return v === 'if_needed' ? 'ask_when_needed' : v;
+}
+
+/** 四档快选菜单 items（对齐 Claude Code 四档形态：icon+label+desc+选中勾——
+ *  ComposerMenu 基座 menuitem 行）。词表/草拟枚举集中 sessionSettings
+ *  APPROVAL_QUICK_TIERS（Backend 定稿后单点改）；选中态按 normalizeApproval
+ *  归一后的 effective 值命中档位，四档外存量值（如 always_confirm）不选中
+ *  任何档（诚实显示，不伪造映射）。 */
+function buildApprovalItems(c: NonNullable<ComposerProps['sessionControls']>): ComposerMenuItem[] {
   const approval = normalizeApproval(c.approvalPolicy);
+  return APPROVAL_QUICK_TIERS.map((t) => ({
+    value: t.value,
+    title: t.label,
+    desc: t.desc,
+    icon: APPROVAL_TIER_ICONS[t.icon] ?? APPROVAL_TIER_ICON_FALLBACK,
+    selected: approval === t.value,
+  }));
+}
+
+/** 四档快切触发器回显文案：命中档位显档名；四档外存量值显存量标签（APPROVAL_
+ *  LABELS 兜底）/原值；未设置显「审批策略」中性占位。 */
+function approvalTriggerLabel(v: string | null): string {
+  const approval = normalizeApproval(v);
+  if (!approval) return '审批策略';
+  return (
+    APPROVAL_QUICK_TIERS.find((t) => t.value === approval)?.label ??
+    APPROVAL_LABELS[approval] ??
+    approval
+  );
+}
+
+/** 四档快切触发器图标：命中档位用档图标；未命中（四档外存量值/未设置）用
+ *  请求批准中性兜底。 */
+function approvalTriggerIcon(v: string | null): ReactNode {
+  const approval = normalizeApproval(v);
+  const tier = approval ? APPROVAL_QUICK_TIERS.find((t) => t.value === approval) : undefined;
+  return (tier && APPROVAL_TIER_ICONS[tier.icon]) ?? APPROVAL_TIER_ICON_FALLBACK;
+}
+
+/** 会话配置菜单 items 组装（四档快切批终稿）：气泡只留思考等级段（审批策略段
+ *  退役——审批走右簇四档快切唯一面，气泡不与快切重复；任务类型段更早已随
+ *  owner 裁定移除）。无「跟随默认」占位（owner 裁定只留具体选项；null=未显式
+ *  设置无选中态、组头 currentLabel 显「默认」——服务端运行时尚无全局默认解析
+ *  回显链，不伪造选中态，A 档诚实显示）。值表复用 sessionSettings 常量（同一
+ *  受控词表，防双份漂移）。 */
+function buildControlItems(c: NonNullable<ComposerProps['sessionControls']>): ComposerMenuItem[] {
+  const thinking = c.thinkingLevel;
   return [
     {
       value: '',
@@ -748,17 +837,6 @@ function buildControlItems(c: NonNullable<ComposerProps['sessionControls']>): Co
         value: `thinkingLevel:${v}`,
         label: THINKING_LABELS[v] ?? v,
         selected: thinking === v,
-      })),
-    },
-    {
-      value: '',
-      title: '',
-      group: '审批策略',
-      currentLabel: approval ? (APPROVAL_LABELS[approval] ?? approval) : '默认',
-      pills: APPROVAL_POLICIES.map((v) => ({
-        value: `approvalPolicy:${v}`,
-        label: APPROVAL_LABELS[v] ?? v,
-        selected: approval === v,
       })),
     },
   ];

@@ -517,11 +517,13 @@ function ChatInner(props: { sessionId: string }) {
     },
     [session, teamModels, client, props.sessionId, reloadSession],
   );
-  // ── 会话配置选择器（收纳重构批——PM 裁定：composer 两控件管全部会话配置）──
-  // 思考等级/审批策略两段切换 = PATCH settings 全字段替换（同模型快切保存语义：
-  // session.settings 现字段展开 + patch 字段替换；EMPTY_SETTINGS 兜底从未配置过
-  // 的会话）。任务类型段 owner 裁定移除不暴露 UI（taskType 前端零写入，服务端
-  // 缺省 general 静默维持）。保存后 reload 刷新。
+  // ── 会话配置保存链（四档快切批：思考等级（会话配置气泡）与审批策略（右簇
+  // 四档快切，对齐 Claude Code）两入口共用）── PATCH settings 全字段替换（同
+  // 模型快切保存语义：session.settings 现字段展开 + patch 字段替换；EMPTY_SETTINGS
+  // 兜底从未配置过的会话）。任务类型段 owner 裁定移除不暴露 UI（taskType 前端
+  // 零写入，服务端缺省 general 静默维持）。保存后 reload 刷新；失败 toast 透出
+  // 且不 reload——快切受控回显原值即天然回退（草拟枚举值服务端拒绝 400 的落点，
+  // 枚举定稿前 2/4 档落在该分支）。
   const onControlChange = useCallback(
     (patch: { thinkingLevel?: string | null; approvalPolicy?: string | null }) => {
       if (!session) return;
