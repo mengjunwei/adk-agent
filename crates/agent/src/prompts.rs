@@ -223,6 +223,7 @@ noun and what happened to it.";
 /// cwd 行**补回**（O-2 真机误判根治）：当初裁剪理由「多租户会话无固定 workspace」
 /// 已随 tool_workspace_root（dadfa8）落地失效——工作区根是文件/命令工具可见世界
 /// 的唯一锚点，不报则模型按对话语境猜根（终验场景 5 读 crates/** 误判实证）。
+/// item229 P2 起 cwd 行恒虚拟锚 `/workspace`（宿主真值零出面——C1 消）。
 /// shell 口径与 shell 工具执行分支一致（Windows powershell / Unix sh——模型据
 /// $SHELL 写特有语法会在 sh -c 下失败，硬编码不读 $SHELL）。
 pub async fn environment_layer() -> String {
@@ -243,7 +244,10 @@ pub async fn environment_layer() -> String {
     format_environment(
         os,
         shell,
-        crate::env_probe::workspace_root(),
+        // item229 P2 路径虚拟化（item178 C1 消）：恒虚拟锚常量串——宿主真值
+        // 不入提示词（锚稳定不击穿指令缓存前缀）；「files outside it are not
+        // accessible」语义在虚拟视角下恒真（每会话 worktree 即 /workspace）
+        Some(tools::path_anchor::WORKSPACE_ANCHOR),
         &crate::env_probe::manifest().await,
     )
 }
@@ -653,6 +657,22 @@ mod tests {
             "锚点缺席不得出现 Working directory 行"
         );
         assert!(without.contains("Operating System:"), "OS 行不受影响");
+    }
+
+    /// item229 P2 路径虚拟化（item178 C1 消）：environment 层 Working directory
+    /// 行恒虚拟锚 `/workspace`，宿主绝对根零出面。
+    #[tokio::test]
+    async fn environment_layer_emits_virtual_anchor_only() {
+        let env = super::environment_layer().await;
+        assert!(
+            env.contains("Working directory: /workspace"),
+            "environment 层应报虚拟锚：{env}"
+        );
+        // 宿主形态泄露哨兵：Windows 盘符路径形态（`X:\`）不得出现在 environment 层
+        assert!(
+            !env.contains(":\\"),
+            "environment 层不得出现宿主盘符路径形态: {env}"
+        );
     }
 
     #[tokio::test]

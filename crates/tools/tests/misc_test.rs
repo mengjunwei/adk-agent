@@ -221,6 +221,27 @@ async fn env_probe_reports_platform() {
     assert!(!s.to_lowercase().contains("secret"), "不透出敏感 env");
 }
 
+/// item229 P2 路径虚拟化（item178 C2 消）：cwd=虚拟锚、pid 宿主真值撤除。
+#[tokio::test]
+async fn env_probe_reports_anchor_and_drops_pid() {
+    let tool = env_probe_tool();
+    let ctx: Arc<dyn ToolContext> = Arc::new(CaptureCtx::new());
+    let out = tool
+        .execute(ctx, serde_json::json!({}))
+        .await
+        .unwrap_or(serde_json::json!({}));
+    let s = out.to_string();
+    assert!(
+        s.contains(tools::path_anchor::WORKSPACE_ANCHOR),
+        "cwd 应为虚拟锚形态: {s}"
+    );
+    assert!(!s.contains("pid"), "pid 宿主真值应撤除: {s}");
+    assert!(
+        !s.contains(&std::process::id().to_string()),
+        "宿主 pid 数值不得残留: {s}"
+    );
+}
+
 struct BigShell;
 #[async_trait::async_trait]
 impl ShellExecutor for BigShell {

@@ -810,3 +810,166 @@ fn shell_timeout_cap_backed_by_framework_tool_timeout() {
         "shell 硬上限单源锁"
     );
 }
+
+// ── P2 路径虚拟化回归锁（item178 C1/C3/C3b/C4/C6 逐通道消）──────────────────
+
+/// cwd 别名（P2·C3b 入口面）：`/workspace[/...]` → 会话 worktree 真根；
+/// confined/unconfined/gate 共用 resolve_in_roots 单点。
+#[tokio::test]
+async fn cwd_alias_maps_anchor_to_worktree() {
+    use tools::builtin::ShellExecutor as _;
+    let fx = fixture().await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    let sid_str = sid.to_string();
+    acquire(&fx.glue, &sid_str).await;
+
+    let exec = approval::sandbox::SandboxShellExecutor::with_workspace_root(
+        fx.glue.legacy_root().to_path_buf(),
+    )
+    .with_root_resolver(resolver(&fx.glue));
+
+    // ① 精确锚 → worktree 根
+    let wt = fx
+        .glue
+        .worktree_dir(&fx.project.to_string(), &sid.to_string());
+    let resolved = exec
+        .resolve_work_dir_for(Some("/workspace"), Some(&sid_str))
+        .unwrap_or_else(|e| panic!("锚根解析失败: {e:?}"));
+    assert_eq!(
+        resolved.canonicalize().unwrap_or_default(),
+        wt.canonicalize().unwrap_or_default()
+    );
+    // ② 锚+相对余段 → worktree 子目录
+    let sub = wt.join("sub");
+    std::fs::create_dir_all(&sub).unwrap_or_else(|e| panic!("mkdir: {e}"));
+    let resolved2 = exec
+        .resolve_work_dir_for(Some("/workspace/sub"), Some(&sid_str))
+        .unwrap_or_else(|e| panic!("锚子目录解析失败: {e:?}"));
+    assert_eq!(
+        resolved2.canonicalize().unwrap_or_default(),
+        sub.canonicalize().unwrap_or_default()
+    );
+    // ③ 别名边界：/workspacefoo 非别名 → 越界拒绝（快速失败）
+    assert!(
+        exec.resolve_work_dir_for(Some("/workspacefoo"), Some(&sid_str))
+            .is_err(),
+        "/workspacefoo 不得命中别名"
+    );
+    // ④ 锚别名真实执行（真 confined 面）：echo 经别名 cwd 成功
+    let out = exec
+        .exec_for(
+            Some(&sid_str),
+            "echo ALIAS_CWD_OK",
+            Some("/workspace"),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("别名 cwd 执行失败: {e:?}"));
+    assert!(
+        out.stdout.contains("ALIAS_CWD_OK"),
+        "回执: {:?}",
+        out.stdout
+    );
+    hook(&fx.glue).release(&sid_str);
+}
+
+/// 出口改写（P2·C3/C6）：shell 输出里的宿主真值（confined 子进程回显 cwd）在
+/// 返回前改写为锚形态——模型/回放 meta 只见 /workspace。
+#[tokio::test]
+async fn shell_output_host_paths_rewritten_to_anchor() {
+    use tools::builtin::ShellExecutor as _;
+    let fx = fixture().await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    let sid_str = sid.to_string();
+    acquire(&fx.glue, &sid_str).await;
+
+    let exec = approval::sandbox::SandboxShellExecutor::with_workspace_root(
+        fx.glue.legacy_root().to_path_buf(),
+    )
+    .with_root_resolver(resolver(&fx.glue));
+    // cmd 的 cd/pwd 回显当前目录（宿主真值来源）——平台分支回显
+    let probe = if cfg!(windows) { "cd" } else { "pwd" };
+    let out = exec
+        .exec_for(Some(&sid_str), probe, None, Duration::from_secs(10))
+        .await
+        .unwrap_or_else(|e| panic!("cwd 回显执行失败: {e:?}"));
+    let wt_host = fx
+        .glue
+        .worktree_dir(&fx.project.to_string(), &sid.to_string())
+        .to_string_lossy()
+        .to_string();
+    let roots_dbg = exec
+        .resolved_roots_for(Some(&sid_str))
+        .unwrap_or_else(|e| panic!("roots: {e:?}"));
+    assert!(
+        out.stdout.contains(tools::path_anchor::WORKSPACE_ANCHOR),
+        "回显应改写为锚形态: {:?}\nanchors={:?}\nhost={wt_host:?}",
+        out.stdout,
+        roots_dbg.path_anchors,
+    );
+    assert!(
+        !out.stdout.contains(&wt_host),
+        "宿主真值不得残留在输出: {:?}",
+        out.stdout
+    );
+    // cwd 越界错误原文去真值（C3b）：越界=worktree 的父目录；错误文本去宿主真值
+    let outside = fx
+        .glue
+        .worktree_dir(&fx.project.to_string(), &sid.to_string())
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new(""))
+        .to_string_lossy()
+        .to_string();
+    let err = match exec.resolve_work_dir_for(Some(&outside), Some(&sid_str)) {
+        Err(e) => e,
+        Ok(_) => panic!("越界 cwd 必须拒绝"),
+    };
+    let err_text = err.to_string();
+    assert!(
+        !err_text.contains(&wt_host),
+        "越界错误不得携带宿主真值: {err_text}"
+    );
+    hook(&fx.glue).release(&sid_str);
+}
+
+/// legacy 出口改写（P2·C6）：legacy 根真值在 shell 输出中改写为 /legacy。
+#[tokio::test]
+async fn legacy_paths_rewritten_to_legacy_anchor() {
+    use tools::builtin::ShellExecutor as _;
+    let fx = fixture().await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    let sid_str = sid.to_string();
+    acquire(&fx.glue, &sid_str).await;
+
+    // legacy 根下预置一个文件，模型面 cat 回显（宿主真值注入路径→出口改写）
+    let legacy_file = fx.glue.legacy_root().join("p2-legacy-probe.txt");
+    std::fs::write(&legacy_file, "LEGACY_PROBE_OK").unwrap_or_else(|e| panic!("write: {e}"));
+    let cat = if cfg!(windows) {
+        format!("type \"{}\"", legacy_file.display())
+    } else {
+        format!("cat '{}'", legacy_file.display())
+    };
+    let exec = approval::sandbox::SandboxShellExecutor::with_workspace_root(
+        fx.glue.legacy_root().to_path_buf(),
+    )
+    .with_root_resolver(resolver(&fx.glue));
+    let out = exec
+        .exec_for(Some(&sid_str), &cat, None, Duration::from_secs(10))
+        .await
+        .unwrap_or_else(|e| panic!("legacy cat 失败: {e:?}"));
+    assert!(
+        out.stdout.contains("LEGACY_PROBE_OK"),
+        "内容可达（legacy 只读授权面）: {:?}",
+        out.stdout
+    );
+    let legacy_host = legacy_file.to_string_lossy().to_string();
+    assert!(
+        !out.stdout.contains(&legacy_host),
+        "legacy 宿主真值不得残留: {:?}",
+        out.stdout
+    );
+    hook(&fx.glue).release(&sid_str);
+}

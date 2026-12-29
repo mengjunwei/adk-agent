@@ -27,6 +27,10 @@ pub struct SessionRootSet {
     /// （每 exec 重写传播，Windows 无 identical-skip），整仓授权会把每次
     /// shell 执行拖进秒级到分钟级。None = 回落 `read_only` 整集合（既有语义）。
     pub read_grant_roots: Option<Vec<PathBuf>>,
+    /// 出口改写锚表（item229 P2·路径虚拟化）：`(宿主根, 锚)` 对——工具出口
+    /// （shell 输出/错误等）把宿主真值改写为锚形态（worktree→`/workspace`、
+    /// legacy→`/legacy`）。None = 无改写（回落固定根的测试/未解析形态）。
+    pub anchor_table: Option<crate::path_anchor::AnchorTable>,
 }
 
 /// 会话工作区根解析器（同步、每调用解析）。
