@@ -796,8 +796,9 @@ pub(crate) async fn build_domain_services(
     capabilities.push("attachments".into());
     #[cfg(feature = "audit")]
     capabilities.push("audit".into());
+    // 审批域能力位 + 完全访问档支持位（四档审批扩展，消费者=前端红色高危标识）
     #[cfg(feature = "approval")]
-    capabilities.push("approval".into());
+    capabilities.extend(approval_capabilities().iter().map(|cap| (*cap).to_string()));
     #[cfg(feature = "sandbox")]
     capabilities.push("sandbox".into());
     // board 域能力位（协议 v3）：板工具面在即上报（实时分派是增强——goal 未
@@ -2788,6 +2789,35 @@ fn resolve_allowed_origins() -> Vec<String> {
 // 组合视图；shell 类工具经审批过滤视图包装
 // ---------------------------------------------------------------------------
 
+/// 审批域能力位（四档审批扩展）：approval 域装配即上报域开关 + 完全访问档支持位
+/// （`approvalPolicy=full_access` 档全域自动放行 + shell 沙箱卸除直执，高危）——
+/// 消费者=前端红色高危标识与档位选择面（health capabilities 字符串数组面，
+/// 纯 REST 域无 SSE 新变体不 bump 协议版本）。单一出口供装配清单与单测共读。
+#[cfg(feature = "approval")]
+fn approval_capabilities() -> &'static [&'static str] {
+    &["approval", wire::CAPABILITY_APPROVAL_FULL_ACCESS]
+}
+
+#[cfg(all(test, feature = "approval"))]
+mod approval_capabilities_tests {
+    use super::approval_capabilities;
+
+    #[test]
+    fn approval_capability_reports_full_access_tier_support() {
+        // 完全访问档能力位面锁：域开关在 + full_access 支持位在（前端红色标识消费面）；
+        // 顺序不承载语义，值集锁死
+        assert_eq!(
+            approval_capabilities(),
+            ["approval", "approval_full_access"],
+            "审批域能力位必须含完全访问档支持位"
+        );
+        assert_eq!(
+            wire::CAPABILITY_APPROVAL_FULL_ACCESS,
+            "approval_full_access"
+        );
+    }
+}
+
 /// 工具工作区根（审查 I-2 登记）：V1 桌面单用户形态，全部会话的工具共享同一临时
 /// 目录 root——B/S 多用户部署下这是已知的跨用户共享面。分域 root 须按会话/属主隔离
 /// 工作目录，而工具执行层当前无会话上下文，需要 AgentDeps → 工具层的会话贯通改造
@@ -2851,9 +2881,12 @@ fn build_builtin_toolset(
         // usage 种子键（get_context_remaining measured 口径）——agent window.rs 单一事实源
         usage_seed_key: agent::USAGE_SEED_KEY,
         // 沙箱 shell 执行器绑定同一工具工作区根：cwd=None 落工作区根，显式 cwd 必须
-        // canonicalize 后在该根内（或声明允许根内），否则执行前 InvalidInput 拒绝
+        // canonicalize 后在该根内（或声明允许根内），否则执行前 InvalidInput 拒绝。
+        // 完全访问档执行面判定门（四档审批扩展）：同审批门实例逐调用现读会话档位——
+        // full_access 沙箱卸除直执（保留 cwd 允许根校验），其余档恒沙箱（fail-safe）
         shell: Some(Arc::new(
-            approval::sandbox::SandboxShellExecutor::with_workspace_root(workspace_root),
+            approval::sandbox::SandboxShellExecutor::with_workspace_root(workspace_root)
+                .with_full_access_gate(gate.clone()),
         )),
         web_fetch,
         approvals: Some(approvals),
@@ -3113,7 +3146,8 @@ async fn audit_tool_verdict(
     kind: adk_core::audit_log::AuditRecordKind,
     action: &str,
     decision: adk_core::audit_log::AuditDecision,
-    policy_ref: &'static str,
+    // 四档审批扩展起为动态串（policy:{档}——auto_approve 产出与旧字面量逐字节一致）
+    policy_ref: &str,
     tool: &str,
     command: &str,
     reason: Option<&str>,
@@ -3273,19 +3307,22 @@ impl adk_core::Tool for ApprovalShellTool {
                 )))
             }
             Ok(approval::Verdict::Ask) => {
-                // 审批策略消费（W-NEW-12 批 B 档运行时链）：auto_approve 仅对未被规则
-                // 拦截的 Ask 免审批直放（sandbox gate 仍生效，审计 shell.auto_approved）；
+                // 审批策略消费（W-NEW-12 批 B 档运行时链 + 四档审批扩展）：全域自动放行档
+                // （auto_approve / full_access，谓词单一源 wire::dto::policy_auto_all）仅对
+                // 未被规则拦截的 Ask 免审批直放；auto_approve 沙箱保留（执行仍走沙箱执行器），
+                // full_access 执行面沙箱卸除（SandboxShellExecutor 直执面承接，非本包装）。
+                // 审计照落 shell.auto_approved（policy_ref=policy:{档}）——审批旁路≠审计旁路；
                 // always_confirm：显式 Allow 规则在裁决层已降级 Ask 到此，此处再压制
                 // standing 短路——每次都要确认挂审批卡，唯显式 Deny 仍在上游拒绝；
-                // 缺省 ask_when_needed = 现行为不变（standing 命中直放，其余挂卡）。
-                if policy == "auto_approve" {
+                // 缺省 ask_when_needed / accept_edits = 现行为不变（standing 命中直放，其余挂卡）。
+                if wire::dto::policy_auto_all(&policy) {
                     audit_tool_verdict(
                         ctx.as_ref(),
                         audit_trail.clone(),
                         adk_core::audit_log::AuditRecordKind::ToolCall,
                         "shell.auto_approved",
                         adk_core::audit_log::AuditDecision::Allowed,
-                        "policy:auto_approve",
+                        &format!("policy:{policy}"),
                         self.inner.name(),
                         &cmd,
                         None,
@@ -3563,16 +3600,18 @@ impl adk_core::Tool for ApprovalUrlTool {
                 ))
             }
             Ok(approval::Verdict::Ask) => {
-                // 会话审批策略同 shell 口径接入 URL 工具（①-D5）：auto_approve 免卡直放；
-                // always_confirm 压制 standing（显式 Allow 规则已在裁决层降级 Ask）；缺省不变。
-                if policy == "auto_approve" {
+                // 会话审批策略同 shell 口径接入 URL 工具（①-D5 + 四档审批扩展）：全域自动
+                // 放行档（auto_approve / full_access，谓词单一源 wire::dto）免卡直放，审计
+                // {label}.auto_approved / policy_ref=policy:{档}；always_confirm 压制 standing
+                // （显式 Allow 规则已在裁决层降级 Ask）；ask_when_needed / accept_edits 不变。
+                if wire::dto::policy_auto_all(&policy) {
                     audit_tool_verdict(
                         ctx.as_ref(),
                         audit_trail.clone(),
                         adk_core::audit_log::AuditRecordKind::ToolCall,
                         &format!("{}.auto_approved", self.label),
                         adk_core::audit_log::AuditDecision::Allowed,
-                        "policy:auto_approve",
+                        &format!("policy:{policy}"),
                         self.inner.name(),
                         &url,
                         None,
@@ -3822,16 +3861,18 @@ impl adk_core::Tool for ApprovalActionTool {
                 ))
             }
             Ok(approval::Verdict::Ask) => {
-                // 会话审批策略同 shell 口径接入 browser 动作工具（①-D5）：auto_approve 免卡
-                // 直放；always_confirm 压制 standing（显式 Allow 规则已在裁决层降级 Ask）。
-                if policy == "auto_approve" {
+                // 会话审批策略同 shell 口径接入 browser 动作工具（①-D5 + 四档审批扩展）：
+                // 全域自动放行档（auto_approve / full_access，谓词单一源 wire::dto）免卡
+                // 直放，审计 {label}.auto_approved / policy_ref=policy:{档}；always_confirm
+                // 压制 standing（显式 Allow 规则已在裁决层降级 Ask）；其余档不变。
+                if wire::dto::policy_auto_all(&policy) {
                     audit_tool_verdict(
                         ctx.as_ref(),
                         audit_trail.clone(),
                         adk_core::audit_log::AuditRecordKind::ToolCall,
                         &format!("{}.auto_approved", self.label),
                         adk_core::audit_log::AuditDecision::Allowed,
-                        "policy:auto_approve",
+                        &format!("policy:{policy}"),
                         self.inner.name(),
                         &subject,
                         None,
@@ -7043,6 +7084,42 @@ mod tests {
             "browser 动作 auto_approve 直放"
         );
         assert!(ctx_act.held_confirmation().is_none());
+
+        // 四档审批扩展：full_access（完全访问⚡）同全域直放面——URL 与动作无 standing
+        // 也免卡直放，审计 policy_ref=policy:full_access（此处断行为面；审计面由
+        // gating_tests 四档矩阵覆盖）
+        set_session_policy(&db, session, "full_access").await;
+        let ctx_full = AskCtx::new(tenant, session, "call-url-full");
+        let out = url_tool
+            .execute(
+                ctx_full.clone(),
+                serde_json::json!({ "url": "https://example.com/approval-four-tier-other" }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("url full_access 应 Ok: {e}"));
+        assert_eq!(
+            out.get("stdout").and_then(|v| v.as_str()),
+            Some("STUB_STDOUT"),
+            "full_access 下 web_fetch 直放"
+        );
+        assert!(
+            ctx_full.held_confirmation().is_none(),
+            "full_access 下 web_fetch 不挂卡"
+        );
+        let ctx_act_full = AskCtx::new(tenant, session, "call-act-full");
+        let out = act_tool
+            .execute(
+                ctx_act_full.clone(),
+                serde_json::json!({ "selector": "#btn-d5" }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("browser 动作 full_access 应 Ok: {e}"));
+        assert_eq!(
+            out.get("stdout").and_then(|v| v.as_str()),
+            Some("STUB_STDOUT"),
+            "browser 动作 full_access 直放"
+        );
+        assert!(ctx_act_full.held_confirmation().is_none());
     }
 
     #[tokio::test]

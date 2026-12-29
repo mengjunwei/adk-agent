@@ -863,10 +863,16 @@ impl ApprovalGateImpl {
 
     /// [`Self::adjudicate_for`] 的显式策略入口（包装器已读 `policy` 时传入避免重复查库）。
     ///
-    /// 契约口径（always_confirm 安全口径）：
-    /// - 显式 `Deny`（shell_rules / approval_rules）恒拒，任何策略不覆盖；
+    /// 契约口径（always_confirm 安全口径 + 四档审批扩展）：
+    /// - 显式 `Deny`（shell_rules / approval_rules）恒拒，任何策略不覆盖——含新增
+    ///   `accept_edits` / `full_access` 档（安全优先：档位只放宽未命中规则的默认动作，
+    ///   绝不改写显式规则）；
     /// - `always_confirm` 压制显式 Allow 规则（shell_rules Allow / approval_rules 指纹 Allow），
     ///   降级为 `Verdict::Ask` 由调用方走人工审批卡（standing 压制在 Ask 臂完成）；
+    /// - `accept_edits` / `full_access` 在裁决层**零特判**（与 auto_approve 同形）：
+    ///   Ask 由调用方包装层按档位谓词（`wire::dto::policy_auto_all` /
+    ///   `policy_auto_file_writes`）自动放行；full_access 的 shell 沙箱卸除在执行层
+    ///   `SandboxShellExecutor::exec_for` 承接，本层照常给出三层裁决结果；
     /// - 非 `always_confirm` 与沙箱白名单（`can_sandbox`）保持 `adjudicate_scoped` 原语义。
     pub async fn adjudicate_for_with_policy(
         &self,

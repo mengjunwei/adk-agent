@@ -50,7 +50,39 @@ pub const DEFAULT_THINKING_LEVEL: &str = "medium";
 pub const DEFAULT_APPROVAL_POLICY: &str = "ask_when_needed";
 
 /// approvalPolicy 枚举白名单（写侧校验与运行时/回显读侧共用）。
-pub const APPROVAL_POLICY_VALUES: [&str; 3] = ["auto_approve", "ask_when_needed", "always_confirm"];
+///
+/// 四档审批策略（Composer 对齐 Claude Code 权限模式）+ 一个遗留档，全部合法存量值：
+///
+/// | Composer 档 | 枚举值 | 语义 | Claude Code 对应 |
+/// |---|---|---|---|
+/// | 请求批准✋ | `ask_when_needed`（默认） | 显式 Allow 规则/standing 直放、显式 Deny 恒拒，其余挂确认卡 | default |
+/// | 接受编辑📝 | `accept_edits` | 文件写域（`write_file`/`edit_file`）自动放行（审计照落 `{label}.auto_approved`）；Shell/Subagent/MCP/URL/动作域照 `ask_when_needed`（显式 Allow/Deny 规则仍生效） | acceptEdits |
+/// | 替我批准👤 | `auto_approve` | 全域自动放行 + **沙箱保留**（shell 仍经沙箱执行器全程受限执行）；显式 Deny 恒拒 | （无精确对应；介于 acceptEdits 与 bypassPermissions 之间） |
+/// | 完全访问⚡ | `full_access` | 全域自动放行 + **沙箱卸除**（shell 不经沙箱 enforcer 直执，见下安全语义）；显式 Deny 恒拒；capability 显式上报（前端红色高危标识） | bypassPermissions |
+/// | （遗留档） | `always_confirm` | 每次必挂卡（压制显式 Allow 规则与 standing，唯 Deny 恒拒）——存量合法值保留，不映射 Composer 四档 | （无对应） |
+///
+/// 全档通用安全不变量（安全优先，任何档位不改写显式规则）：
+/// - **显式 Deny 规则恒拒**（shell_rules action=deny 与命名空间 Deny）——含 `full_access`
+///   在内的所有档位一律尊重，档位只放宽「未命中规则时的默认动作」，绝不覆盖显式拒绝；
+/// - **审批旁路 ≠ 审计旁路**：所有档位的自动放行都落 `{label}.auto_approved` 审计行
+///   （`policy_ref=policy:{档}`），`full_access` 不例外；
+/// - **cwd 允许根校验恒在**：`full_access` 直执面同样先解析 cwd 于允许根集合内，
+///   越界一律执行前拒绝（防路径逃逸误操作跨工作区）。
+///
+/// `full_access` 沙箱卸除的安全语义（高危档）：shell 子进程不再经沙箱 enforcer
+/// （Windows restricted-token/Low 完整性/Job 收束、Unix Seatbelt/bubblewrap），
+/// 以服务进程常规权限直执并继承完整环境。安全理由：沙箱 enforcer 的约束上限本就是
+/// 服务进程自身权限（受限令牌不会高于父进程）——卸除不产生特权提升，只移除误操作
+/// 拦截面与环境白名单摩擦；补偿控制 = 用户显式选择（UI 红色标识 + capability
+/// `approval_full_access` 上报）+ 显式 Deny 恒拒 + cwd 允许根 + 全量审计。该档
+/// 语义对齐 Claude Code `bypassPermissions`（Skip all permission prompts）。
+pub const APPROVAL_POLICY_VALUES: [&str; 5] = [
+    "auto_approve",
+    "ask_when_needed",
+    "always_confirm",
+    "accept_edits",
+    "full_access",
+];
 
 /// thinkingLevel 枚举白名单（写侧枚举校验与运行时/回显读侧共用）。
 pub const THINKING_LEVEL_VALUES: [&str; 5] = ["default", "off", "low", "medium", "high"];
@@ -61,6 +93,20 @@ pub fn is_valid_approval_policy(s: &str) -> bool {
 
 pub fn is_valid_thinking_level(s: &str) -> bool {
     THINKING_LEVEL_VALUES.contains(&s)
+}
+
+/// 该档位是否对「未被显式规则拦截的 Ask」**全域**自动放行（替我批准 / 完全访问）。
+/// 档位分流单一源：MCP/子代理/文件写门控包装与 shell/URL/动作包装共读此谓词，
+/// 防回显与执行分裂。
+pub fn policy_auto_all(policy: &str) -> bool {
+    matches!(policy, "auto_approve" | "full_access")
+}
+
+/// 该档位是否对**文件写域**（`write_file`/`edit_file`，GatingDomain::FileWrite）
+/// 自动放行：接受编辑档仅放开文件写域；替我批准/完全访问全域放开（含文件写）；
+/// 其余档位不放开。消费点 `tools::gating::GatedTool`（域感知分流）。
+pub fn policy_auto_file_writes(policy: &str) -> bool {
+    matches!(policy, "auto_approve" | "full_access" | "accept_edits")
 }
 
 /// 会话审批策略唯一解析入口（运行时 `session_approval_policy` 与 DTO

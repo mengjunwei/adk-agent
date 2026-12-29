@@ -8095,6 +8095,7 @@ dependencies = [
  "ts-rs",
  "util",
  "uuid",
+ "wire",
 ]
 
 [[package]]

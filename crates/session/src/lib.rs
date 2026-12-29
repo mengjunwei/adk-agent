@@ -582,7 +582,7 @@ fn merge_settings(
         Some(serde_json::Value::String(s)) => {
             if !wire::dto::is_valid_approval_policy(s) {
                 return Err(AppError::Invalid(format!(
-                    "非法 approvalPolicy：{s}（允许 auto_approve / ask_when_needed / always_confirm，或 null 恢复默认）"
+                    "非法 approvalPolicy：{s}（允许 auto_approve / ask_when_needed / always_confirm / accept_edits / full_access，或 null 恢复默认）"
                 )));
             }
             Some(serde_json::Value::String(s.clone()))
@@ -696,6 +696,21 @@ mod policy_settings_tests {
             other,
             json!({"taskType":"simple","approvalPolicy":"auto_approve"})
         );
+    }
+
+    #[test]
+    fn approval_policy_all_five_tiers_accepted_on_write() {
+        // 四档审批扩展：新增 accept_edits / full_access 写侧与既有三值同面通过
+        //（白名单唯一源 wire::dto::APPROVAL_POLICY_VALUES——此处逐值落库锁面）
+        for good in wire::dto::APPROVAL_POLICY_VALUES {
+            let m = merge_settings(None, &json!({ "approvalPolicy": good }))
+                .unwrap_or_else(|e| panic!("合法 approvalPolicy {good} 被拒: {e}"));
+            assert_eq!(
+                m,
+                json!({ "approvalPolicy": good }),
+                "{good} 应原样落 camelCase 规范键"
+            );
+        }
     }
 
     #[test]
