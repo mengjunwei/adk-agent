@@ -628,10 +628,21 @@ impl tools::SessionRootResolver for WorkspaceGlue {
             return None; // 未建/已淘汰（空窗回落固定根，不伪造可写根）
         }
         let main = self.project_dir(&pid.to_string());
+        // 授权面收窄（item229 D1 修复）：受限令牌 ACL grant 每 exec 写继承 ACE 且
+        // 传播代价 ∝ 子树规模（SetNamedSecurityInfoW 无 identical-skip，实测大树
+        // 30s+ / exec）——只读授权只下放到**消费子树**：主仓 `.git`（worktree git
+        // 读对象仓/refs 的唯一需要）与 legacy `.tool-results`（旧回执补读通道）；
+        // cwd 校验面仍是整仓集合（resolve_in_roots 可 cd 进主仓/legacy——子树外
+        // 文件读=受限令牌 access denied 快速失败，非楔死）。
+        let read_grants = [main.join(".git"), self.legacy_root.join(".tool-results")]
+            .into_iter()
+            .filter(|p| p.exists())
+            .collect::<Vec<_>>();
         Some(tools::SessionRootSet {
             workspace: wt.clone(),
             writable: vec![wt],
             read_only: vec![main, self.legacy_root.clone()],
+            read_grant_roots: Some(read_grants),
         })
     }
 }

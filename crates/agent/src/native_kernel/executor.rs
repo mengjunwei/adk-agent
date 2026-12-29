@@ -670,7 +670,10 @@ impl NativeExecutor {
                 return Ok(Arc::clone(&entry.agent));
             }
         }
-        // instruction / max_iterations=8 / tool_timeout=60s 与 `service.rs:961-971` 一致（锚定防漂移）。
+        // instruction / max_iterations=8 与 legacy service 同口径（锚定防漂移）；
+        // tool_timeout 背板（item229 D2 修复）：必须 ≥ shell 硬上限（600s 单源
+        // `SHELL_TIMEOUT_MAX_SECS`）——60s 旧背板会无视调用方 timeout_sec 在上限内
+        // 的取值（工具在背板处被提前杀死）。
         let instruction =
             crate::prompts::assemble_base_instruction(self.deps.subagent.get().is_some());
         // 反思注入插件（`[retry_reflect]` 域）：kill switch 关闭态构造 None（不注册）；
@@ -685,7 +688,7 @@ impl NativeExecutor {
             model: spec.model.clone(),
             tools: toolset,
             max_iterations: 8,
-            tool_timeout: Duration::from_secs(60),
+            tool_timeout: Duration::from_secs(tools::builtin::shell::SHELL_TIMEOUT_MAX_SECS),
             intra: Some(crate::compaction::build_intra(10, 3)),
             events_compaction: None,
             context_compaction: None,

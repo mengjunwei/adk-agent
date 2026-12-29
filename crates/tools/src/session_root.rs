@@ -18,9 +18,15 @@ pub struct SessionRootSet {
     pub workspace: PathBuf,
     /// 可写根集合（首位为 workspace；worktree 基座下与 workspace 同集）。
     pub writable: Vec<PathBuf>,
-    /// 只读根集合（已剔除落在可写根内的冗余条目；项目主仓 .git objects 与
-    /// legacy 根——旧回执/旧产物经只读通道可达）。
+    /// 只读根集合（已剔除落在可写根内的冗余条目；项目主仓与 legacy 根）——
+    /// **cwd 校验面**（resolve_in_roots 允许进入的范围）。
     pub read_only: Vec<PathBuf>,
+    /// 沙箱授权面收窄（item229 D1 修复）：只读授权（ACL grant）仅下放到消费
+    /// 子树（主仓 `.git` 对象仓 + legacy `.tool-results` 回执仓）——受限令牌的
+    /// 只读授权经 SetNamedSecurityInfoW 写继承 ACE，代价 ∝ 授权子树规模
+    /// （每 exec 重写传播，Windows 无 identical-skip），整仓授权会把每次
+    /// shell 执行拖进秒级到分钟级。None = 回落 `read_only` 整集合（既有语义）。
+    pub read_grant_roots: Option<Vec<PathBuf>>,
 }
 
 /// 会话工作区根解析器（同步、每调用解析）。
