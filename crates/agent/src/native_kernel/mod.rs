@@ -76,17 +76,20 @@ pub struct NativeKernelConfig {
     pub queue: String,
     /// 租约 TTL（F2 item234 四轮复验定点：**30s→300s**）。
     ///
-    /// goal DurableWorker 的 claim 循环**无周期租约续期**：租约仅在 claim 时写一次
-    /// （此后无心跳任务），attempt 执行超过 lease_ttl 即被 run store 判过期、由同一
-    /// worker 循环以 epoch+1 重 claim（单机「另一 worker」=claim 循环自身，QA r4
-    /// 实证 epoch 2→6、server.log lease lost/another worker 30s 周期）→ 旧 attempt
-    /// 以 LeaseLost 中止、执行结果丢弃 → 恢复重入重跑 → wrapper 再停靠（30s 重挂
-    /// 循环）→ max_attempts 烧尽（run_interrupted「连续崩溃：恢复重试已烧尽」）。
-    /// 审批恢复轮含 glm 模型轮（常见 >30s），30s TTL 必然打断——TTL 必须 ≥ 最长
-    /// 恢复轮（glm 模型轮数分钟级，取 300s=run_timeout/2）。代价：真 crash 后同
-    /// 队列接管等待=TTL（单机部署无多节点接管面，可接受）；Waiting 停靠行不受
-    /// TTL 影响（claim_candidate 的 waiting 分支仅 not_before 到期命中，停靠无
-    /// not_before 永不重claim）。
+    /// 机制叙述（与框架代码一致，adk-server background/worker.rs:1086-1090
+    /// execute 的 select 并发心跳任务 + :1283-1291 heartbeat 循环 sleep ttl/3 调
+    /// runs.heartbeat + adk-session run_store.rs:184 续租 UPDATE——续租路径显式
+    /// 存在）：心跳周期 = ttl/3。**TTL 30s/节奏 10s 对审批恢复轮容忍不足**：
+    /// 恢复轮含 glm 分钟级模型调用与 SQLite 写竞争（心跳 UPDATE 的 busy 重试，
+    /// worker.rs:1308「heartbeat failed; retrying」），任一 ≥TTL 的心跳空窗即令
+    /// RUNNING 行租约过期、被 claim 循环以 epoch+1 重 claim（单机下「另一
+    /// worker」=claim 循环自身下一迭代，QA r4 实证 epoch 2→6、lease lost 30s
+    /// 周期）→ 旧 attempt 以 LeaseLost 中止、执行进度丢弃 → 恢复重入重跑 →
+    /// wrapper 再停靠（同 callId 重挂新卡循环）→ max_attempts 烧尽。TTL 300s
+    /// 把容忍窗放宽到分钟级恢复轮（心跳节奏随 ttl/3 自动放宽至 ~100s）。代价：
+    /// 真 crash 后同队列接管等待=TTL（单机部署无多节点接管面，可接受）；
+    /// Waiting 停靠行不受 TTL 影响（claim_candidate 的 waiting 分支仅
+    /// not_before 到期命中，停靠无 not_before 永不重claim）。
     pub lease_ttl: Duration,
     /// 空闲轮询间隔。
     pub poll_interval: Duration,
