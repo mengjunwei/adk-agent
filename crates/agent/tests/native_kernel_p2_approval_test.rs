@@ -1699,3 +1699,198 @@ fn fingerprint_api_is_the_decision_key_not_call_id() {
     );
     let _ = ToolApproval::approve();
 }
+
+// ---------------------------------------------------------------------------
+// ⑥ 四档门控 wrapper 级停靠恢复（QA item226 F2 复现锁定）：工具内
+// `hold_or_take_decision` 停靠（GatedTool/FileWrite 域——write_file/ApprovalShellTool
+// 同形，框架面 requires_confirmation=false，缺省 ask_when_needed 档）→ 生产 approve
+// 现行序（`decide_native`→apply 内 wake 先于窄决定后写）→ 恢复 attempt 的 wrapper
+// 窄取空 → 再停靠 + 框架 action ledger held-key begun-no-outcome 残留（后续 resume
+// 重派被确定性防重护栏 outcome_unknown 拒绝）→ 批准后永不真执行。
+// ---------------------------------------------------------------------------
+
+/// held-key（`…/held/{call_id}/{digest}`）action ledger 行（防重护栏判定的事实源）。
+async fn held_ledger_rows(fx: &ClusterFixture) -> Vec<(String, Option<String>)> {
+    let stores = fx.stores().await;
+    let pool = stores
+        .steer
+        .sqlite_pool()
+        .unwrap_or_else(|| panic!("native stores 必须持 sqlite pool"));
+    sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT idempotency_key, outcome FROM adk_action_ledger \
+         WHERE idempotency_key LIKE '%/held/%'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|e| panic!("ledger 查询失败: {e}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_wrapper_hold_resume_executes_approved_tool_exactly_once() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate_cell: std::sync::OnceLock<Arc<approval::ApprovalGateImpl>> =
+        std::sync::OnceLock::new();
+    let calls_for_registry = Arc::clone(&calls);
+    let fx = ClusterFixture::with_toolset_fn(|db| {
+        let gate = Arc::new(approval::ApprovalGateImpl::new(db.clone()));
+        let inner = Arc::new(CountedApprovalTool {
+            name: "gen_file".into(),
+            // 框架面不确认：停靠全在门控 wrapper（inline 确认形态——governed
+            // take_approval 不参与，窄表 take_decision 是唯一决定消费面）
+            require_confirm: false,
+            calls: calls_for_registry,
+        });
+        let _ = gate_cell.set(Arc::clone(&gate));
+        build_registry(vec![Arc::new(tools::gating::GatedTool::new(
+            inner,
+            gate as Arc<dyn tools::gating::PolicyGate>,
+            tools::gating::GatingDomain::FileWrite,
+        )) as Arc<dyn adk_core::Tool>])
+    })
+    .await;
+    let gate = gate_cell
+        .get()
+        .cloned()
+        .unwrap_or_else(|| panic!("夹具门未装配"));
+    let (tenant, _team, owner) = fx.add_tenant().await;
+    let session = fx.session(tenant, owner).await;
+
+    // 单一 cfg 实例：simple_cfg 每次生成随机队列名——spawn/control 必须同队列
+    let cfg = simple_cfg();
+    let stores_a = fx.stores().await;
+    // 原生收件箱服务接线（生产 serve 同款）：wrapper submit_inbox 走宽视图 +
+    // decide_native/apply 的 run wake 依赖它——缺席则窄面单轨，F2 序不成立
+    let _ = gate.init_approval_service(Some(Arc::clone(&stores_a.inner_runs) as Arc<_>));
+    let node_a = fx.spawn_node_full(
+        &cfg,
+        stores_a.clone(),
+        Arc::new(MapModelProvider::with_default(Arc::new(ScriptedLlm::new(
+            "p2-wrapper-approve",
+            vec![
+                ScriptedResponse::function_call("gen_file", serde_json::json!({"path": "x.txt"})),
+                ScriptedResponse::text("approved-and-done"),
+            ],
+        )))),
+        true,
+        None,
+        Some(Arc::clone(&gate) as Arc<dyn tools::ApprovalStore>),
+    );
+    let stores_b = fx.stores().await;
+    let control_b = fx.node_control_full(
+        &cfg,
+        stores_b.clone(),
+        Some(Arc::clone(&gate) as Arc<dyn tools::ApprovalStore>),
+    );
+    let mut bus_b = control_b
+        .subscribe_session(session)
+        .await
+        .unwrap_or_else(|e| panic!("sub: {e}"));
+
+    let input = run_input("biz-p2-wrapper-approve", "写文件");
+    let sub = control_b
+        .submit(
+            tenant,
+            team_of(&fx, tenant, owner).await,
+            owner,
+            session,
+            &input,
+            OnConflict::Reject,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("submit: {e}"));
+
+    // ── 停靠：wrapper hold → Held 帧 + 窄表卡片 ──
+    let events = next_terminal(&mut bus_b).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, wire::SseEvent::RunInterrupted { .. })),
+        "wrapper 停靠必须发 Held 帧：{events:?}"
+    );
+    let cards = open_narrow_rows(&fx, session).await;
+    assert_eq!(cards.len(), 1, "窄表未决卡片恰 1 条：{cards:?}");
+    let call_id = cards[0].function_call_id.clone();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "恢复前内层 0 执行");
+
+    // ── 生产 approve 序（run.rs native 分流的完整镜像）：approve_by_call 主路径，
+    //    Ok(false)（native 审批面缺席形态）→ 窄表未决复核 → 控制面 SQL 决定回填
+    //    （窄→SQL→wake 同序——F2 修复后的回落面；现行代码该序为 decide_native
+    //    wake-first+窄后写，红态锁定）。──
+    let mut applied = control_b
+        .approve_by_call(
+            tenant,
+            owner,
+            session,
+            &call_id,
+            &tools::ApprovalDecision::Approve { answer: None },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("approve_by_call: {e}"));
+    if !applied {
+        let hit = tools::ApprovalStore::decide_by_call(
+            gate.as_ref(),
+            &call_id,
+            tools::ApprovalDecision::Approve { answer: None },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("窄回填: {e}"));
+        assert!(
+            hit,
+            "窄表未决复核必须命中（run.rs narrow_undecided_exists 同判据）"
+        );
+        applied = control_b
+            .approve_sql_backfill(
+                tenant,
+                owner,
+                session,
+                &call_id,
+                &tools::ApprovalDecision::Approve { answer: None },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("approve_sql_backfill: {e}"));
+    }
+
+    // ── 恢复 attempt 行为断言（修复后：批准 → 窄取到 → 恰执行 1 次 → 收尾）──
+    let events2 = next_terminal(&mut bus_b).await;
+    let finished = events2
+        .iter()
+        .any(|e| matches!(e, wire::SseEvent::RunFinished { .. }));
+    let executed = calls.load(Ordering::SeqCst);
+    let rec = stores_b
+        .inner_runs
+        .get(&sub.durable_run_id)
+        .await
+        .unwrap_or_else(|e| panic!("get: {e}"))
+        .unwrap_or_else(|| panic!("missing run"));
+    let held_rows = held_ledger_rows(&fx).await;
+
+    assert_eq!(
+        executed, 1,
+        "批准后内层必须恰执行 1 次（F2 缺陷形态=0 执行再停靠；本轮 executed={executed}，\
+         frames={events2:?}，run={:?}，held-ledger={held_rows:?}）",
+        rec.state
+    );
+    assert!(
+        finished,
+        "批准后 run 必须以 RunFinished 真收尾（红态=再停靠 Waiting）"
+    );
+    assert_eq!(
+        rec.state,
+        RunState::Completed,
+        "恢复轮真收尾：{:?}",
+        rec.state
+    );
+    assert!(
+        held_rows.iter().all(|(_, outcome)| outcome.is_some()),
+        "held-key ledger 记录必须带 outcome（begun-no-outcome 残留=防重护栏将拒绝一切后续 resume）：{held_rows:?}"
+    );
+    assert!(
+        applied,
+        "approve 回填（主路径或 SQL backfill）必须受理：call_id={call_id}"
+    );
+
+    if let Some(w) = node_a.worker.as_ref() {
+        w.abort();
+    }
+    fx.cleanup().await;
+}

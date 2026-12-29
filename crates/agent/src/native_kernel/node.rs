@@ -1532,6 +1532,69 @@ impl NativeControlPlane {
         Ok(true)
     }
 
+    /// F2 定点（QA item226）回落回填：`approve_by_call` 返回 false（框架 SQL
+    /// `adk_approval_pending` 缺席该 call 的形态——O1 停靠落位前批准窗口等）时，
+    /// native 会话的窄表未决卡片原先经 `decide_native`（内存宽视图 decide +
+    /// apply 内 wake 先行）→ 窄决定后写——恢复 attempt 的工具重入在窄决定落库前
+    /// 取空 → 再停靠，框架 action ledger 留下 held-key begun-no-outcome 记录，
+    /// 后续 resume 重派被确定性防重护栏 `outcome_unknown` 拒绝 → **批准后永不执行**。
+    ///
+    /// 本方法与 `approve_by_call` ③④⑤ 同序的纯 SQL 回填：调用方已先写窄决定 →
+    /// 此处按 call_id 反查框架 pending 指纹 → SQL decide → wake。pending 缺席
+    /// （真·停靠落位前批准窗口）→ false 留痕（决定仅在窄表，由 UI 契约
+    /// `start('')` 重挂收敛——O1 既有口径）。
+    pub async fn approve_sql_backfill(
+        &self,
+        tenant_id: Uuid,
+        owner_user_id: Uuid,
+        session_id: Uuid,
+        call_id: &str,
+        decision: &tools::ApprovalDecision,
+    ) -> AppResult<bool> {
+        let scope = ApprovalScope::new(
+            tenant_id.to_string(),
+            owner_user_id.to_string(),
+            session_id.to_string(),
+        );
+        let pending = self
+            .stores
+            .approvals
+            .pending(&scope)
+            .await
+            .map_err(|e| adk_to_app(&e))?;
+        let Some(entry) = pending
+            .iter()
+            .find(|p| p.request.function_call_id.as_deref() == Some(call_id))
+        else {
+            tracing::warn!(
+                session_id = %session_id,
+                call_id = %call_id,
+                "SQL 审批面无该 call 的 pending（停靠落位前批准窗口/O1 形态）——决定仅落窄表，由 start('') 重挂收敛"
+            );
+            return Ok(false);
+        };
+        let fingerprint = entry.fingerprint.clone();
+        let tool_approval = match decision {
+            tools::ApprovalDecision::Approve { answer } => {
+                let mut a = ToolApproval::approve();
+                if let Some(text) = answer {
+                    a = a.with_message(text.clone());
+                }
+                a
+            }
+            tools::ApprovalDecision::Deny { reason } => {
+                ToolApproval::deny().with_message(reason.clone())
+            }
+        };
+        self.stores
+            .approvals
+            .decide(&scope, &fingerprint, tool_approval)
+            .await
+            .map_err(|e| adk_to_app(&e))?;
+        self.wake_matching_park(&scope, &fingerprint).await?;
+        Ok(true)
+    }
+
     /// 回滚窄表 CAS claim（框架 `decide` 失败时）：仅当行仍持本次写入的决定载荷时
     /// 恢复未决（decision_json/decided_at 置 NULL），使客户端重试可再次占位。
     async fn revert_narrow_claim(&self, call_id: &str, decision: &tools::ApprovalDecision) {
