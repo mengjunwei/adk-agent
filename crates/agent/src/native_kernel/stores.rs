@@ -104,6 +104,27 @@ impl NativeStores {
             steer,
         })
     }
+
+    /// F2 重挂重置：清除单条 held-key ledger 记录（任意 outcome——含恢复重入
+    /// 返回 pending 响应被框架 completion 误记为 Succeeded 的虚报残迹）。
+    /// SQLite/PG 双池（键为内部受控形态，无外部拼接面）。
+    pub async fn sweep_held_ledger_record(&self, key: &str) {
+        match &self.steer {
+            SteerInboxStore::Sqlite(pool) => {
+                let _ = sqlx::query("DELETE FROM adk_action_ledger WHERE idempotency_key = ?")
+                    .bind(key)
+                    .execute(pool)
+                    .await;
+            }
+            #[cfg(feature = "postgres")]
+            SteerInboxStore::Postgres(pool) => {
+                let _ = sqlx::query("DELETE FROM adk_action_ledger WHERE idempotency_key = $1")
+                    .bind(key)
+                    .execute(pool)
+                    .await;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -2463,3 +2463,56 @@ async fn p2_approval_resume_rest_three_rounds_executes_despite_ledger_residue() 
     }
     fx.cleanup().await;
 }
+
+/// F2 重挂重置单测（QA item234 三轮返工 ③）：`sweep_held_ledger_record` 作废
+/// 任意 outcome 的 held-key ledger 记录——含「恢复重入返回 pending 响应被框架
+/// completion 误记为 Succeeded」的虚报残迹（already_succeeded 无执行虚报的
+/// 制造源）。同键 NULL 残迹与已完成记录一并作废；重挂后由携带批准决定的
+/// 恢复重入重新 begin。
+#[tokio::test]
+async fn sweep_held_ledger_record_removes_any_outcome_row() {
+    let dir = std::env::temp_dir().join(format!("adk-ledger-sweep-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("tmp: {e}"));
+    let url = format!(
+        "sqlite:///{}/ledger-sweep.db?mode=rwc",
+        dir.display().to_string().replace('\\', "/")
+    );
+    let stores = NativeStores::connect_sqlite(&url)
+        .await
+        .unwrap_or_else(|e| panic!("stores: {e}"));
+    let key = "app/user/session/held/call-x/fnv1a128:deadbeef";
+    let pool = stores.steer.sqlite_pool().unwrap_or_else(|| panic!("pool"));
+    // 预置两条：Succeeded 虚报残迹 + NULL begun 残迹（不同键）
+    sqlx::query(
+        "INSERT INTO adk_action_ledger \
+         (idempotency_key, tool_name, args_digest, effect, started_at, outcome, completed_at) \
+         VALUES (?, 'shell', 'd', '\"NonIdempotent\"', '2026-01-01T00:00:00+00:00', \
+         '{\"Succeeded\":{\"resultDigest\":\"fnv1a128:fake\"}}', '2026-01-01T00:00:01+00:00')",
+    )
+    .bind(key)
+    .execute(pool)
+    .await
+    .unwrap_or_else(|e| panic!("insert succeeded 残迹: {e}"));
+    sqlx::query(
+        "INSERT INTO adk_action_ledger \
+         (idempotency_key, tool_name, args_digest, effect, started_at, outcome, completed_at) \
+         VALUES (?, 'shell', 'd2', '\"NonIdempotent\"', '2026-01-01T00:00:00+00:00', NULL, NULL)",
+    )
+    .bind("app/user/session/held/call-y/fnv1a128:cafe")
+    .execute(pool)
+    .await
+    .unwrap_or_else(|e| panic!("insert begun 残迹: {e}"));
+
+    stores.sweep_held_ledger_record(key).await;
+
+    let left: Vec<(String,)> = sqlx::query_as("SELECT idempotency_key FROM adk_action_ledger")
+        .fetch_all(pool)
+        .await
+        .unwrap_or_else(|e| panic!("查询: {e}"));
+    assert_eq!(
+        left,
+        vec![("app/user/session/held/call-y/fnv1a128:cafe".to_string(),)],
+        "Succeeded 虚报残迹必须被作废；他键不受影响：{left:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1659,6 +1659,24 @@ impl NativeExecutor {
         let mut fingerprints: Vec<String> = Vec::with_capacity(held.len());
         for req in held {
             let fingerprint = req.fingerprint();
+            // ⓪ F2 重挂重置（QA item234 三轮返工）：每次停靠（含批准后恢复重入的
+            //    再停靠）先作废该 call 的 held-key ledger 旧记录（任意 outcome——
+            //    含「恢复重入返回 pending 响应被框架 completion 误记为 Succeeded」
+            //    的虚报残迹）——重挂 = 审批单回到 hold 态，call 从未执行，任何
+            //    历史 ledger 记录都是被打断重入的残迹；不清除则下次恢复重入
+            //    begin 撞记录被防重护栏以 already_succeeded/outcome_unknown 拒绝。
+            //    键 = held_call_ledger_key(app/user/session/call_id/指纹)，与恢复
+            //    重入 begin 键同构；重挂后由携带批准决定的恢复重入重新 begin。
+            {
+                let held_key = adk_core::held_call_ledger_key(
+                    &tenant_id.to_string(),
+                    &owner_user_id.to_string(),
+                    &session_id.to_string(),
+                    req.function_call_id.as_deref().unwrap_or(""),
+                    &fingerprint,
+                );
+                self.stores.sweep_held_ledger_record(&held_key).await;
+            }
             // ① 框架 SQL ApprovalStore（governed 恢复扫描 / take_approval 的事实源）。
             if let Err(e) = self.stores.approvals.record_pending(&scope, req).await {
                 let msg = format!(
