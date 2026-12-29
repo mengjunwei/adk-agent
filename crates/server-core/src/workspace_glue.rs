@@ -638,10 +638,29 @@ impl tools::SessionRootResolver for WorkspaceGlue {
             .into_iter()
             .filter(|p| p.exists())
             .collect::<Vec<_>>();
-        // 出口改写锚表（item229 P2）：worktree→/workspace、legacy→/legacy——
-        // shell 输出/错误宿主真值在 exec_for 出口改写（item178 C3/C6）
+        // 出口改写锚表（item229 P2 + QA item 254 F-A 全域补齐）：
+        // - worktree→/workspace（会话执行区）
+        // - 主仓→/workspace/.git（F-A：git rev-parse --absolute-git-dir/worktree
+        //   list 透出主仓根+pid——git 目录虚拟视角落位 /workspace/.git，其下
+        //   worktrees/{sid} 自然锚化）
+        // - worktrees 层→/worktrees（F-A 兄弟遮蔽决断：会话 worktree 目录的兄弟
+        //   路径遮蔽为 /worktrees/{other-sid} 形态——宿主根/pid 结构零出面；兄弟
+        //   会话 UUID 为不透明标识符保留，模型协同面 worktree list 可读性所需）
+        // - legacy→/legacy
+        let project_layer = self.mgr.project_layer(&pid.to_string());
+        let main_git = main.join(".git");
         let anchor_table: tools::path_anchor::AnchorTable = vec![
             (wt.clone(), tools::path_anchor::WORKSPACE_ANCHOR.to_string()),
+            // 主仓 .git 子树（git rev-parse --absolute-git-dir/worktree list 的
+            // git-dir 载体）→ /workspace/.git（worktree 虚拟视角的 git 目录）
+            (
+                main_git,
+                format!("{}/.git", tools::path_anchor::WORKSPACE_ANCHOR),
+            ),
+            // 主仓工作树根（worktree list 主行）→ /worktrees/main（兄弟层同形态）
+            (main.clone(), "/worktrees/main".to_string()),
+            // worktrees 层（F-A 兄弟遮蔽：兄弟会话真路径 → /worktrees/{other-sid}）
+            (project_layer, "/worktrees".to_string()),
             (
                 self.legacy_root.clone(),
                 tools::path_anchor::LEGACY_ANCHOR.to_string(),

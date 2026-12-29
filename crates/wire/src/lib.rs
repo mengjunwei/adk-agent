@@ -44,6 +44,9 @@ pub const CAPABILITY_VISION: &str = "vision";
 /// `approvalPolicy=full_access` 档（全域自动放行 + shell 沙箱卸除直执，高危）。
 /// 消费者=前端：据此渲染 ⚡ 档红色高危标识与档位选择面。health capabilities
 /// 字符串数组面，纯 REST 域无 SSE 新变体，PROTOCOL_VERSION 不 bump。
+/// 完全访问档能力位（QA item 254 F-B 纵深防御登记）：该档 shell 直执面 env 清洗
+/// ——子进程 env 剥离 ADK 主密钥与敏感词族键（password/token/secret/api_key 等，
+/// 平台密钥不属于调用方可见面；文件/网络全放行语义不变，零功能损失）。
 pub const CAPABILITY_APPROVAL_FULL_ACCESS: &str = "approval_full_access";
 
 pub use dto::{

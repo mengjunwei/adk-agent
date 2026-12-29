@@ -211,15 +211,37 @@ impl SandboxShellExecutor {
         if let (Some(resolver), Some(sid)) = (&self.roots_resolver, session_id)
             && let Some(set) = resolver.roots_for(sid)
         {
+            // QA item 254 F-C：锚表 = 会话表 + 环境面 ambient 锚（沙箱临时目录/
+            // 系统临时根→/tmp、用户主目录→/home——env 面（set/env）路径值虚拟化；
+            // env 值保持真实（子进程执行依赖），出口改写仅模型可见文本）
+            let mut anchors = set.anchor_table.clone().unwrap_or_default();
+            anchors.extend(self.ambient_path_anchors());
             return self.canonical_roots(
                 &set.workspace,
                 &set.writable,
                 &set.read_only,
                 set.read_grant_roots.as_deref(),
-                set.anchor_table.as_deref(),
+                Some(&anchors),
             );
         }
         self.resolved_roots()
+    }
+
+    /// 环境面 ambient 锚（QA item 254 F-C）：机器级宿主路径 → 虚拟锚。
+    fn ambient_path_anchors(&self) -> Vec<(PathBuf, String)> {
+        let mut v = vec![
+            (self.sandbox_temp_dir.clone(), "/tmp".to_string()),
+            (std::env::temp_dir(), "/tmp".to_string()),
+        ];
+        #[cfg(target_os = "windows")]
+        if let Ok(up) = std::env::var("USERPROFILE") {
+            v.push((PathBuf::from(up), "/home".to_string()));
+        }
+        #[cfg(not(target_os = "windows"))]
+        if let Ok(home) = std::env::var("HOME") {
+            v.push((PathBuf::from(home), "/home".to_string()));
+        }
+        v
     }
 
     /// 根集合规范化（canonicalize + 可写去重 + 只读剔除可写内冗余）——固定根与
@@ -334,8 +356,42 @@ impl SandboxShellExecutor {
 
 /// 完全访问档直执 spawn（平台分派）：Windows `cmd /D /C`（/D 忽略 AutoRun 注入面），
 /// 其余 `sh -c`。环境继承父进程（完全访问语义——不施最小环境白名单）。
+/// 敏感 env 键判定（QA item 254 F-B；M1 敏感词族同口径）：ADK 主密钥精确命中 +
+/// password/token/secret/api_key/apikey/private_key/access_key/credential/
+/// master_key 子串命中（大小写不敏感）。
+pub(crate) fn is_sensitive_env_key(name: &str) -> bool {
+    const FAMILY: &[&str] = &[
+        "password",
+        "passwd",
+        "token",
+        "secret",
+        "api_key",
+        "apikey",
+        "private_key",
+        "access_key",
+        "credential",
+        "master_key",
+    ];
+    let lower = name.to_lowercase();
+    lower == "adk_master_key" || FAMILY.iter().any(|w| lower.contains(w))
+}
+
+/// full_access 直执面 env 清洗（F-B）：剥离子进程可见面内的敏感键（键删除，
+/// 值零传递——值形态 M1 掩码不适用 env 面，删除即纵深防御零成本）。
+pub(crate) fn scrub_sensitive_env(cmd: &mut tokio::process::Command) {
+    for (key, _) in std::env::vars_os() {
+        if is_sensitive_env_key(&key.to_string_lossy()) {
+            cmd.env_remove(key);
+        }
+    }
+}
+
 async fn spawn_unconfined(command: &str, work_dir: &Path) -> AppResult<tokio::process::Child> {
     let mut cmd = tokio::process::Command::new(unconfined_shell_program()?);
+    // 敏感 env 键剥离（QA item 254 F-B 纵深防御）：full_access 直执面继承服务
+    // 进程环境——平台密钥不属于调用方可见面（档位语义=文件/网络全放行），ADK
+    // 主密钥与敏感词族键一律剥离（capability/文档登记见 spawn 头注与档位描述）
+    scrub_sensitive_env(&mut cmd);
     // Windows 命令经环境变量中继（与 confined 路径同技巧）：tokio 对含空格/引号的
     // 命令参数会整体加引号，`cmd /C` 的首尾引号剥离规则会撕裂内层重定向引号——
     // 命令走子进程 env、命令行只留 `%KEY%` 占位（无空格不加引号），由 cmd 展开
@@ -1327,5 +1383,43 @@ mod tests {
             !rw_paths.iter().any(|p| p.starts_with(ws.join("deep"))),
             "不得对调用方 cwd 子目录单独下发整目录 allow_read_write: {rw_paths:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod env_scrub_tests {
+    use super::is_sensitive_env_key;
+
+    /// M1 敏感词族判定锁（QA item 254 F-B）：主密钥精确命中 + 词族子串命中
+    /// （大小写不敏感）；非敏感键不误伤。
+    #[test]
+    fn sensitive_env_key_family() {
+        for name in [
+            "ADK_MASTER_KEY",
+            "adk_master_key",
+            "DB_PASSWORD",
+            "my_passwd",
+            "GITHUB_TOKEN",
+            "client_secret",
+            "OPENAI_API_KEY",
+            "apikey_header",
+            "RSA_PRIVATE_KEY",
+            "AWS_ACCESS_KEY",
+            "credentials_json",
+            "signing_master_key",
+        ] {
+            assert!(is_sensitive_env_key(name), "应判敏感: {name}");
+        }
+        for name in [
+            "PATH",
+            "TEMP",
+            "TMP",
+            "USERPROFILE",
+            "HOME",
+            "COMSPEC",
+            "P2_PROBE_CONTROL",
+        ] {
+            assert!(!is_sensitive_env_key(name), "不得误伤: {name}");
+        }
     }
 }

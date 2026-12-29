@@ -998,3 +998,132 @@ async fn legacy_paths_rewritten_to_legacy_anchor() {
     );
     hook(&fx.glue).release(&sid_str);
 }
+
+// ── QA item 254 三发现回归锁（F-A 锚表全域 / F-B 敏感 env 剥离 / F-C env 面虚拟化）──
+
+/// F-A（High）锁：git 面命令（rev-parse --absolute-git-dir / worktree list）输出
+/// 宿主真值（安装根+pid+兄弟会话全路径）经锚表全域改写为零出面。
+#[tokio::test]
+async fn git_face_outputs_fully_anchored() {
+    use tools::builtin::ShellExecutor as _;
+    let fx = fixture().await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    let sid_str = sid.to_string();
+    acquire(&fx.glue, &sid_str).await;
+
+    let exec = approval::sandbox::SandboxShellExecutor::with_workspace_root(
+        fx.glue.legacy_root().to_path_buf(),
+    )
+    .with_root_resolver(resolver(&fx.glue));
+
+    let data_root = fx._dir.path().to_string_lossy().to_string();
+
+    // ① git rev-parse --absolute-git-dir：真值={主仓}/.git/worktrees/{sid} → 锚形态
+    let out = exec
+        .exec_for(
+            Some(&sid_str),
+            "git rev-parse --absolute-git-dir",
+            None,
+            Duration::from_secs(15),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("rev-parse 失败: {e:?}"));
+    let gitdir = out.stdout.trim().to_string();
+    let pid_str = fx.project.to_string();
+    // 宿主真值哨兵：数据根全串/项目 pid/临时根段零出面；锚形态在位
+    // （/workspace/.git/worktrees/{sid}——虚拟 worktree 树形态，"worktrees" 词为
+    // 虚拟结构非宿主真值）
+    assert!(
+        !gitdir.contains(&data_root) && !gitdir.contains(&pid_str) && !gitdir.contains("AppData"),
+        "git-dir 回执宿主真值零出面（锚形态）: {gitdir}"
+    );
+    assert!(
+        gitdir.contains("/workspace/.git/worktrees/"),
+        "git-dir 应锚化为 /workspace/.git/worktrees 形态: {gitdir}"
+    );
+
+    // ② git worktree list：主仓行+本会话行全锚化
+    let out2 = exec
+        .exec_for(
+            Some(&sid_str),
+            "git worktree list --porcelain",
+            None,
+            Duration::from_secs(15),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("worktree list 失败: {e:?}"));
+    assert!(
+        !out2.stdout.contains(&data_root),
+        "worktree list 不得携带数据根: {:?}",
+        out2.stdout
+    );
+    assert!(
+        out2.stdout.contains(tools::path_anchor::WORKSPACE_ANCHOR),
+        "worktree list 应含 /workspace 行: {:?}",
+        out2.stdout
+    );
+    // 兄弟遮蔽形态（QA 复现面）：主仓行遮蔽为 /worktrees/main（兄弟层形态——
+    // 宿主根/pid 结构零出面）；porcelain 形态无 git-dir 行（git-dir 面在 ① 验）
+    assert!(
+        out2.stdout.contains("/worktrees/main"),
+        "主仓行应遮蔽为 /worktrees/main: {:?}",
+        out2.stdout
+    );
+
+    // ③ 数据根全串零出面（宿主安装根+pid 结构）
+    let all = format!("{}{}", out.stdout, out2.stdout);
+    assert!(
+        !all.contains(&data_root),
+        "git 面 union 宿主真值零出面: {all}"
+    );
+    hook(&fx.glue).release(&sid_str);
+}
+
+/// F-C（Medium）锁：confined env 面（set/env）路径值虚拟化——宿主用户目录形态
+/// 零出面（TEMP/TMP=锚 /tmp、USERPROFILE/HOME=锚 /home、PATH 用户段锚化）。
+#[tokio::test]
+async fn confined_env_face_virtualized() {
+    use tools::builtin::ShellExecutor as _;
+    let fx = fixture().await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    let sid_str = sid.to_string();
+    acquire(&fx.glue, &sid_str).await;
+
+    let exec = approval::sandbox::SandboxShellExecutor::with_workspace_root(
+        fx.glue.legacy_root().to_path_buf(),
+    )
+    .with_root_resolver(resolver(&fx.glue));
+    let probe = if cfg!(windows) { "set" } else { "env" };
+    let out = exec
+        .exec_for(Some(&sid_str), probe, None, Duration::from_secs(15))
+        .await
+        .unwrap_or_else(|e| panic!("env 探针失败: {e:?}"));
+
+    // 宿主用户目录形态哨兵：USERPROFILE 真值（C:\Users\mengj 形态）零出面
+    let userprofile = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_default();
+    if !userprofile.is_empty() {
+        assert!(
+            !out.stdout.contains(&userprofile),
+            "env 面不得携带宿主用户目录真值: {:?}",
+            out.stdout
+        );
+    }
+    // 系统临时根哨兵
+    let temp_root = std::env::temp_dir().to_string_lossy().to_string();
+    assert!(
+        !out.stdout.contains(&temp_root),
+        "env 面不得携带系统临时根真值: {:?}",
+        out.stdout
+    );
+    // 锚形态在场：沙箱临时目录=/tmp、用户面=/home
+    assert!(
+        out.stdout.contains("/tmp"),
+        "TEMP/TMP 应锚化为 /tmp: {:?}",
+        out.stdout
+    );
+    hook(&fx.glue).release(&sid_str);
+}
