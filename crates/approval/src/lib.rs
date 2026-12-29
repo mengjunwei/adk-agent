@@ -128,6 +128,11 @@ struct Tables {
     adk_decisions: HashMap<(adk_core::ApprovalScope, String), adk_core::ToolApproval>,
     /// 宽接口 ApprovalService 请求面：id → 请求（create/replace/list）。
     requests: BTreeMap<String, adk_core::ApprovalRequest>,
+    /// F2 批准事实传导兜底（QA item234 三轮返工）：call_id → (scope, 批准决定)。
+    /// approve_by_call/backfill 在写完窄/SQL 决定面后、wake 派发恢复重入前登记；
+    /// 恢复重入的 wrapper take_decision 窄取空时（窄行清场窗口/竞态丢失）经此
+    /// 兜底取回批准事实——「批准事实进入恢复后执行上下文」的最终传导面。
+    resume_grants: HashMap<String, (adk_core::ApprovalScope, adk_core::ToolApproval)>,
 }
 
 #[derive(Clone)]
@@ -1531,7 +1536,28 @@ impl ApprovalStore for ApprovalGateImpl {
             .await
             .map_err(db_err)?;
         let Some(row) = row else {
-            return Ok(None);
+            // F2 批准事实传导兜底（QA item234）：窄行缺席（收场窗口/竞态丢失）但
+            // approve 时已登记 resume grant（call_id → 决定）→ 从 grant 取回决定并
+            // 消费（grant 单次移除）——恢复重入据此执行而非再停靠。
+            let grant = {
+                let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
+                t.resume_grants.remove(function_call_id)
+            };
+            let Some((_, approval)) = grant else {
+                return Ok(None);
+            };
+            let decision = match approval.decision {
+                adk_core::ToolConfirmationDecision::Approve => ApprovalDecision::Approve {
+                    answer: approval.message.clone().filter(|s| !s.trim().is_empty()),
+                },
+                adk_core::ToolConfirmationDecision::Deny => ApprovalDecision::Deny {
+                    reason: approval
+                        .message
+                        .clone()
+                        .unwrap_or_else(|| "User declined".into()),
+                },
+            };
+            return Ok(Some(decision));
         };
         let decision: ApprovalDecision =
             serde_json::from_str(row.decision_json.as_deref().unwrap_or_default())
@@ -1544,6 +1570,12 @@ impl ApprovalStore for ApprovalGateImpl {
             .map_err(db_err)?;
         if res.rows_affected == 0 {
             return Ok(None); // 并发已被取走（多实例/同实例竞态）：二次 None 幂等
+        }
+        // F2：窄行主消费面命中时同步移除 resume grant（兜底单次性——防二次 take
+        // 经兜底重复返回已消费决定）。登记面在 decide_by_call（approve ③ 窄写点，
+        // wake 派发恢复重入前），take_decision 只移除不再登记。
+        if let Ok(mut t) = self.inner.tables.lock() {
+            t.resume_grants.remove(function_call_id);
         }
         // 行已消费：ask 文本通道随之关闭（与 cancel_pending 同款——sender drop →
         // wait_answer 收 Closed，防通道悬挂）；宽视图消费侧收口（NEW-1 跨节点形态
@@ -1561,6 +1593,30 @@ impl ApprovalStore for ApprovalGateImpl {
                 .await;
         }
         Ok(Some(decision))
+    }
+
+    /// F2 批准事实传导登记（QA item234）：call_id → 决定（内存 grant）。登记后
+    /// 恢复重入的 wrapper take_decision 窄取空时经此兜底取回决定——批准事实
+    /// 进入恢复后执行上下文的最终传导面。消费即移除（单次）；未消费的 grant
+    /// 由 GC 清理流程随会话清理（幂等无害）。
+    fn register_resume_grant(&self, call_id: &str, decision: &ApprovalDecision) {
+        let mut t = match self.inner.tables.lock() {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        t.resume_grants.insert(
+            call_id.to_string(),
+            (
+                adk_core::ApprovalScope::new(String::new(), String::new(), String::new()),
+                tool_approval_of(decision),
+            ),
+        );
+    }
+
+    fn remove_resume_grant(&self, call_id: &str) {
+        if let Ok(mut t) = self.inner.tables.lock() {
+            t.resume_grants.remove(call_id);
+        }
     }
 
     /// REST 回填：CAS 写 decided（不立即删行——审批桥轮询 take_decision 取走后等待
@@ -1642,6 +1698,23 @@ impl ApprovalStore for ApprovalGateImpl {
             .map_err(db_err)?;
         if res.rows_affected == 0 {
             return Ok(false);
+        }
+        if res.rows_affected == 0 {
+            return Ok(false);
+        }
+        // F2 批准事实传导登记（QA item234）：窄决定写成功后登记 resume grant
+        // （call_id → 决定）——恢复重入的 wrapper take_decision 窄取空时（窄行
+        // 清场窗口/竞态丢失）经 grant 兜底取回批准事实并执行，不再再停靠。
+        // grant 在 wake 派发恢复重入前登记（本写点），单次消费即移除。
+        {
+            let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
+            t.resume_grants.insert(
+                function_call_id.to_string(),
+                (
+                    adk_core::ApprovalScope::new(String::new(), String::new(), String::new()),
+                    tool_approval_of(&decision),
+                ),
+            );
         }
         // 镜像命中 = 本节点清了停靠 pending 而收件箱请求未必 resolve（decide_native
         // 缺席/失败的窄面回退形态）——随手收口原生 open 请求（withdraw）

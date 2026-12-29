@@ -52,6 +52,12 @@ pub struct ApprovalRequest {
 pub trait ApprovalStore: Send + Sync {
     /// 按 `function_call_id` upsert（同 id 重复登记不产生第二条——桥重试/恢复场景幂等）。
     async fn record_pending(&self, req: ApprovalRequest) -> AppResult<()>;
+    /// F2 批准事实传导登记（默认 no-op，仅原生审批门覆写）：批准动作落完决定面后、
+    /// wake 派发恢复重入前登记 call_id → 批准决定——恢复重入的 wrapper take_decision
+    /// 窄取空时（窄行清场窗口/竞态丢失）经此兜底取回批准事实并执行，不再再停靠。
+    fn register_resume_grant(&self, _call_id: &str, _decision: &ApprovalDecision) {}
+    /// 移除未消费的 resume grant（approve 链路后续失败回滚时调用；默认 no-op）。
+    fn remove_resume_grant(&self, _call_id: &str) {}
     async fn list_pending(
         &self,
         tenant_id: Uuid,

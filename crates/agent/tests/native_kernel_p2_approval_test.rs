@@ -18,7 +18,7 @@ use std::time::Duration;
 use adk_core::{
     ApprovalScope, ClaimedRun, DurableRunStore, Enqueued, ErrorCategory, ErrorComponent, Llm,
     NewRun, OnConflict, RunCheckpointRef, RunFilter, RunOutcome, RunRecord, RunState, ToolApproval,
-    ToolConfirmationRequest,
+    ToolConfirmationRequest, ToolContext, ToolEffect,
 };
 use adk_model::{ScriptedLlm, ScriptedResponse};
 use agent::native_kernel::{NativeControlPlane, NativeStores, SliceRunStore};
@@ -2701,4 +2701,122 @@ fn native_worker_lease_ttl_covers_approval_resume_rounds() {
         cfg.lease_ttl,
         cfg.run_timeout
     );
+}
+
+/// F2 第五轮回归（QA item234 复验口径④：**租约跨 TTL 存活靠心跳续租**）——
+/// 原生 attempt 执行超过 lease_ttl（本测 2s TTL × 5s 长工具轮）时，框架
+/// DurableWorker 的并发心跳任务（select 并发臂 + ttl/3 循环续租）必须持续
+/// 续租：run 在 TTL 跨期内**不被重 claim**（attempt 恒 1、无 LeaseLost/烧尽
+/// 中止）、工具恰执行 1 次、真收尾 Completed。锁死「执行超 TTL → 租约过期 →
+/// 同 worker epoch+1 重 claim → LeaseLost 中止丢弃执行」的回归（QA r4
+/// lease lost 30s 周期的机制面）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn heartbeat_renewal_survives_ttl_crossing_long_tool_round() {
+    struct SleepingTool {
+        calls: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl adk_core::Tool for SleepingTool {
+        fn name(&self) -> &str {
+            "sleep_long"
+        }
+        fn description(&self) -> &str {
+            "sleeps longer than the lease ttl"
+        }
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::NonIdempotent
+        }
+        async fn execute(
+            &self,
+            _ctx: Arc<dyn ToolContext>,
+            args: serde_json::Value,
+        ) -> adk_core::Result<serde_json::Value> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(serde_json::json!({ "ok": true, "args": args }))
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let inner = Arc::new(SleepingTool {
+        calls: Arc::clone(&calls),
+    });
+    let fx = ClusterFixture::new(build_registry(vec![inner])).await;
+    let (tenant, _team, owner) = fx.add_tenant().await;
+    let session = fx.session(tenant, owner).await;
+
+    // TTL 2s（< 工具轮 5s——执行必跨租约窗，心跳续租为唯一存活路径）
+    let mut cfg = simple_cfg();
+    cfg.lease_ttl = Duration::from_secs(2);
+    let stores_a = fx.stores().await;
+    let node_a = fx.spawn_node_full(
+        &cfg,
+        stores_a.clone(),
+        Arc::new(MapModelProvider::with_default(Arc::new(ScriptedLlm::new(
+            "heartbeat-renewal",
+            vec![
+                ScriptedResponse::function_call("sleep_long", serde_json::json!({"secs": 5})),
+                ScriptedResponse::text("long-round-done"),
+            ],
+        )))),
+        true,
+        None,
+        None,
+    );
+    let stores_b = fx.stores().await;
+    let control_b = fx.node_control_full(&cfg, stores_b.clone(), None);
+    let mut bus_b = control_b
+        .subscribe_session(session)
+        .await
+        .unwrap_or_else(|e| panic!("sub: {e}"));
+
+    let input = run_input("biz-heartbeat-renewal", "长工具轮");
+    let sub = control_b
+        .submit(
+            tenant,
+            team_of(&fx, tenant, owner).await,
+            owner,
+            session,
+            &input,
+            OnConflict::Reject,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("submit: {e}"));
+
+    // 真收尾：执行跨 TTL 后仍 Completed（心跳续租存活，无过期重 claim）
+    let events = collect_until_terminal(&mut bus_b, Duration::from_secs(30)).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, wire::SseEvent::RunFinished { .. })),
+        "跨 TTL 长轮必须真收尾（租约续租存活）：{events:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "长工具轮恰执行 1 次（过期重 claim 会中止/重复）"
+    );
+    let rec = stores_b
+        .inner_runs
+        .get(&sub.durable_run_id)
+        .await
+        .unwrap_or_else(|e| panic!("get: {e}"))
+        .unwrap_or_else(|| panic!("missing run"));
+    assert_eq!(rec.state, RunState::Completed, "真收尾：{:?}", rec.state);
+    assert_eq!(
+        rec.attempt, 1,
+        "心跳续租下 attempt 恒 1（租约过期重 claim 会 bump attempt）：{:?}",
+        rec
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, wire::SseEvent::RunInterrupted { .. })),
+        "续租存活不得出现停靠/中止帧：{events:?}"
+    );
+
+    if let Some(w) = node_a.worker.as_ref() {
+        w.abort();
+    }
+    fx.cleanup().await;
 }

@@ -1488,6 +1488,9 @@ impl NativeControlPlane {
         //    失败/纯框架形态）→ 留痕后回退框架单面决定（旧行为兜底）；CAS 失败但行
         //    仍在（已决/输家/迟到重试）→ false 幂等。
         if let Some(store) = self.deps.approvals.as_ref() {
+            // F2 批准事实传导登记：恢复重入的 wrapper take_decision 窄取空时
+            // （窄行清场窗口/竞态丢失）经 grant 兜底取回批准事实并执行。
+            store.register_resume_grant(call_id, &decision.clone());
             match store.decide_by_call(call_id, decision.clone()).await {
                 Ok(true) => {}
                 Ok(false) => match store.ownership_by_call(call_id).await {
