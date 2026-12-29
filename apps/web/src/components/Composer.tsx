@@ -590,8 +590,9 @@ export function Composer(props: ComposerProps) {
                 zcode 密度）。四档快切批终稿：菜单只留思考等级段（审批策略段
                 退役——审批走下方四档快切唯一面，气泡不与快切重复；owner 裁定
                 思考等级等细设置仍在气泡内）；点 pill 即改即存不关浮层（连续
-                调段）；running 期隐藏（不介入在途轮） */}
-            {props.sessionControls && !props.running ? (
+                调段）；running 期可见可改（变更走 PATCH settings 下一轮生效，
+                不打断在途轮——owner 裁定推翻旧「运行期隐藏」口径） */}
+            {props.sessionControls ? (
               <ComposerMenu
                 testid="composer-controls-menu"
                 ariaLabel="会话配置"
@@ -647,8 +648,10 @@ export function Composer(props: ComposerProps) {
                 displayName+供应商次级说明+当前项勾选；触发器 pill=当前模型名+
                 chevron，置发送钮左侧对齐 zcode 底栏右簇）。首项=默认模型占位
                 （value ''，session.modelId null 时后端按 isDefault 锚路由——
-                占位语义保留）；running 期隐藏（快切不介入在途轮，同原 select 语义） */}
-            {props.modelSelector && !props.running ? (
+                占位语义保留）；running 期可见可改（快切只改 settings 下一轮
+                生效，不打断在途轮——owner 裁定推翻旧「快切不介入在途轮」口径，
+                与 steer 队列并存无冲突：队列管消息、控件改 settings） */}
+            {props.modelSelector ? (
               <ComposerMenu
                 testid="composer-model-menu"
                 ariaLabel="切换模型"

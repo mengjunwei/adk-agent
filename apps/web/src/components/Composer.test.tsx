@@ -779,9 +779,9 @@ describe('Composer 模型快切富菜单', () => {
     onModelChange: () => {},
   };
 
-  it('触发器 pill 上墙（当前模型名）；running 期隐藏（快切不介入在途轮）', () => {
+  it('触发器 pill 上墙（当前模型名）；running 期可见可改（快切只改 settings 下一轮生效，不打断在途轮）', async () => {
     const onModelChange = vi.fn();
-    const first = render(
+    const { rerender } = render(
       <Composer
         running={false}
         onSend={vi.fn()}
@@ -791,9 +791,8 @@ describe('Composer 模型快切富菜单', () => {
       />,
     );
     expect(screen.getByTestId('composer-model-menu-trigger')).toHaveTextContent('GLM-5.4');
-    // 运行中隐藏（先卸载空闲态实例再挂运行态——同 document 多实例共存会双命中）
-    first.unmount();
-    render(
+    // running 期仍渲染且可操作（owner 裁定摘除 !props.running——运行中可见可改）
+    rerender(
       <Composer
         running={true}
         onSend={vi.fn()}
@@ -802,7 +801,10 @@ describe('Composer 模型快切富菜单', () => {
         modelSelector={{ ...modelSelector, onModelChange }}
       />,
     );
-    expect(screen.queryByTestId('composer-model-menu-trigger')).not.toBeInTheDocument();
+    expect(screen.getByTestId('composer-model-menu-trigger')).toHaveTextContent('GLM-5.4');
+    await userEvent.click(screen.getByTestId('composer-model-menu-trigger'));
+    await userEvent.click(screen.getByTestId('composer-model-menu-item-m-2'));
+    expect(onModelChange).toHaveBeenCalledWith('m-2');
   });
 
   it('展开菜单：默认模型占位项+模型项（title+desc）在、当前项勾选；点模型项回调带 id', async () => {
@@ -856,9 +858,9 @@ describe('Composer 会话配置选择器（思考等级段，审批段退役）'
     onControlChange: () => {},
   };
 
-  it('右簇触发器=「⚙ 会话配置」固定文案；running 期隐藏', () => {
+  it('右簇触发器=「⚙ 会话配置」固定文案；running 期可见可改（思考等级运行中可调，下一轮生效）', async () => {
     const onControlChange = vi.fn();
-    const first = render(
+    const { rerender } = render(
       <Composer
         running={false}
         onSend={vi.fn()}
@@ -868,8 +870,8 @@ describe('Composer 会话配置选择器（思考等级段，审批段退役）'
       />,
     );
     expect(screen.getByTestId('composer-controls-menu-trigger')).toHaveTextContent('会话配置');
-    first.unmount();
-    render(
+    // running 期仍渲染且可操作（owner 裁定摘除 !props.running——运行中可见可改）
+    rerender(
       <Composer
         running={true}
         onSend={vi.fn()}
@@ -878,7 +880,10 @@ describe('Composer 会话配置选择器（思考等级段，审批段退役）'
         sessionControls={{ ...controls, onControlChange }}
       />,
     );
-    expect(screen.queryByTestId('composer-controls-menu-trigger')).not.toBeInTheDocument();
+    expect(screen.getByTestId('composer-controls-menu-trigger')).toHaveTextContent('会话配置');
+    await userEvent.click(screen.getByTestId('composer-controls-menu-trigger'));
+    await userEvent.click(screen.getByTestId('composer-controls-menu-pill-thinkingLevel:low'));
+    expect(onControlChange).toHaveBeenCalledWith({ thinkingLevel: 'low' });
   });
 
   it('菜单只留思考等级段：组头+当前值标签、选中 pill 高亮（aria-pressed）；审批策略段退役（快切唯一面）', async () => {
@@ -1073,12 +1078,23 @@ describe('Composer 审批策略四档快切', () => {
     ).toHaveAttribute('aria-checked', 'false');
   });
 
-  it('与 steer 队列/模型/会话配置并存：队列管消息、快切改 settings，互不影响', async () => {
+  it('running 期可见可改：快切触发器在场且点选照常上抛（不打断在途轮，暂停钮保留）', async () => {
+    const { onControlChange } = renderApproval({}, true);
+    const trigger = screen.getByTestId('composer-approval-menu-trigger');
+    expect(trigger).toHaveTextContent('请求批准');
+    await userEvent.click(trigger);
+    await userEvent.click(screen.getByTestId('composer-approval-menu-item-accept_edits'));
+    expect(onControlChange).toHaveBeenCalledWith({ approvalPolicy: 'accept_edits' });
+    // 暂停（打断）钮保留不动：运行单钮语义不被新控件影响
+    expect(screen.getByTestId('composer-stop')).toBeInTheDocument();
+  });
+
+  it('与 steer 队列/模型/会话配置并存（running 态三控件齐在场）：队列管消息、快切改 settings，互不影响', async () => {
     const onRemoveSteer = vi.fn();
     const onControlChange = vi.fn();
     render(
       <Composer
-        running={false}
+        running
         onSend={vi.fn()}
         onSteer={vi.fn()}
         onCancel={vi.fn()}
@@ -1099,12 +1115,16 @@ describe('Composer 审批策略四档快切', () => {
     );
     // 队列在场（条目渲染不因新控件回归），摘除回调照常
     expect(screen.getAllByTestId('steer-queue-item')).toHaveLength(2);
-    // 三个控件触发器并存（会话配置/审批快切/模型快切）
+    // 三个控件触发器并存（会话配置/审批快切/模型快切——running 期全可见）
     expect(screen.getByTestId('composer-approval-menu-trigger')).toBeInTheDocument();
     expect(screen.getByTestId('composer-model-menu-trigger')).toBeInTheDocument();
     expect(screen.getByTestId('composer-controls-menu-trigger')).toBeInTheDocument();
     fireEvent.click(screen.getAllByTestId('steer-queue-remove')[0] as HTMLElement);
     expect(onRemoveSteer).toHaveBeenCalledWith('q-1');
+    // 运行中快切照常可改（队列管消息、控件改 settings 并存无冲突）
+    await userEvent.click(screen.getByTestId('composer-approval-menu-trigger'));
+    await userEvent.click(screen.getByTestId('composer-approval-menu-item-auto_approve'));
+    expect(onControlChange).toHaveBeenCalledWith({ approvalPolicy: 'auto_approve' });
   });
 });
 
