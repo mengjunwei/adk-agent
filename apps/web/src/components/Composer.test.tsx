@@ -831,7 +831,7 @@ describe('Composer 模型快切富菜单', () => {
     expect(onModelChange).toHaveBeenCalledWith('m-2');
   });
 
-  it('选「默认模型」占位项：回调带 null（回默认语义，ChatPage 双清 modelId/providerId）', async () => {
+  it('选「默认模型」占位项：回调带 null（回默认语义，ChatPage 译为默认锚显式绑定——item 218 F1）', async () => {
     const onModelChange = vi.fn();
     render(
       <Composer

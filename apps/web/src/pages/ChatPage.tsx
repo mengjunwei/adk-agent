@@ -488,32 +488,53 @@ function ChatInner(props: { sessionId: string }) {
     };
   }, [client, sessionModelId, session]);
 
-  // ── composer 模型快切（W-NEW-14 对齐 zcode 批 + 控件 zcode 化批）──
-  // 切模型 = PATCH 会话 settings 全字段替换（SessionSettingsPage 同款保存语义）：
-  // session.settings 现字段展开 + modelId/providerId 替换；modelId null=回默认
-  // 模型（modelId/providerId 双清——默认路由锚 isDefault 同源选择，悬空 providerId
-  // 会复现「供应商不存在」错误条）；保存后 useSession reload 刷新（快切高亮跟随）。
+  // ── composer 模型快切（W-NEW-14 对齐 zcode 批 + 控件 zcode 化批；item 218 F1
+  // 「默认模型」回退语义重修）──切模型 = PATCH 会话 settings 全字段替换
+  // （SessionSettingsPage 同款保存语义）：session.settings 现字段展开 +
+  // modelId/providerId 替换。「默认模型」= 解析团队默认锚模型（isDefault=
+  // default_chat_model_id 行，与运行时全局默认链 llm global_default 同源）显式
+  // 绑定，不再发 null 双清——后端 settings PATCH 对 providerId 无解绑语义：
+  // null 经 merge_json 浅合并直穿落库毒化 settings JSON（wire SessionSettings
+  // .providerId 非 Option，null 反序列化失败 → GET dto.settings 静默 null →
+  // 后续控件 PATCH 以 EMPTY_SETTINGS 兜底发 providerId:"" → 路由防探测门
+  // ""→nil UUID→404 恒拒绝）；且 settings.modelId 字符串优先于列参与解析、null
+  // 又不投影 model_id 列——旧模型原样跑，回退双不生效。显式绑锚与真默认态在
+  // 解析链上落同一模型，列+JSON 双干净；毒化存量会话该笔 PATCH 以有效值覆盖
+  // null 键即顺带治愈。无锚团队安全跳过不发包（warning 指路）；保存后
+  // useSession reload 刷新（快切高亮跟随）。
   const onModelChange = useCallback(
     (modelId: string | null) => {
       const teamId = session?.teamId ?? null;
       if (!teamId) return;
-      const model = modelId ? teamModels.find((m) => m.id === modelId) : null;
-      if (modelId && !model) return;
-      const nextSettings = {
-        ...(session?.settings ?? {}),
-        modelId,
-        providerId: model ? model.providerId : null,
+      const patchModel = (model: ModelDto, success: string) => {
+        const nextSettings = {
+          ...(session?.settings ?? {}),
+          modelId: model.id,
+          providerId: model.providerId,
+        };
+        void client
+          .httpFetch(`/api/sessions/${props.sessionId}`, {
+            method: 'PATCH',
+            json: { settings: nextSettings },
+          })
+          .then(() => {
+            msg.success(success);
+            return reloadSession();
+          })
+          .catch((e: unknown) => msg.error(e instanceof Error ? e.message : '模型切换失败'));
       };
-      void client
-        .httpFetch(`/api/sessions/${props.sessionId}`, {
-          method: 'PATCH',
-          json: { settings: nextSettings },
-        })
-        .then(() => {
-          msg.success(model ? `已切换模型：${model.displayName}` : '已切换为默认模型');
-          return reloadSession();
-        })
-        .catch((e: unknown) => msg.error(e instanceof Error ? e.message : '模型切换失败'));
+      if (modelId === null) {
+        const anchor = teamModels.find((m) => m.isDefault);
+        if (!anchor) {
+          msg.warning('团队未设置默认模型——请在供应商管理设置默认模型，或直接选择模型');
+          return;
+        }
+        patchModel(anchor, '已切换为默认模型');
+        return;
+      }
+      const model = teamModels.find((m) => m.id === modelId);
+      if (!model) return;
+      patchModel(model, `已切换模型：${model.displayName}`);
     },
     [session, teamModels, client, props.sessionId, reloadSession],
   );
