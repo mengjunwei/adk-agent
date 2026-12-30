@@ -16,7 +16,13 @@ import { tokenStore } from '@/auth/tokenStore';
 /** me 夹具：租户/团队集与各队 perms 可调（三档矩阵按 teams/tenants 数量驱动）。 */
 function makeMe(shape: {
   tenants?: Array<{ id: string; name: string }>;
-  teams?: Array<{ id: string; tenantId: string; tenantName: string; name: string; perms?: string[] }>;
+  teams?: Array<{
+    id: string;
+    tenantId: string;
+    tenantName: string;
+    name: string;
+    perms?: string[];
+  }>;
 }): Me {
   return {
     user: { id: 'u-1', username: 'admin', displayName: '管理员' },

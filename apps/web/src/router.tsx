@@ -105,10 +105,14 @@ export function AppRouter() {
               </RequirePermRoute>
             }
           />
+          {/* 团队域三路由守卫（item 45 FE-3 收口）：聚合读面按任一团队持码并集判定
+              （permAny → canAnyTeamPerm，与 menus.ts 团队域节点同源同判），不再锚
+              currentTeam——多团队用户首团队缺码、次团队有码不再被误杀；路径参数
+              :teamId 保留为深链形态（平路径化属 P3/D-4，本批不动） */}
           <Route
             path="/teams/:teamId/members"
             element={
-              <RequirePermRoute code="menu:team_members" scope="team">
+              <RequirePermRoute permAny={['menu:team_members']}>
                 <TeamMembersPage />
               </RequirePermRoute>
             }
@@ -124,7 +128,7 @@ export function AppRouter() {
           <Route
             path="/teams/:teamId/providers"
             element={
-              <RequirePerm code="provider:read" scope="team">
+              <RequirePerm permAny={['provider:read']}>
                 <ProvidersPage />
               </RequirePerm>
             }
@@ -132,7 +136,7 @@ export function AppRouter() {
           <Route
             path="/teams/:teamId/projects"
             element={
-              <RequirePerm code="menu:projects" scope="team">
+              <RequirePerm permAny={['menu:projects']}>
                 <ProjectsPage />
               </RequirePerm>
             }

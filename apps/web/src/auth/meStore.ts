@@ -23,6 +23,8 @@ export interface PermContext {
   setTenant(id: string): void;
   setTeam(id: string): void;
   can(code: string, scope: PermScopeName): boolean;
+  /** 团队域并集判码（GLOBALVIEW aggregate 口径）：任一团队持任一码 ∪ 平台管理员 ∪ fail-open */
+  canAnyTeam(codes: ReadonlyArray<string>): boolean;
   teamPerms: ReadonlySet<string>;
   tenantPerms: ReadonlySet<string>;
 }
@@ -286,6 +288,25 @@ export function useMe(): { me: Me | null; loading: boolean; refresh(): Promise<v
 }
 
 /**
+ * 团队域并集判码（GLOBALVIEW aggregate 口径，item 45 FE-2/FE-3 两链对齐唯一源）：
+ * 任一团队持任一码 ∪ 平台管理员 ∪ 码源未下发 fail-open（cortex 模式 6）。
+ * menus.ts 团队域节点可见性与路由/区块守卫（RequirePerm.permAny）共用本函数——
+ * 聚合读端点本就按成员集语义服务（服务端强制过滤兜底），入口判定不再系于
+ * currentTeam（多团队用户首团队缺码、次团队有码不再被误杀）。
+ * 运行时防御与 can 同款：非字符串/空 code 恒不命中；codes 全空恒 false。
+ */
+export function canAnyTeamPerm(me: Me | null, codes: ReadonlyArray<string>): boolean {
+  const safe = Array.isArray(codes)
+    ? codes.filter((c) => typeof c === 'string' && c.length > 0)
+    : [];
+  if (safe.length === 0) return false;
+  if (me?.isPlatformAdmin === true) return true;
+  // 码源未下发不设闸（与 can() 团队域同款 fail-open，后端强制兜底）
+  if (me != null && me.teams.length === 0 && me.tenants.length === 0) return true;
+  return me?.teams.some((t) => safe.some((c) => t.perms.includes(c))) ?? false;
+}
+
+/**
  * 权限上下文钩子：当前租户/团队、切换器动作、权限判定。
  * can 判定与 spec §3.3 判定链一致：平台码看 isPlatformAdmin（无隐式旁路）；
  * 租户码看当前租户权限集；团队码看当前团队合并权限集（服务端已合并租户级角色码）。
@@ -336,5 +357,17 @@ export function usePerm(): PermContext {
     [me, currentTenant, currentTeam],
   );
 
-  return { me, currentTenant, currentTeam, setTenant, setTeam, can, teamPerms, tenantPerms };
+  const canAnyTeam = useCallback((codes: ReadonlyArray<string>) => canAnyTeamPerm(me, codes), [me]);
+
+  return {
+    me,
+    currentTenant,
+    currentTeam,
+    setTenant,
+    setTeam,
+    can,
+    canAnyTeam,
+    teamPerms,
+    tenantPerms,
+  };
 }

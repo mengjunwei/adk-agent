@@ -45,14 +45,16 @@ export function CapabilitiesRedirect(props: { tab: TabKey }) {
 }
 
 export function CapabilitiesPage() {
-  const { can } = usePerm();
+  const { canAnyTeam } = usePerm();
   const { me, loading } = useMe();
   const [params, setParams] = useSearchParams();
   const active = tabOf(params.get('tab'));
 
   // 装载中不判定（RequirePermRoute 同款——避免误落 403 页闪现）
   if (me == null && loading) return null;
-  if (!CAPABILITY_CODES.some((c) => can(c, 'team'))) return <ForbiddenPage />;
+  // 入页门控（item 45 FE-3 收口）：任一团队持任一码并集（canAnyTeamPerm 单源，
+  // 与 menus.ts 团队域节点/路由守卫同判），不再锚 currentTeam
+  if (!canAnyTeam(CAPABILITY_CODES)) return <ForbiddenPage />;
 
   return (
     <div className="flex h-full flex-col">

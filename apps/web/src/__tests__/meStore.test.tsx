@@ -6,6 +6,7 @@ import { ApiClient } from '@/api/client';
 import { ApiClientProvider } from '@/api/context';
 import {
   DEAD_SCOPE_DEBOUNCE_MS,
+  canAnyTeamPerm,
   clearMe,
   fetchMe,
   noteDeadScope,
@@ -226,6 +227,69 @@ describe('can：运行时防御（非法入参恒 false）', () => {
     expect(result.current.can('', 'tenant')).toBe(false);
     expect(result.current.can(123 as unknown as string, 'tenant')).toBe(false);
     expect(result.current.can(undefined as unknown as string, 'platform')).toBe(false);
+  });
+});
+
+describe('canAnyTeamPerm / canAnyTeam（item 45 FE-2/FE-3：团队域并集判码单源）', () => {
+  const twoTeamFixture = {
+    ...meDtoFixture(),
+    teams: [
+      {
+        id: 'tm-1',
+        tenantId: 't-1',
+        tenantName: '租户一',
+        name: '团队一',
+        roleCode: 'team_admin',
+        roleName: '团队管理员',
+        perms: [] as string[],
+      },
+      {
+        id: 'tm-2',
+        tenantId: 't-1',
+        tenantName: '租户一',
+        name: '团队二',
+        roleCode: 'team_admin',
+        roleName: '团队管理员',
+        perms: ['provider:read'],
+      },
+    ],
+  };
+
+  it('任一团队持任一码即 true（首团队缺码次团队有码不误杀）；全缺码 false', async () => {
+    tokenStore.save('a', 'r');
+    await fetchMe(clientOf(twoTeamFixture));
+    const { result } = renderHook(() => usePerm(), { wrapper: wrapperOf().wrapper });
+    expect(result.current.canAnyTeam(['provider:read'])).toBe(true);
+    expect(result.current.canAnyTeam(['provider:read', 'menu:projects'])).toBe(true);
+    expect(result.current.canAnyTeam(['menu:projects'])).toBe(false);
+  });
+
+  it('运行时防御：码组全空 / 非字符串元素恒 false，不抛错', async () => {
+    tokenStore.save('a', 'r');
+    await fetchMe(clientOf(twoTeamFixture));
+    const { result } = renderHook(() => usePerm(), { wrapper: wrapperOf().wrapper });
+    expect(result.current.canAnyTeam([])).toBe(false);
+    expect(result.current.canAnyTeam(['' as string, 123 as unknown as string])).toBe(false);
+  });
+
+  it('码源未下发（teams/tenants 均空）fail-open true；有租户零团队 fail-closed false', async () => {
+    tokenStore.save('a', 'r');
+    await fetchMe(clientOf({ userId: 'u-9', tenantId: 't-9', username: 'legacy', isAdmin: false }));
+    const { result } = renderHook(() => usePerm(), { wrapper: wrapperOf().wrapper });
+    expect(result.current.canAnyTeam(['provider:read'])).toBe(true);
+    tokenStore.save('a', 'r');
+    await fetchMe(clientOf({ ...meDtoFixture(), teams: [] }));
+    const { result: r2 } = renderHook(() => usePerm(), { wrapper: wrapperOf().wrapper });
+    expect(r2.current.canAnyTeam(['provider:read'])).toBe(false);
+  });
+
+  it('纯函数面：me=null 恒 false（未登录不触发 fail-open）；平台管理员零码源 true', () => {
+    expect(canAnyTeamPerm(null, ['provider:read'])).toBe(false);
+    expect(
+      canAnyTeamPerm({ ...meDtoFixture(), isPlatformAdmin: true, tenants: [], teams: [] }, [
+        'provider:read',
+      ]),
+    ).toBe(true);
   });
 });
 

@@ -72,13 +72,22 @@ describe('visible_menus_follow_perm_codes', () => {
     expect(denied.find((m) => m.key === 'teamMembers')).toBeUndefined();
   });
 
-  it('无上下文（无租户/无团队）时租户与团队菜单整体不可见', () => {
-    const noTenant = visibleMenus(makeMe({ tenantPerms: ['menu:teams'], teamPerms: ['menu:team_members'] }), null, null);
-    expect(noTenant).toHaveLength(0);
-    // 有租户但无团队：团队菜单不可见，租户菜单可见
-    const noTeam = visibleMenus(makeMe({ tenantPerms: ['menu:teams'], teamPerms: ['menu:team_members'] }), 't-1', null);
+  it('FE-2 并集判码后：团队菜单不系当前上下文（teamId=null 仍按任一团队持码可见），租户菜单仍系当前租户', () => {
+    // 团队域判定链已换 canAnyTeamPerm（任一团队持码并集）——teamId=null 不再整组隐藏
+    const noTenant = visibleMenus(
+      makeMe({ tenantPerms: ['menu:teams'], teamPerms: ['menu:team_members'] }),
+      null,
+      null,
+    );
+    expect(noTenant.map((m) => m.key)).toEqual(['teamMembers']);
+    // 有租户无团队上下文：租户菜单照常可见，团队菜单按并集（tm-1 持码）可见
+    const noTeam = visibleMenus(
+      makeMe({ tenantPerms: ['menu:teams'], teamPerms: ['menu:team_members'] }),
+      't-1',
+      null,
+    );
     expect(noTeam.map((m) => m.key)).toContain('teams');
-    expect(noTeam.map((m) => m.key)).not.toContain('teamMembers');
+    expect(noTeam.map((m) => m.key)).toContain('teamMembers');
   });
 
   it('team_member 无 menu 码时仅见资源 read 码入口（FE3：provider:read → 模型供应商）', () => {
@@ -131,5 +140,82 @@ describe('visible_menus_perm_any（能力管理三合一：任一命中语义）
     expect(denied.map((m) => m.key)).not.toContain('skills');
     expect(denied.map((m) => m.key)).not.toContain('mcpServers');
     expect(denied.map((m) => m.key)).not.toContain('plugins');
+  });
+});
+
+describe('visible_menus_team_union（item 45 FE-2：团队域入口并集判码）', () => {
+  /** 双团队夹具：首团队/次团队权限集可分离（误杀修复锚的核心形状）。 */
+  function makeTwoTeamMe(perms: { first: string[]; second: string[] }): Me {
+    const base = makeMe({ teamPerms: perms.first });
+    return {
+      ...base,
+      teams: [
+        { ...base.teams[0]!, perms: [...perms.first] },
+        {
+          id: 'tm-2',
+          tenantId: 't-1',
+          tenantName: '租户一',
+          name: '团队二',
+          roleCode: 'team_admin',
+          roleName: '团队管理员',
+          perms: [...perms.second],
+        },
+      ],
+    };
+  }
+
+  it('首团队缺码、次团队有码 → 入口可见（误杀修复锚：聚合端点本服务成员集语义）', () => {
+    const menus = visibleMenus(
+      makeTwoTeamMe({ first: [], second: ['provider:read'] }),
+      't-1',
+      'tm-1',
+    );
+    expect(menus.map((m) => m.key)).toContain('providers');
+    // permAny 节点同款：首团队零码、次团队持 skill:read → 能力管理可见
+    const cap = visibleMenus(
+      makeTwoTeamMe({ first: ['session:create'], second: ['skill:read'] }),
+      't-1',
+      'tm-1',
+    );
+    expect(cap.map((m) => m.key)).toContain('capabilities');
+  });
+
+  it('两团队皆缺码 → 入口隐藏（fail-closed 负例）', () => {
+    const denied = visibleMenus(
+      makeTwoTeamMe({ first: ['session:create'], second: ['session:create'] }),
+      't-1',
+      'tm-1',
+    );
+    expect(denied.map((m) => m.key)).not.toContain('providers');
+    expect(denied.map((m) => m.key)).not.toContain('capabilities');
+    expect(denied.map((m) => m.key)).not.toContain('projects');
+    expect(denied.map((m) => m.key)).not.toContain('teamMembers');
+  });
+
+  it('平台管理员（零团队零码源）→ 团队域入口可见（与 aggregate 会话入口同款口径）', () => {
+    const admin = visibleMenus(
+      makeMe({ isPlatformAdmin: true, withTenant: false, withTeam: false }),
+      null,
+      null,
+    );
+    expect(admin.map((m) => m.key)).toContain('providers');
+    expect(admin.map((m) => m.key)).toContain('teamMembers');
+  });
+
+  it('码源未下发（teams/tenants 均空、非平台管理员）→ fail-open 团队域入口可见（cortex 模式 6，与路由守卫两链对齐）', () => {
+    const degraded = visibleMenus(makeMe({ withTenant: false, withTeam: false }), null, null);
+    expect(degraded.map((m) => m.key)).toContain('providers');
+    expect(degraded.map((m) => m.key)).toContain('capabilities');
+  });
+
+  it('码源已下发（有租户）但零团队归属 → 团队域入口隐藏（无可列团队，fail-closed 负例）', () => {
+    const zeroTeams = visibleMenus(
+      makeMe({ withTeam: false, tenantPerms: ['menu:teams'] }),
+      't-1',
+      null,
+    );
+    expect(zeroTeams.map((m) => m.key)).not.toContain('providers');
+    expect(zeroTeams.map((m) => m.key)).not.toContain('teamMembers');
+    expect(zeroTeams.map((m) => m.key)).not.toContain('capabilities');
   });
 });

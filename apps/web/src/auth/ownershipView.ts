@@ -26,7 +26,11 @@ export function resolveTenantNameByTeam(me: Me | null, id: string | null | undef
 /** 行内 tenantId → 租户名（ProjectDto/TeamDto 行自带 tenantId 的面用：me.tenants 直
  * join，回落 me.teams 反查 tenantName；join 不中 / id 空 → '—'）。 */
 export function resolveTenantNameById(me: Me | null, id: string | null | undefined): string {
-  return me?.tenants.find((t) => t.id === id)?.name ?? me?.teams.find((t) => t.tenantId === id)?.tenantName ?? DASH;
+  return (
+    me?.tenants.find((t) => t.id === id)?.name ??
+    me?.teams.find((t) => t.tenantId === id)?.tenantName ??
+    DASH
+  );
 }
 
 export interface OwnershipView {
