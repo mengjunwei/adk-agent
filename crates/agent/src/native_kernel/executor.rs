@@ -425,6 +425,59 @@ struct AgentCacheEntry {
 }
 
 // ---------------------------------------------------------------------------
+// 附件元数据行（模型可见 fileId 暴露面，单源）
+// ---------------------------------------------------------------------------
+
+/// 单附件的模型可见元数据行：`[附件 file {id}: {mime}]`。
+///
+/// 背景（视觉四工具可用性缺陷的修法 ②）：带图消息的 fileId 只活在 InlineData
+/// part 的 uri/annotations 里，而那是 adk 内部元数据、三 provider convert 均
+/// 不外发——模型看得见图、看不到 ID，视觉工具（要求显式或可缺省 fileId）无从
+/// 引用。本行以 Text part 形态把 ID 放进模型上下文（与 board digest 注入行同
+/// 形态先例），agent 可自助引用；视觉工具错误文案与本格式互为指认。
+///
+/// **单源纪律**：本函数被三处消费——`user_content_of` 注入、`steer_content`
+/// 注入、attempt 恢复判据 [`expected_user_text_of`] 构造。恢复判据按持久化
+/// user 事件文本与本函数产出做精确相等比对（M-P1-5），任何格式漂移都会让
+/// 崩溃恢复窗口重发用户消息——改格式必须三处同步（同文件内强制同源）。
+pub(crate) fn attachment_note_line(a: &attachments::AttachmentInput) -> String {
+    format!("[附件 file {}: {}]", a.id, a.mime_type)
+}
+
+/// 全部附件的元数据行块（多附件 "\n" 连接；无附件为空串）。
+pub(crate) fn attachment_note_lines(atts: &[attachments::AttachmentInput]) -> String {
+    atts.iter()
+        .map(attachment_note_line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// attempt 恢复判据的期望 user 文本（M-P1-5 `user_turn_already_persisted`
+/// fallback 分支的 expected 侧构造，单源）：非空消息文本 + 附件元数据行块。
+///
+/// 形态必须与 codec 落库拼接一致（`session::store::codec::event_to_row` 把全部
+/// Text part 以 "\n" 连接进 text 列）：user_content_of 的 text parts 序 = 非空
+/// 消息 + 每附件一条元数据行，故 expected = 消息（join ""——多消息场景本就与
+/// codec 的 join "\n" 不等，既有取舍不动）+ "\n" + 元数据行块。板摘要等
+/// post-注入文本（inject_board_once）不在 expected 内——含板会话在该恢复窗口
+/// 本就不相等（既有行为，非本函数引入的回归）。纯图 run（零消息）恒空串——
+/// 判据按空 expected 早退 false，行为与改动前一致。
+pub(crate) fn expected_user_text_of(input: &RunInput) -> String {
+    let msgs = input
+        .messages
+        .iter()
+        .filter(|m| !m.text.trim().is_empty())
+        .map(|m| m.text.as_str())
+        .collect::<Vec<_>>()
+        .join("");
+    let notes = attachment_note_lines(&input.attachments);
+    if msgs.is_empty() || notes.is_empty() {
+        return msgs;
+    }
+    format!("{msgs}\n{notes}")
+}
+
+// ---------------------------------------------------------------------------
 // NativeExecutor
 // ---------------------------------------------------------------------------
 
@@ -865,6 +918,17 @@ impl NativeExecutor {
                 }
             }
             parts.extend(norm);
+            // 附件元数据行（模型可见 fileId 暴露面）：uri/annotations 是 adk 内部
+            // 元数据、三 provider convert 不外发（上行注释），模型此前无从得知
+            // 附件 ID——视觉四工具（vision_describe/crop/redact/annotate）要求
+            // 显式 fileId 时只能瞎猜（QA 三轮实测 blocked）。本行把 ID 以文本
+            // 形态放进模型上下文（与 board digest 注入行同形态先例），agent 可
+            // 自助引用；格式即视觉工具错误文案指认的「[附件 file …] 标记」。
+            // 行文本经 [`attachment_note_line`] 单源——attempt 恢复判据
+            //（`expected_user_text_of`）必须同源，否则恢复幂等比对漂移。
+            parts.push(Part::Text {
+                text: attachment_note_line(a),
+            });
         }
         Ok(Content {
             role: "user".into(),
@@ -1246,13 +1310,7 @@ impl NativeExecutor {
                     }
                 }
             }
-            let expected_user_text = input
-                .messages
-                .iter()
-                .filter(|m| !m.text.trim().is_empty())
-                .map(|m| m.text.as_str())
-                .collect::<Vec<_>>()
-                .join("");
+            let expected_user_text = expected_user_text_of(&input);
             let base_event_count = record
                 .input
                 .get("base_event_count")
@@ -2197,7 +2255,15 @@ impl SteerBridge {
         }
         for a in atts {
             match self.deps.attachments.normalize(a).await {
-                Ok(parts) => content.parts.extend(parts),
+                Ok(parts) => {
+                    content.parts.extend(parts);
+                    // 附件元数据行（模型可见 fileId 暴露面——与 run 侧
+                    // user_content_of 同一单源；steer 事件带 SteeringMarker，
+                    // 恢复判据显式跳过 steer 行，无幂等比对耦合）。
+                    content.parts.push(Part::Text {
+                        text: attachment_note_line(a),
+                    });
+                }
                 Err(e) => {
                     tracing::warn!(
                         attachment_id = %a.id,
@@ -2324,5 +2390,110 @@ impl SteerBridge {
             // 绝不在此标记已投递防丢消息。
             Err(e) => Err(e),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 附件元数据行三方一致性锁（视觉四工具可用性修复的幂等护栏）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod attachment_note_consistency_tests {
+    use super::{attachment_note_line, attachment_note_lines, expected_user_text_of};
+    use crate::RunInput;
+    use adk_core::{Content, Event, Part};
+    use uuid::Uuid;
+
+    fn input_of(msgs: &[&str], n_atts: usize) -> RunInput {
+        RunInput {
+            run_id: "r".into(),
+            trace_id: "t".into(),
+            messages: msgs
+                .iter()
+                .map(|t| wire::dto::RunMessage {
+                    role: "user".into(),
+                    text: (*t).into(),
+                })
+                .collect(),
+            attachments: (0..n_atts)
+                .map(|i| attachments::AttachmentInput {
+                    id: Uuid::now_v7(),
+                    filename: String::new(),
+                    mime_type: if i % 2 == 0 {
+                        "image/png".to_string()
+                    } else {
+                        "application/pdf".to_string()
+                    },
+                    bytes: vec![1, 2, 3],
+                })
+                .collect(),
+            model_override: None,
+            thinking: false,
+        }
+    }
+
+    /// 锁「expected_user_text_of == codec event_to_row 的 text 列拼接」：恢复
+    /// 判据 fallback 分支按持久化 user 事件文本精确相等比对（M-P1-5）——注记
+    /// 行单源与 codec join "\n" 漂移即重发用户消息。单消息形态（判据主命中面）
+    /// 必须精确相等；纯图 run（零消息）expected 恒空（判据早退 false，行为
+    /// 与无注记时代一致）；多消息形态沿用既有 join 差异（登记取舍，非本护栏面）。
+    #[test]
+    fn expected_user_text_matches_codec_text_column_join() {
+        // 单消息 + 双附件（图在前文档在后——user_content_of 的 text parts 序）
+        let input = input_of(&["看这张图"], 2);
+        let expected = expected_user_text_of(&input);
+        let notes = attachment_note_lines(&input.attachments);
+        assert_eq!(
+            expected,
+            format!("看这张图\n{notes}"),
+            "expected = 消息+元数据行块"
+        );
+        // codec 拼接模拟：Text parts 序 = 非空消息 + 每附件一条注记行
+        let text_parts: Vec<String> = input
+            .messages
+            .iter()
+            .filter(|m| !m.text.trim().is_empty())
+            .map(|m| m.text.clone())
+            .chain(input.attachments.iter().map(attachment_note_line))
+            .collect();
+        let mut ev = Event::new("root");
+        ev.llm_response.content = Some(Content {
+            role: "user".into(),
+            parts: text_parts
+                .into_iter()
+                .map(|text| Part::Text { text })
+                .collect(),
+        });
+        let row = session::store::codec::event_to_row(&ev, "");
+        assert_eq!(
+            row.text.as_deref(),
+            Some(expected.as_str()),
+            "codec text 列拼接 == 恢复判据 expected（三方一致性）"
+        );
+        // fence 侧从事件 parts 取回：row_to_event 把 text 列重组为**单个**
+        // Text part（codec.rs 读侧），fence 对 parts join "" 即原串（fence.rs
+        // 恢复判据 fallback 比对式）——trim 后与 expected 精确相等
+        let persisted = row.text.as_deref().unwrap_or_default();
+        assert_eq!(
+            persisted.trim(),
+            expected.trim(),
+            "fence fallback 比对面精确相等"
+        );
+    }
+
+    #[test]
+    fn empty_messages_keep_empty_expected_pure_image_runs() {
+        let input = input_of(&[], 1);
+        assert!(
+            expected_user_text_of(&input).is_empty(),
+            "纯图 run expected 恒空——判据空早退语义不变"
+        );
+    }
+
+    #[test]
+    fn no_attachments_keeps_message_only_expected() {
+        let input = input_of(&["纯文本"], 0);
+        assert_eq!(expected_user_text_of(&input), "纯文本", "无附件形态零变化");
+        assert!(attachment_note_lines(&[]).is_empty());
     }
 }
