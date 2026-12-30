@@ -110,6 +110,11 @@ plugin.workspace = true                        # 插件域（上传安装/启停
 workspace.workspace = true                     # item229 P1 worktree 基座（L2.5 会话隔离 crate——glue 消费面）
 serde.workspace = true
 serde_json.workspace = true
+# 工具参数 schema 用 1.x（workspace 统一 0.8 的例外，tools/builtin 同款口径）：
+# adk-tool FunctionTool::with_parameters_schema 的 JsonSchema trait 边界是 adk-tool 的
+# schemars 1.x，且 1.x derive 展开硬编码 `schemars::` 路径不能 rename——视觉四工具
+# 声明下发参数定义（真机 GLM 嵌套参数形态退化根治，tools/builtin/code.rs 同款先例）
+schemars = "1"
 chrono.workspace = true             # ApprovalRequest.created_at（shell Ask 等待表登记）
 base64.workspace = true             # browser 二进制产物落盘装饰（pdf_base64/base64_image 解码）
 board.workspace = true              # board 域存储（二期 P4：板工具/run 前注入/purge）

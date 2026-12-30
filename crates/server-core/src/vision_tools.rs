@@ -359,6 +359,86 @@ async fn load_source_image(
         .map_err(|e| adk_tool_error("tool.vision.decode_failed", e.to_string()))
 }
 
+// ---------------------------------------------------------------------------
+// 工具参数 schema（真机 GLM 嵌套参数形态退化根治，tools/builtin/code.rs 同款）：
+// FunctionTool::new 默认 parameters_schema=None——模型侧工具声明无 parameters
+// 字段，嵌套对象/数值形态只能从散文描述猜。真机实证（会话 01a2c663，部署
+// 64943be）：带 fileId 的 crop/redact/annotate 调用嵌套参数整段退化（bbox 缺
+// 键/regions 整段缺失/数值字符串化 → tool.vision.invalid_arguments 三连），
+// 模型自收敛出「带 fileId 嵌套必丢」的迷信规律（试错 ~90s/9 次失败调用）——
+// 真因是声明面无 schema + 解析面零宽容，与 fileId 本身无关（省缺省时模型恰好
+// 发了正确形态）。with_parameters_schema 双效（上游 adk-tool arguments.rs 同款
+// 语义移植）：① 声明下发参数定义——provider 侧 SchemaAdapter 正规化后随工具
+// 声明下发，模型拿到正式 JSON Schema（类型/必填/嵌套结构），退化源头治理；
+// ② ArgumentCheck 执行前 coerce_integral_floats（3.0→3 整数浮点归一）。
+// lenient=true：不启用 close_object_schemas 严格拒绝——视觉消费方是弱模型，
+// 残余畸形（数值字符串化/嵌套对象字符串化）由 handler 宽容 coerce（number_of/
+// bbox_of/regions_of）+ 带期望形态示例的错误文案兜（可用性优先；与 code.rs 的
+// strict 选择差异登记：那边失败形态是空参数声明缺失、这边是嵌套形态畸形）。
+// ---------------------------------------------------------------------------
+
+/// bbox 源像素坐标（四值必填浮点；handler 对数字字符串宽容）。
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct BBoxSpec {
+    /// Left edge in source pixels.
+    pub x0: f64,
+    /// Top edge in source pixels.
+    pub y0: f64,
+    /// Right edge in source pixels.
+    pub x1: f64,
+    /// Bottom edge in source pixels.
+    pub y1: f64,
+}
+
+/// vision_describe 参数。
+#[derive(serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct VisionDescribeArgs {
+    /// Image handle: an attachment UUID from the "[附件 file …]" marker, or the
+    /// `sha256:` digest an earlier vision tool returned. Omit = the session's
+    /// most recent image.
+    #[serde(default)]
+    pub file_id: Option<String>,
+    /// The question or instruction about the image.
+    pub prompt: String,
+}
+
+/// vision_crop 参数。
+#[derive(serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct VisionCropArgs {
+    /// Image handle (attachment UUID or `sha256:` digest); omit = the session's
+    /// most recent image.
+    #[serde(default)]
+    pub file_id: Option<String>,
+    /// Region to keep, in source pixels.
+    pub bbox: BBoxSpec,
+}
+
+/// vision_redact 参数。
+#[derive(serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct VisionRedactArgs {
+    /// Image handle (attachment UUID or `sha256:` digest); omit = the session's
+    /// most recent image.
+    #[serde(default)]
+    pub file_id: Option<String>,
+    /// Regions to fill solid black, each in source pixels.
+    pub regions: Vec<BBoxSpec>,
+}
+
+/// vision_annotate 参数。
+#[derive(serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct VisionAnnotateArgs {
+    /// Image handle (attachment UUID or `sha256:` digest); omit = the session's
+    /// most recent image.
+    #[serde(default)]
+    pub file_id: Option<String>,
+    /// Regions to outline, each in source pixels.
+    pub regions: Vec<BBoxSpec>,
+}
+
 /// vision_describe：图像问答（governed describe——图像经出站门放行，规则与审计
 /// 一处裁决；区域定位按后端适配器能力，无适配器时框架拒答区域不瞎猜坐标系）。
 pub(crate) fn vision_describe_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
@@ -366,11 +446,13 @@ pub(crate) fn vision_describe_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
         FunctionTool::new(
             "vision_describe",
             "Ask a vision model about an image (independent of the main conversation). \
-             Args: fileId (optional — the image: an attachment UUID shown in the \
+             Args: fileId (optional — an attachment UUID shown in the \
              \"[附件 file …]\" marker of the message that carried the image, or the \
              `sha256:` digest an earlier vision tool returned; omitted = the \
              session's most recent image), prompt (the question or \
-             instruction). Returns the answer text.",
+             instruction). Returns the answer text. \
+             Example: {\"prompt\": \"What is in this image?\"} or \
+             {\"fileId\": \"01921b2a-…\", \"prompt\": \"图里是什么？\"}.",
             move |ctx: Arc<dyn ToolContext>, args: Value| {
                 let deps = Arc::clone(&deps);
                 async move {
@@ -414,7 +496,9 @@ pub(crate) fn vision_describe_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
             },
         )
         .with_read_only(true)
-        .with_effect(ToolEffect::ReadOnly),
+        .with_effect(ToolEffect::ReadOnly)
+        .with_parameters_schema::<VisionDescribeArgs>()
+        .with_lenient_args(true),
     )
 }
 
@@ -466,15 +550,48 @@ async fn store_edited(
     }))
 }
 
+/// 数字宽容读取（owner 口径「数字字符串宽容 coerce」）：JSON 数字直取；数字
+/// 字符串 parse——弱模型在嵌套对象里把坐标发成 "0" 的形态照常反序列化（框架
+/// 参数校验层只 coerce 整数浮点 3.0→3，字符串数字是残余面，由本层收口）。
+fn number_of(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
 /// bbox 参数解析（{x0,y0,x1,y1} 源像素浮点；非法即工具错误——模型可自纠重发）。
+/// 宽容面：bbox 可为 JSON 串编码的对象（弱模型字符串化形态还原）、坐标可为
+/// 数字字符串；错误文案恒带期望形态示例（模型自纠所需，真机 01a2c663 轮教训
+/// ——裸「必填」文案让模型试错 9 次）。
 fn bbox_of(v: &Value, label: &str) -> adk_core::Result<BBox> {
+    const SHAPE: &str = r#"{"x0":0,"y0":0,"x1":100,"y1":80}"#;
+    let hint = |detail: String| {
+        adk_tool_error(
+            "tool.vision.invalid_arguments",
+            format!("{detail}；期望形态：{label} = {SHAPE}（源像素坐标，数字可为字符串）"),
+        )
+    };
+    // 字符串化形态还原（弱模型把嵌套对象发成 JSON 串编码）——owned 中转避免
+    // match 臂临时值借用。
+    let decoded;
+    let obj: &Value = match v {
+        Value::Object(_) => v,
+        Value::String(s) => {
+            decoded = serde_json::from_str::<Value>(s.trim()).map_err(|_| {
+                hint(format!(
+                    "{label} 需为对象（收到字符串但不是 JSON 对象编码）"
+                ))
+            })?;
+            &decoded
+        }
+        _ => return Err(hint(format!("{label} 需为对象"))),
+    };
     let read = |k: &str| -> adk_core::Result<f64> {
-        v.get(k).and_then(Value::as_f64).ok_or_else(|| {
-            adk_tool_error(
-                "tool.vision.invalid_arguments",
-                format!("{label}.{k} 必填（数字，源像素坐标）"),
-            )
-        })
+        obj.get(k)
+            .and_then(number_of)
+            .ok_or_else(|| hint(format!("{label}.{k} 必填（数字，源像素坐标）")))
     };
     let (x0, y0, x1, y1) = (read("x0")?, read("y0")?, read("x1")?, read("y1")?);
     Ok(BBox::new(x0 as f32, y0 as f32, x1 as f32, y1 as f32))
@@ -500,26 +617,35 @@ async fn run_edit(
 }
 
 /// 编辑工具入参的原始 fileId 串（缺省/显式均可——解析统一走
-/// [`resolve_file_id`]：显式直用兼容 + 缺省回会话最近一张图）。
+/// [`resolve_file_id`]：显式直用兼容 + 缺省回会话最近一张图）。数字形态宽容
+/// 归一（弱模型把句柄发成 JSON 数字的残余形态——to_string 后 UUID 解析自然
+/// 拒绝或收敛，不静默降缺省）。
 fn raw_file_id_of(args: &Value) -> String {
-    args.get("fileId")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string()
+    match args.get("fileId") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
 }
 
+/// regions 参数解析（对象数组，元素经 [`bbox_of`]）；字符串化数组宽容还原，
+/// 错误文案带期望形态示例。
 fn regions_of(args: &Value) -> adk_core::Result<Vec<BBox>> {
-    let arr = args
-        .get("regions")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            adk_tool_error(
-                "tool.vision.invalid_arguments",
-                "regions 必填（[{x0,y0,x1,y1}, …]）".into(),
-            )
-        })?;
+    const SHAPE: &str = r#"[{"x0":0,"y0":0,"x1":100,"y1":80}, …]"#;
+    let hint = |detail: String| {
+        adk_tool_error(
+            "tool.vision.invalid_arguments",
+            format!("{detail}；期望形态：regions = {SHAPE}（源像素坐标）"),
+        )
+    };
+    let arr = match args.get("regions") {
+        Some(Value::Array(a)) => a.clone(),
+        Some(Value::String(s)) => serde_json::from_str::<Vec<Value>>(s.trim())
+            .map_err(|_| hint("regions 需为数组（收到字符串但不是 JSON 数组编码）".into()))?,
+        _ => return Err(hint("regions 必填（数组）".into())),
+    };
     let mut out = Vec::with_capacity(arr.len());
-    for r in arr {
+    for r in &arr {
         out.push(bbox_of(r, "region")?);
     }
     Ok(out)
@@ -530,18 +656,24 @@ pub(crate) fn vision_crop_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
     Arc::new(
         FunctionTool::new(
             "vision_crop",
-            "Crop an image to a box. Args: fileId (optional — an image attachment \
+            "Crop an image to a box. Args: fileId (optional — an attachment \
              UUID from the \"[附件 file …]\" marker, or the `sha256:` digest an \
              earlier vision tool returned; omitted = the session's \
              most recent image), bbox {x0,y0,x1,y1} (source pixels). Returns \
-             the new attachment's fileId and digest.",
+             the new attachment's fileId and digest. \
+             Example: {\"fileId\": \"01921b2a-…\", \"bbox\": \
+             {\"x0\": 0, \"y0\": 0, \"x1\": 200, \"y1\": 120}}.",
             move |ctx: Arc<dyn ToolContext>, args: Value| {
                 let deps = Arc::clone(&deps);
                 async move {
                     let file_id = resolve_file_id(&deps, &ctx, &raw_file_id_of(&args)).await?;
                     let bbox = bbox_of(
                         args.get("bbox").ok_or_else(|| {
-                            adk_tool_error("tool.vision.invalid_arguments", "bbox 必填".into())
+                            adk_tool_error(
+                                "tool.vision.invalid_arguments",
+                                "bbox 必填；期望形态：bbox = {\"x0\":0,\"y0\":0,\"x1\":100,\"y1\":80}（源像素坐标）"
+                                    .into(),
+                            )
                         })?,
                         "bbox",
                     )?;
@@ -550,7 +682,9 @@ pub(crate) fn vision_crop_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
             },
         )
         .with_read_only(true)
-        .with_effect(ToolEffect::ReadOnly),
+        .with_effect(ToolEffect::ReadOnly)
+        .with_parameters_schema::<VisionCropArgs>()
+        .with_lenient_args(true),
     )
 }
 
@@ -560,11 +694,13 @@ pub(crate) fn vision_redact_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
         FunctionTool::new(
             "vision_redact",
             "Redact regions of an image by filling them solid black \
-             (irreversible). Args: fileId (optional — an image attachment UUID \
+             (irreversible). Args: fileId (optional — an attachment UUID \
              from the \"[附件 file …]\" marker, or the `sha256:` digest an \
              earlier vision tool returned; omitted = the session's most \
-             recent image), regions: [{x0,y0,x1,y1}, …]. Returns the new \
-             attachment's fileId and digest.",
+             recent image), regions: array of {x0,y0,x1,y1} boxes in source \
+             pixels. Returns the new attachment's fileId and digest. \
+             Example: {\"fileId\": \"01921b2a-…\", \"regions\": \
+             [{\"x0\": 10, \"y0\": 10, \"x1\": 90, \"y1\": 40}]}.",
             move |ctx: Arc<dyn ToolContext>, args: Value| {
                 let deps = Arc::clone(&deps);
                 async move {
@@ -578,7 +714,9 @@ pub(crate) fn vision_redact_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
             },
         )
         .with_read_only(true)
-        .with_effect(ToolEffect::ReadOnly),
+        .with_effect(ToolEffect::ReadOnly)
+        .with_parameters_schema::<VisionRedactArgs>()
+        .with_lenient_args(true),
     )
 }
 
@@ -588,11 +726,13 @@ pub(crate) fn vision_annotate_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
         FunctionTool::new(
             "vision_annotate",
             "Draw red box outlines over regions of an image (pixels inside \
-             unchanged). Args: fileId (optional — an image attachment UUID from \
+             unchanged). Args: fileId (optional — an attachment UUID from \
              the \"[附件 file …]\" marker, or the `sha256:` digest an earlier \
              vision tool returned; omitted = the session's most recent \
-             image), regions: [{x0,y0,x1,y1}, …]. Returns the new attachment's \
-             fileId and digest.",
+             image), regions: array of {x0,y0,x1,y1} boxes in source \
+             pixels. Returns the new attachment's fileId and digest. \
+             Example: {\"regions\": [{\"x0\": 10, \"y0\": 10, \
+             \"x1\": 90, \"y1\": 40}]}.",
             move |ctx: Arc<dyn ToolContext>, args: Value| {
                 let deps = Arc::clone(&deps);
                 async move {
@@ -617,7 +757,9 @@ pub(crate) fn vision_annotate_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
             },
         )
         .with_read_only(true)
-        .with_effect(ToolEffect::ReadOnly),
+        .with_effect(ToolEffect::ReadOnly)
+        .with_parameters_schema::<VisionAnnotateArgs>()
+        .with_lenient_args(true),
     )
 }
 
@@ -848,6 +990,10 @@ mod tests {
         vision_describe_default_absent_guides_error().await;
         vision_describe_malformed_file_id_teaches_marker_form().await;
         vision_digest_handle_chains_from_edit_result().await;
+        vision_edit_tools_accept_file_id_with_nested_args().await;
+        vision_edit_tools_coerce_stringified_args().await;
+        vision_edit_tool_defaults_when_file_id_omitted().await;
+        vision_tools_declare_parameter_schemas().await;
     }
 
     async fn vision_describe_answers_via_governed_runtime() {
@@ -1356,6 +1502,318 @@ mod tests {
             "digest 句柄经 describer 一轮模型调用"
         );
         llm::test_support::reset_default();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归锁 ④-a（fileId 与嵌套参数同传契约 + 真机退化形态锁）。
+    ///
+    /// 如实口径（定点评审 D1 纠偏）：前两段（crop/redact/annotate 良构对象
+    /// 数字形态 + fileId）锁的是「fileId 与嵌套参数同传照常工作」的主契约
+    /// ——该形态在修复前的旧代码上也成功（无 schema 校验、数字照单全收），
+    /// 对本次修复零区分度，不作「修复前失败」宣称。真机实证（会话
+    /// 01a2c663）是 GLM 在多参数嵌套调用下的**形态退化**：缺键/整段缺失/
+    /// 数值字符串化——后段退化腿锁修复真区分面：数值字符串化与字符串化
+    /// regions 在旧代码必红（as_f64/as_array 失败）、新代码经宽容 coerce
+    /// 全绿；整段缺失（bbox/regions）新旧均拒，锁新文案带期望形态示例
+    /// （模型可自纠——真机裸「必填」文案让模型试错 9 次）。
+    async fn vision_edit_tools_accept_file_id_with_nested_args() {
+        let (deps, tenant, user, session, _mock, dir) = fixture().await;
+        let ack = deps
+            .artifacts
+            .store(
+                tenant,
+                user,
+                None,
+                "nested-src.png",
+                png_bytes(10, 8, [5, 10, 15, 255]),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("上传: {e}"));
+        let ctx = || -> StdArc<dyn ToolContext> {
+            StdArc::new(TestToolCtx {
+                app: tenant.to_string(),
+                user: user.to_string(),
+                session: session.to_string(),
+            })
+        };
+        // ── 主契约段（良构形态 + fileId；对修复零区分度，防同传面回退）──
+        let crop = vision_crop_tool(Arc::clone(&deps));
+        let out = crop
+            .execute(
+                ctx(),
+                serde_json::json!({
+                    "fileId": ack.id,
+                    "bbox": { "x0": 0, "y0": 0, "x1": 5, "y1": 4 },
+                }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("crop fileId+嵌套: {e}"));
+        assert!(
+            !out["fileId"].as_str().unwrap_or_default().is_empty(),
+            "crop 成功: {out}"
+        );
+        let redact = vision_redact_tool(Arc::clone(&deps));
+        let out = redact
+            .execute(
+                ctx(),
+                serde_json::json!({
+                    "fileId": ack.id,
+                    "regions": [{ "x0": 1, "y0": 1, "x1": 3, "y1": 2 }],
+                }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("redact fileId+嵌套: {e}"));
+        assert!(
+            !out["fileId"].as_str().unwrap_or_default().is_empty(),
+            "redact 成功: {out}"
+        );
+        let annotate = vision_annotate_tool(Arc::clone(&deps));
+        let out = annotate
+            .execute(
+                ctx(),
+                serde_json::json!({
+                    "fileId": ack.id,
+                    "regions": [{ "x0": 0, "y0": 0, "x1": 10, "y1": 8 }],
+                }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("annotate fileId+嵌套: {e}"));
+        assert!(
+            !out["fileId"].as_str().unwrap_or_default().is_empty(),
+            "annotate 成功: {out}"
+        );
+        // ── 真机退化段（GLM 形态退化 × fileId 同传；修复区分面）──
+        // 退化一：数值字符串化（bbox 坐标全为字符串数字——旧码 as_f64 必红）
+        let out = crop
+            .execute(
+                ctx(),
+                serde_json::json!({
+                    "fileId": ack.id,
+                    "bbox": { "x0": "0", "y0": "0", "x1": "5", "y1": "4" },
+                }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("crop 数值字符串化 bbox 应经宽容 coerce 成功: {e}"));
+        assert!(
+            !out["fileId"].as_str().unwrap_or_default().is_empty(),
+            "数值字符串化 crop 成功: {out}"
+        );
+        // 退化二：字符串化 regions（JSON 串编码数组 + fileId 同传——旧码
+        // as_array 必红；test 2 同型腿无 fileId，本腿补同传面）
+        let out = annotate
+            .execute(
+                ctx(),
+                serde_json::json!({
+                    "fileId": ack.id,
+                    "regions": r#"[{"x0": 0, "y0": 0, "x1": 10, "y1": 8}]"#,
+                }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("annotate 字符串化 regions 应经宽容还原成功: {e}"));
+        assert!(
+            !out["fileId"].as_str().unwrap_or_default().is_empty(),
+            "字符串化 regions 同传 fileId 成功: {out}"
+        );
+        // 退化三：regions 整段缺失（新旧均拒——锁新文案带期望形态示例）
+        let err = redact
+            .execute(ctx(), serde_json::json!({ "fileId": ack.id }))
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("regions 整段缺失应拒绝"));
+        assert!(
+            err.message.contains("期望形态") && err.message.contains("regions"),
+            "整段缺失文案带期望形态示例：{err}"
+        );
+        // 退化四：bbox 整段缺失（同上——文案示例锁）
+        let err = crop
+            .execute(ctx(), serde_json::json!({ "fileId": ack.id }))
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("bbox 整段缺失应拒绝"));
+        assert!(
+            err.message.contains("期望形态") && err.message.contains("bbox"),
+            "bbox 整段缺失文案带期望形态示例：{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归锁 ④-b（残余畸形形态宽容面）：数字字符串（"0"→0.0）与嵌套对象/
+    /// 数组字符串化（JSON 串编码）照常反序列化——弱模型在 schema 下发后仍
+    /// 可能发出的形态，handler 宽容 coerce 收口。
+    async fn vision_edit_tools_coerce_stringified_args() {
+        let (deps, tenant, user, session, _mock, dir) = fixture().await;
+        let ack = deps
+            .artifacts
+            .store(
+                tenant,
+                user,
+                None,
+                "stringy-src.png",
+                png_bytes(10, 8, [5, 10, 15, 255]),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("上传: {e}"));
+        let ctx = || -> StdArc<dyn ToolContext> {
+            StdArc::new(TestToolCtx {
+                app: tenant.to_string(),
+                user: user.to_string(),
+                session: session.to_string(),
+            })
+        };
+        let crop = vision_crop_tool(Arc::clone(&deps));
+        let out = crop
+            .execute(
+                ctx(),
+                serde_json::json!({
+                    "fileId": ack.id,
+                    "bbox": r#"{"x0": "0", "y0": "0", "x1": "5", "y1": "4"}"#,
+                }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("crop 字符串化 bbox: {e}"));
+        assert!(
+            !out["fileId"].as_str().unwrap_or_default().is_empty(),
+            "crop 成功: {out}"
+        );
+        let annotate = vision_annotate_tool(Arc::clone(&deps));
+        let out = annotate
+            .execute(
+                ctx(),
+                serde_json::json!({
+                    "regions": r#"[{"x0": "0", "y0": "0", "x1": "10", "y1": "8"}]"#,
+                }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("annotate 字符串化 regions: {e}"));
+        assert!(
+            !out["fileId"].as_str().unwrap_or_default().is_empty(),
+            "annotate 成功: {out}"
+        );
+        // 宽容面外的畸形仍给期望形态示例（③ 文案带示例——可自纠）
+        let err = annotate
+            .execute(ctx(), serde_json::json!({ "regions": [{ "x0": 0 }] }))
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("缺键应拒绝"));
+        assert!(
+            err.message.contains("期望形态") && err.message.contains("y0 必填"),
+            "错误文案带期望形态示例：{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归锁 ④-c（省缺省形态——编辑工具侧）：crop 不带 fileId → 缺省解析
+    /// 最近一张图（codec 行锚主源）→ 裁剪成功，产物维度 = 锚图的 bbox。
+    async fn vision_edit_tool_defaults_when_file_id_omitted() {
+        let (deps, tenant, user, session, _mock, dir) = fixture().await;
+        let ack = deps
+            .artifacts
+            .store(
+                tenant,
+                user,
+                None,
+                "default-src.png",
+                png_bytes(8, 6, [40, 50, 60, 255]),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("上传: {e}"));
+        let ts = transcript_store_of(&deps.db, &dir);
+        append_anchored_image_turn(&ts, session, &ack.id, "要裁的图").await;
+        let tool = vision_crop_tool(Arc::clone(&deps));
+        let out = tool
+            .execute(
+                StdArc::new(TestToolCtx {
+                    app: tenant.to_string(),
+                    user: user.to_string(),
+                    session: session.to_string(),
+                }),
+                serde_json::json!({
+                    "bbox": { "x0": 0, "y0": 0, "x1": 4, "y1": 6 },
+                }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("crop 缺省执行: {e}"));
+        let file_id = out["fileId"].as_str().unwrap_or_default().to_string();
+        assert!(!file_id.is_empty(), "缺省 crop 产出新附件: {out}");
+        let (bytes, mime) = deps
+            .artifacts
+            .read(
+                user,
+                false,
+                Uuid::parse_str(&file_id).unwrap_or_else(|e| panic!("uuid: {e}")),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("产物读回: {e}"));
+        assert_eq!(mime, "image/png");
+        let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()
+            .unwrap_or_else(|e| panic!("格式: {e}"))
+            .into_dimensions()
+            .unwrap_or_else(|e| panic!("dims: {e}"));
+        assert_eq!((w, h), (4, 6), "缺省解析命中锚图（8×6 裁 4×6）：{w}×{h}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 声明面锁：四工具 parameters_schema 在场且形态正确（properties/required/
+    /// 嵌套对象类型）——模型侧工具声明携带正式 JSON Schema（本修复的根因面，
+    /// 防声明面回归回退到散文猜形态）。
+    async fn vision_tools_declare_parameter_schemas() {
+        let (deps, .., dir) = fixture().await;
+        let assert_number = |v: &Value, what: &str| {
+            assert_eq!(
+                v.get("type").and_then(Value::as_str),
+                Some("number"),
+                "{what} 应为 number 类型: {v}"
+            );
+        };
+        let describe = vision_describe_tool(Arc::clone(&deps));
+        let s = describe
+            .parameters_schema()
+            .unwrap_or_else(|| panic!("describe 应有参数 schema"));
+        assert!(
+            s["properties"]["fileId"].is_object(),
+            "describe 声明 fileId（可选）: {s}"
+        );
+        assert!(
+            s["properties"]["prompt"].is_object(),
+            "describe 声明 prompt: {s}"
+        );
+        assert!(
+            s["required"]
+                .as_array()
+                .is_some_and(|r| r.iter().any(|v| v == "prompt")),
+            "prompt 必填: {s}"
+        );
+        let crop = vision_crop_tool(Arc::clone(&deps));
+        let s = crop
+            .parameters_schema()
+            .unwrap_or_else(|| panic!("crop 应有参数 schema"));
+        assert_number(&s["properties"]["bbox"]["properties"]["x0"], "bbox.x0");
+        assert_number(&s["properties"]["bbox"]["properties"]["y1"], "bbox.y1");
+        assert!(
+            s["required"]
+                .as_array()
+                .is_some_and(|r| r.iter().any(|v| v == "bbox")),
+            "bbox 必填: {s}"
+        );
+        for tool in [
+            vision_redact_tool(Arc::clone(&deps)),
+            vision_annotate_tool(Arc::clone(&deps)),
+        ] {
+            let s = tool
+                .parameters_schema()
+                .unwrap_or_else(|| panic!("{} 应有参数 schema", tool.name()));
+            assert_number(
+                &s["properties"]["regions"]["items"]["properties"]["x0"],
+                "regions[].x0",
+            );
+            assert!(
+                s["required"]
+                    .as_array()
+                    .is_some_and(|r| r.iter().any(|v| v == "regions")),
+                "regions 必填: {s}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
