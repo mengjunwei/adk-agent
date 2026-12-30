@@ -3,6 +3,7 @@ use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::response::Response;
 use std::sync::Arc;
+use uuid::Uuid;
 pub struct Inner {
     pub cfg: config::AppConfig,
     pub db: db_core::Database,
@@ -70,6 +71,36 @@ pub struct Inner {
     /// 原生 DurableWorker 内核运行时（装配成功恒 Some——P5 起 native 是唯一执行路径；
     /// P4 起生产装配恒 Some——serve 入口对显式 false 拒绝启动，None 仅测试夹具形态）。
     pub native_kernel: Option<Arc<agent::native_kernel::NativeRuntime>>,
+    /// 项目工作区清理挂点（item229 P3 硬删级联）：项目硬删行后同批删除其受管
+    /// 工作区目录（`{data}/projects/{pid}` 主仓 + `{data}/worktrees/{pid}` 会话
+    /// worktree 层）。server-core WorkspaceGlue 实现并装配直填（同 audit_query
+    /// 直填惯例——http-api 不反向依赖 server-core）；None = 未装配（测试夹具
+    /// 形态）——删除路由跳过级联（DB 行删除不受影响，目录或留维护面无主回收）。
+    pub project_workspace_cleaner: Option<Arc<dyn ProjectWorkspaceCleaner>>,
+}
+
+/// 项目工作区清理协议面（item229 P3 硬删级联，D-2 裁定：目录同批硬删+审计）。
+/// 实现方负责受管边界防误删（pid 段校验 + 数据根前缀校验 + 存在性检查）与
+/// per-project 串行锁（与 acquire/维护互斥）；失败语义 = Err 上抛（DB 行已删，
+/// 调用方只落审计与告警，不回滚不阻断删除响应）。
+pub trait ProjectWorkspaceCleaner: Send + Sync {
+    /// 同批删除项目受管工作区目录，返回清理报告（审计行 detail 数据源——只含
+    /// 数据目录相对形态与计数，零宿主绝对路径出面，P2 锚化纪律）。
+    fn purge_project(
+        &self,
+        project_id: Uuid,
+    ) -> futures::future::BoxFuture<'static, util::AppResult<WorkspacePurgeOutcome>>;
+}
+
+/// 一次项目工作区清理的报告（审计/回执数据源；路径一律数据目录相对形态）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WorkspacePurgeOutcome {
+    /// 主仓层（`projects/{pid}`）是否实际删除（false = 原不存在，幂等 no-op）。
+    pub main_repo_removed: bool,
+    /// 会话 worktree 层（`worktrees/{pid}`，含 `{sid}.meta`/`.tmp-writeback`）是否实际删除。
+    pub worktree_layer_removed: bool,
+    /// 删除的会话 worktree 目录数（`.meta`/临时区不计）。
+    pub session_worktrees: usize,
 }
 
 #[derive(Clone)]

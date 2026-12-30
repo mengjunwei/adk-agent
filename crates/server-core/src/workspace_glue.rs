@@ -77,6 +77,9 @@ pub struct WorkspaceGlue {
     /// 会话项目绑定变更随下一次 acquire 生效）。
     proj_cache: std::sync::Mutex<HashMap<String, Uuid>>,
     state: std::sync::Mutex<HashMap<String, Arc<ProjectEntry>>>,
+    /// pid → 上次收历史时刻（P3③ 配额触发器的到期判定面；进程内存态——重启即
+    /// 丢，首轮维护恒收历史，保守方向）。配额关时零消费（既有每轮必收语义）。
+    last_harvest: std::sync::Mutex<HashMap<String, std::time::Instant>>,
 }
 
 impl WorkspaceGlue {
@@ -109,6 +112,7 @@ impl WorkspaceGlue {
             db,
             proj_cache: std::sync::Mutex::new(HashMap::new()),
             state: std::sync::Mutex::new(HashMap::new()),
+            last_harvest: std::sync::Mutex::new(HashMap::new()),
         }))
     }
 
@@ -125,6 +129,14 @@ impl WorkspaceGlue {
     /// legacy 只读根（改写器 `/legacy` 映射为 P2；P1 先作为只读根集合成员）。
     pub fn legacy_root(&self) -> &std::path::Path {
         &self.legacy_root
+    }
+
+    /// 项目工作区清理协议面适配器（item229 P3 硬删级联；server-core 装配段直填
+    /// http state——同 audit_query 直填惯例）。
+    pub fn workspace_cleaner(
+        self: &Arc<Self>,
+    ) -> Arc<dyn http_api::state::ProjectWorkspaceCleaner> {
+        Arc::new(GlueWorkspaceCleaner(Arc::clone(self)))
     }
 
     /// 会话键归一化：裸 UUID 直取；`subagent-{uuid}` 去前缀（子会话 sessions 行以
@@ -420,12 +432,13 @@ impl WorkspaceGlue {
     }
 
     /// 后台维护任务（设计 §2.5：固定串行序「先淘汰、后收历史」，与 acquire 同锁
-    /// 互斥；周期 = worktree_harvest_interval_hours）。
+    /// 互斥；周期 = worktree_harvest_interval_hours；配额开时加密巡检密度——
+    /// [`maintenance_tick_interval`]）。
     pub fn spawn_maintenance(self: &Arc<Self>, shutdown: CancellationToken) {
-        let interval = self.cfg.worktree_harvest_interval_secs().max(60);
+        let interval = maintenance_tick_interval(&self.cfg);
         let glue = Arc::clone(self);
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(interval));
+            let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
@@ -500,20 +513,58 @@ impl WorkspaceGlue {
             }
             // crash 死锁清理：残留 index.lock 会让该仓库后续 git 操作全部失败
             clean_stale_index_locks(&main_dir).await;
-            // ② 定期收历史（后；含脏主线收敛兜底）
-            let mgr = self.mgr.clone();
-            let main = main_dir.clone();
-            let pid_c = pid_str.clone();
-            let live2: std::collections::HashSet<String> = live.iter().cloned().collect();
-            let retain = Duration::from_secs(self.cfg.worktree_branch_retain_secs());
-            match tokio::task::spawn_blocking(move || {
-                mgr.harvest(&main, &pid_c, &live2, retain, retain)
-            })
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => tracing::warn!("[worktree] 收历史失败 project={pid_str}: {e}"),
-                Err(e) => tracing::warn!("[worktree] 收历史 join 失败 project={pid_str}: {e}"),
+            // ② 定期收历史（后；含脏主线收敛兜底）。配额口径（P3③）：配额关 =
+            // 每轮必收（既有语义不变）；配额开 = 超配额早触发 ∨ 到期
+            //（[`harvest_due`]）——巡检密度由 [`maintenance_tick_interval`] 加密。
+            // （reports 清理独立于本闸——收历史跳过不影响 ③）
+            let quota_bytes = self.cfg.worktree_git_quota_bytes();
+            let quota_on = quota_bytes > 0;
+            let git_bytes = if quota_on {
+                workspace::git_dir_bytes(&main_dir)
+            } else {
+                0
+            };
+            let harvest_interval = Duration::from_secs(self.cfg.worktree_harvest_interval_secs());
+            let last = self
+                .last_harvest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&pid_str)
+                .copied();
+            let harvest_skip =
+                quota_on && !harvest_due(quota_bytes, git_bytes, last, harvest_interval);
+            if harvest_skip {
+                tracing::debug!("[worktree] 收历史未到期且未超配额，跳过 project={pid_str}");
+            } else {
+                let mgr = self.mgr.clone();
+                let main = main_dir.clone();
+                let pid_c = pid_str.clone();
+                let live2: std::collections::HashSet<String> = live.iter().cloned().collect();
+                let retain = Duration::from_secs(self.cfg.worktree_branch_retain_secs());
+                match tokio::task::spawn_blocking(move || {
+                    mgr.harvest(&main, &pid_c, &live2, retain, retain)
+                })
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => tracing::warn!("[worktree] 收历史失败 project={pid_str}: {e}"),
+                    Err(e) => tracing::warn!("[worktree] 收历史 join 失败 project={pid_str}: {e}"),
+                }
+                self.last_harvest
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(pid_str.clone(), std::time::Instant::now());
+                // 超配额升级告警（收历史后仍超——gc 已收敛到尽头，运维信号）
+                if quota_on {
+                    let after = workspace::git_dir_bytes(&main_dir);
+                    if after > quota_bytes {
+                        tracing::warn!(
+                            "[worktree] 对象库超配额（收历史后仍超）project={pid_str}: \
+                             {after} B > {quota_bytes} B——活跃分支近期轨迹体积，随淘汰/收压回落；\
+                             持续超额请调大 worktree_git_quota_mb 或缩短收历史周期"
+                        );
+                    }
+                }
             }
             // ③ 共享区 reports/ 配额与保留（D9 v1 默认关=策略 0,0 早退；删除随
             // sync commit 进主线）
@@ -572,6 +623,146 @@ impl WorkspaceGlue {
             .map_err(|e| AppError::Database(format!("存活会话查询失败: {e}")))?;
         Ok(rows.into_iter().map(|r| r.id.to_string()).collect())
     }
+
+    /// 项目硬删级联（item229 P3·D-2 裁定：目录同批硬删+审计）。删除
+    /// `{data}/projects/{pid}` 主仓与 `{data}/worktrees/{pid}` 会话 worktree 层
+    /// （含 `{sid}.meta` 元数据区与 `.tmp-writeback` 回写临时区）。
+    ///
+    /// 防误删三闸（边界：只删受管工作区目录）：
+    /// ① pid 段校验（[`workspace::validate_seg`] 拒 `/` `\` `..` `:` 穿越）；
+    /// ② 受管根前缀校验（absolute 形态必须落在数据目录两个受管根内——double gate，
+    ///    防 join 构造面被未来重构破坏）；
+    /// ③ 存在性检查（缺席 = 幂等 no-op，outcome 相应位 false）。
+    ///
+    /// per-project 串行锁窗口内执行（与 acquire/维护互斥——防「判空闲正要收走时
+    /// 新 run 到来」同窗竞态）；会话→项目缓存按 pid 失效（硬删事务内绑定会话已移
+    /// 入默认项目——缓存命中旧 pid 会让下轮 acquire 走 ensure_main_repo 复活已删
+    /// 主仓）。失败 = Err 上抛（调用方 DB 行已删，只落审计与告警，不阻断删除响应）；
+    /// 错误面按锚化纪律只含数据目录相对形态，零宿主绝对路径。
+    async fn purge_project_impl(
+        &self,
+        pid: Uuid,
+    ) -> AppResult<http_api::state::WorkspacePurgeOutcome> {
+        let pid_str = pid.to_string();
+        let entry = self.entry_for(&pid_str);
+        let _serial = entry.lock.lock().await;
+        // 缓存失效（锁窗口内，与 acquire 的 resolve_project 写窗口互斥）
+        self.proj_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, v| *v != pid);
+
+        let projects_root = self.data_dir.join("projects");
+        let worktrees_root = self.mgr.root().to_path_buf();
+        let session_worktrees = self.mgr.list_session_worktrees(&pid_str).len();
+        tokio::task::spawn_blocking(move || {
+            purge_managed_paths(&projects_root, &worktrees_root, &pid_str, session_worktrees)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("工作区级联任务 join 失败: {e}")))?
+    }
+}
+
+/// 受管工作区删除核心（同步，[`WorkspaceGlue::purge_project_impl`] 的
+/// spawn_blocking 体；独立自由函数便于防误删闸门的单元测试面）。
+/// ① pid 段校验（[`workspace::validate_seg`] 拒 `/` `\` `..` `:` 穿越——注意
+///    `std::path::absolute` 不归一 `..`，starts_with 词法前缀可被 `projects/..`
+///    形态欺骗，段闸必须先行）；② 受管根前缀校验（absolute 复核——结构性
+///    double gate，防 join 构造面被未来重构破坏）；③ 存在性检查 + 同批删除
+///    （任一失败即 Err 不产出半删谎报；缺席 = 幂等 no-op）。错误面按锚化纪律
+///    只含数据目录相对形态，零宿主绝对路径。
+fn purge_managed_paths(
+    projects_root: &std::path::Path,
+    worktrees_root: &std::path::Path,
+    pid_str: &str,
+    session_worktrees: usize,
+) -> AppResult<http_api::state::WorkspacePurgeOutcome> {
+    workspace::validate_seg(pid_str)?;
+    let main = projects_root.join(pid_str);
+    let layer = worktrees_root.join(pid_str);
+    for (target, root, rel) in [
+        (&main, projects_root, "projects"),
+        (&layer, worktrees_root, "worktrees"),
+    ] {
+        let abs = std::path::absolute(target).unwrap_or_else(|_| target.to_path_buf());
+        if !abs.starts_with(root) {
+            return Err(AppError::Validation(format!(
+                "项目工作区清理拒绝：路径越出受管根（{rel}/{pid_str}）"
+            )));
+        }
+    }
+    let main_repo_removed = main.exists();
+    if main_repo_removed {
+        std::fs::remove_dir_all(&main).map_err(|e| {
+            AppError::Internal(format!(
+                "主仓层删除失败（projects/{pid_str}）: {}",
+                e.kind()
+            ))
+        })?;
+    }
+    let worktree_layer_removed = layer.exists();
+    if worktree_layer_removed {
+        std::fs::remove_dir_all(&layer).map_err(|e| {
+            AppError::Internal(format!(
+                "会话 worktree 层删除失败（worktrees/{pid_str}）: {}",
+                e.kind()
+            ))
+        })?;
+    }
+    Ok(http_api::state::WorkspacePurgeOutcome {
+        main_repo_removed,
+        worktree_layer_removed,
+        session_worktrees,
+    })
+}
+
+/// 项目工作区清理的协议面适配（`BoxFuture<'static>` 需要自有 Arc——WorkspaceGlue
+/// 本体的 async 方法借 `&self`；装配经 [`WorkspaceGlue::workspace_cleaner`] 取）。
+struct GlueWorkspaceCleaner(Arc<WorkspaceGlue>);
+
+impl http_api::state::ProjectWorkspaceCleaner for GlueWorkspaceCleaner {
+    fn purge_project(
+        &self,
+        project_id: Uuid,
+    ) -> futures::future::BoxFuture<'static, util::AppResult<http_api::state::WorkspacePurgeOutcome>>
+    {
+        let glue = Arc::clone(&self.0);
+        Box::pin(async move { glue.purge_project_impl(project_id).await })
+    }
+}
+
+/// 配额巡检间隔（P3③ tick 加密的下限）：超配额早触发需要比收历史周期更密的
+/// 巡检密度（对象库测量每轮仅配额开时执行，配额关零额外 IO）。
+const QUOTA_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// 维护 tick 周期（P3③）：配额关 = 收历史周期（max 60s 下限——既有语义）；
+/// 配额开 = min(收历史周期, 巡检间隔 1h)。
+fn maintenance_tick_interval(cfg: &config::WorkspaceSection) -> Duration {
+    let interval =
+        Duration::from_secs(cfg.worktree_harvest_interval_secs()).max(Duration::from_secs(60));
+    if cfg.worktree_git_quota_bytes() > 0 {
+        interval.min(QUOTA_CHECK_INTERVAL)
+    } else {
+        interval
+    }
+}
+
+/// 收历史到期判定（P3③ 配额口径）：配额关（quota_bytes=0）恒到期（既有每轮
+/// 必收语义）；配额开 = 超配额（早触发——squash+收压+gc 提前收敛对象库）∨
+/// 距上次收历史到期（None = 进程重启后首轮，保守恒收）。
+fn harvest_due(
+    quota_bytes: u64,
+    git_bytes: u64,
+    last: Option<std::time::Instant>,
+    interval: Duration,
+) -> bool {
+    if quota_bytes == 0 {
+        return true;
+    }
+    if git_bytes > quota_bytes {
+        return true;
+    }
+    last.map(|t| t.elapsed() >= interval).unwrap_or(true)
 }
 
 /// 清残留 index.lock（进程崩溃在 git 操作中会留死锁文件）。
@@ -679,6 +870,10 @@ impl tools::SessionRootResolver for WorkspaceGlue {
 #[cfg(test)]
 mod glue_unit_tests {
     use super::WorkspaceGlue;
+    use super::harvest_due;
+    use super::maintenance_tick_interval;
+    use super::purge_managed_paths;
+    use std::time::Duration;
 
     /// 会话键归一化口径（裸 UUID 直取 / subagent-{uuid} 去前缀 / 其余拒）。
     #[test]
@@ -696,5 +891,104 @@ mod glue_unit_tests {
         );
         assert_eq!(WorkspaceGlue::normalize_sid("junk"), None);
         assert_eq!(WorkspaceGlue::normalize_sid(""), None);
+    }
+
+    /// 硬删级联防误删闸（item229 P3②）：越段拒绝（穿越/分隔符/冒号——typed Uuid
+    /// 调用面不可达，锁的是未来重构面）、存在性幂等、兄弟项目零误伤。
+    #[test]
+    fn purge_managed_paths_rejects_unsafe_segments_idempotent_no_sibling_damage() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let projects = dir.path().join("projects");
+        let worktrees = dir.path().join("worktrees");
+        for d in [
+            projects.join("p1").join("sub"),
+            worktrees.join("p1").join("s1"),
+            projects.join("p2"),
+        ] {
+            std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("mkdir {}: {e}", d.display()));
+        }
+        std::fs::write(projects.join("p1").join("f.txt"), b"x")
+            .unwrap_or_else(|e| panic!("write: {e}"));
+
+        // 越段拒绝矩阵（段校验在 impl 层 workspace::validate_seg；本函数的前缀闸
+        // 对越段构造出的目标同样拒绝——双层闸都不放行）
+        for bad in ["..", "../p1", "a/b", "a\\b", "a:b", ""] {
+            assert!(
+                purge_managed_paths(&projects, &worktrees, bad, 0).is_err(),
+                "危险段必须拒绝: {bad:?}"
+            );
+        }
+        assert!(
+            projects.join("p1").exists() && worktrees.join("p1").exists(),
+            "拒绝路径下受管目录零误伤"
+        );
+
+        // 幸福路径：受管双层删除 + 计数；兄弟项目 p2 零误伤
+        let out = purge_managed_paths(&projects, &worktrees, "p1", 1)
+            .unwrap_or_else(|e| panic!("purge p1: {e}"));
+        assert!(out.main_repo_removed, "主仓层应报删");
+        assert!(out.worktree_layer_removed, "会话层应报删");
+        assert_eq!(out.session_worktrees, 1, "会话 worktree 计数");
+        assert!(
+            !projects.join("p1").exists() && !worktrees.join("p1").exists(),
+            "双层目录应消失"
+        );
+        assert!(projects.join("p2").exists(), "兄弟项目零误伤");
+
+        // 幂等 no-op：已删 pid 复清 = 双 false + 计数 0，不报错
+        let out2 = purge_managed_paths(&projects, &worktrees, "p1", 0)
+            .unwrap_or_else(|e| panic!("re-purge p1: {e}"));
+        assert!(
+            !out2.main_repo_removed && !out2.worktree_layer_removed,
+            "缺席幂等 no-op"
+        );
+        assert!(projects.join("p2").exists(), "兄弟项目仍零误伤");
+    }
+
+    /// 配额触发判定矩阵（P3③）：配额关恒到期（既有语义不变）；配额开 =
+    /// 超阈早触发 ∨ 间隔到期 ∨ 首轮（None 保守恒收）；未超且未到期跳过。
+    #[test]
+    fn harvest_due_quota_gate_matrix() {
+        use std::time::Instant;
+        let quota = 1024;
+        let interval = Duration::from_secs(24 * 3600);
+        // 配额关：任何状态恒到期（既有每轮必收）
+        assert!(harvest_due(0, 0, Some(Instant::now()), interval));
+        assert!(harvest_due(0, u64::MAX, None, interval));
+        // 配额开 + 超阈：早触发（即便刚收过）
+        assert!(harvest_due(
+            quota,
+            quota + 1,
+            Some(Instant::now()),
+            interval
+        ));
+        // 配额开 + 未超 + 刚收过：跳过
+        assert!(!harvest_due(quota, quota, Some(Instant::now()), interval));
+        assert!(!harvest_due(quota, 0, Some(Instant::now()), interval));
+        // 配额开 + 未超 + 到期/首轮：到期
+        assert!(harvest_due(quota, 0, None, interval));
+        let stale = Instant::now() - (interval + Duration::from_secs(1));
+        assert!(harvest_due(quota, 0, Some(stale), interval));
+    }
+
+    /// 维护 tick 周期（P3③）：配额关 = 收历史周期（既有语义）；配额开 =
+    /// min(周期, 1h)（巡检加密）；60s 下限保持。
+    #[test]
+    fn maintenance_tick_interval_quota_aware() {
+        let mut cfg = config::WorkspaceSection::default();
+        // 配额关：24h 周期原样
+        assert_eq!(
+            maintenance_tick_interval(&cfg),
+            Duration::from_secs(24 * 3600)
+        );
+        // 配额开：min(24h, 1h) = 1h
+        cfg.worktree_git_quota_mb = 1024;
+        assert_eq!(maintenance_tick_interval(&cfg), Duration::from_secs(3600));
+        // 配额开 + 短周期（1h 以内）：周期原样不被放大
+        cfg.worktree_harvest_interval_hours = 1;
+        assert_eq!(maintenance_tick_interval(&cfg), Duration::from_secs(3600));
+        cfg.worktree_harvest_interval_hours = 1; // 1h → 合法在界
+        cfg.worktree_harvest_interval_hours = 0; // 0 → clamp 回 24h → min = 1h
+        assert_eq!(maintenance_tick_interval(&cfg), Duration::from_secs(3600));
     }
 }

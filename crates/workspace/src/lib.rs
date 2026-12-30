@@ -581,6 +581,30 @@ pub fn session_branch(sid: &str) -> String {
     format!("{SESSION_BRANCH_PREFIX}{sid}")
 }
 
+/// 主仓 git 对象库体积（`{main_dir}/.git` 递归文件字节和，不跟 symlink）——
+/// P3③ 配额的测量面。worktree 对象存储与主仓共享（`.git` 下的 worktrees/{sid}
+/// admin 子目录也在内），会话 worktree 目录本体是检出文件不算对象库。
+pub fn git_dir_bytes(main_dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![main_dir.join(".git")];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() {
+                total += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+    }
+    total
+}
+
 /// 分支名还原 sid；非会话分支 → None。
 pub fn sid_from_branch(name: &str) -> Option<&str> {
     name.strip_prefix(SESSION_BRANCH_PREFIX)
@@ -676,4 +700,26 @@ pub(crate) fn stage_with_guard(wt_dir: &Path, large_file_bytes: u64) -> AppResul
         git_output(wt_dir, GitOperation::WorkingTree, args)?;
     }
     Ok(evicted)
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::git_dir_bytes;
+
+    /// 对象库测量面（P3③）：递归字节和 + 缺席根零值 + symlink 不计。
+    #[test]
+    fn git_dir_bytes_sums_files_recursively_and_skips_missing_root() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        assert_eq!(git_dir_bytes(dir.path()), 0, "无 .git 根 = 零值");
+        let git = dir.path().join(".git");
+        std::fs::create_dir_all(git.join("objects").join("ab"))
+            .unwrap_or_else(|e| panic!("mkdir: {e}"));
+        std::fs::write(git.join("HEAD"), vec![b'x'; 100]).unwrap_or_else(|e| panic!("write: {e}"));
+        std::fs::write(git.join("objects").join("ab").join("cdef"), vec![b'y'; 50])
+            .unwrap_or_else(|e| panic!("write: {e}"));
+        // 主仓工作树内的非 .git 文件不计（对象库只有 .git 子树）
+        std::fs::write(dir.path().join("workspace-file.txt"), vec![b'z'; 4096])
+            .unwrap_or_else(|e| panic!("write: {e}"));
+        assert_eq!(git_dir_bytes(dir.path()), 150, "递归字节和");
+    }
 }

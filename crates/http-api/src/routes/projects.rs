@@ -271,6 +271,9 @@ pub async fn list_aggregate(
 /// 迁移播种同款规则现建（「默认项目」字面量三处一致）。会话移挂先行
 /// （sessions.project_id FK Restrict）后删行，单事务原子；回体仅 movedSessions
 /// （归档回体的 project 字段随归档态退役）。
+/// item229 P3 硬删级联（D-2）：行删提交后同批删除受管工作区目录（glue 挂点）+
+/// 独立审计行 `workspace.purge`（detail 含级联结果，数据目录相对形态）；
+/// `workspacePurge` 回执字段 additive（null = 挂点缺席）。
 pub async fn delete(
     State(state): State<AppState>,
     ctx: TeamCtx,
@@ -323,8 +326,64 @@ pub async fn delete(
     if let Err(e) = txn.commit().await {
         return error_response(db_err(e), &new_trace_id());
     }
+    // 硬删级联（item229 P3·D-2 裁定：目录同批硬删+审计）：行删提交后同批删除
+    // 受管工作区目录（{data}/projects/{pid} 主仓 + {data}/worktrees/{pid} 会话层）。
+    // best-effort——DB 行已删不可逆，目录失败不阻断删除响应（告警 + 审计行记录
+    // 失败）；挂点缺席（未装配）跳过级联。审计行 detail 只含数据目录相对形态与
+    // 计数（P2 锚化纪律：零宿主绝对路径出面）。
+    let purge = match state.project_workspace_cleaner.clone() {
+        Some(cleaner) => Some(cleaner.purge_project(m.id).await),
+        None => None,
+    };
+    if let Some(purge) = purge.as_ref() {
+        let detail = match purge {
+            Ok(o) => serde_json::json!({
+                "mainRepoRemoved": o.main_repo_removed,
+                "worktreeLayerRemoved": o.worktree_layer_removed,
+                "sessionWorktrees": o.session_worktrees,
+            }),
+            Err(e) => serde_json::json!({ "error": e.to_string() }),
+        };
+        let entry = crate::audit::AuditEntry {
+            tenant_id: Some(ctx.tenant_id),
+            team_id: Some(ctx.team_id),
+            user_id: Some(ctx.principal.user_id),
+            operation: "workspace.purge".into(),
+            resource_type: "project".into(),
+            resource_id: Some(m.id),
+            detail: Some(detail),
+            ip: "unknown".into(),
+            trace_id: new_trace_id(),
+            timestamp: chrono::Utc::now(),
+        };
+        if let Some(recorder) = state.audit.clone()
+            && let Err(e) = recorder.record(entry).await
+        {
+            tracing::warn!(
+                operation = "workspace.purge",
+                code = e.code,
+                "工作区级联审计落库失败"
+            );
+        }
+    }
+    if let Some(Err(e)) = &purge {
+        tracing::warn!(
+            project = %m.id,
+            error = %e,
+            "项目工作区级联删除失败（DB 行已删，目录遗留——见 workspace.purge 审计行）"
+        );
+    }
+    let workspace_purge = match purge.as_ref() {
+        Some(Ok(o)) => Some(serde_json::json!({
+            "mainRepo": o.main_repo_removed,
+            "worktreeLayer": o.worktree_layer_removed,
+            "sessions": o.session_worktrees,
+        })),
+        _ => None,
+    };
     ok_json(serde_json::json!({
         "movedSessions": moved,
+        "workspacePurge": workspace_purge,
     }))
 }
 
