@@ -1221,3 +1221,57 @@ async fn project_hard_delete_purges_managed_layers_no_sibling_damage() {
         "复清仍零误伤"
     );
 }
+
+// ── QA High（PM 真机 404）回归锁：同会话连续 ≥3 回合「收尾后可再跑」─────────
+//
+// 取证结论（生产部署 data/e2e/e2e-adk.db 快照 + 8080 server.log + 审计表）：
+// - QA 会话行/worktree/主仓在 finish 后全部完好（创建于 15:14:12 一次写入、
+//   零删除痕迹；audit_logs 在 finish 后至再登录前零行——404 请求未触达服务端）；
+// - finish 语义与设计七步一致（回写 0 项 committed=false = 无跟踪变更幂等空跑，
+//   标记清除 + last_finish 落盘）；
+// - 同序列在隔离部署（同二进制+同数据快照）复放全绿。
+// 本锁在 glue 面锁「收尾→释放→再 acquire×3 连续回合」全走复用路径不 404/不销毁。
+#[tokio::test]
+async fn consecutive_turns_after_finish_all_reuse() {
+    let fx = fixture().await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    let sid_str = sid.to_string();
+
+    // 回合 1：建新 + finish（模拟 vision 回合收尾——回写 0 项幂等空跑形态）
+    acquire(&fx.glue, &sid_str).await;
+    let wt = wt_dir(&fx, fx.project, sid);
+    assert!(wt.join(".git").is_file(), "回合 1 应建 worktree");
+    hook(&fx.glue).finish(&sid_str, "turn-1").await;
+    hook(&fx.glue).release(&sid_str);
+
+    // 回合 2/3：收尾后新回合按设计走复用路径（worktree 不销毁、不重建、
+    // 会话行/项目解析不查空）——三连全部成功且 worktree 保持同一真根
+    for turn in 2..=3 {
+        acquire(&fx.glue, &sid_str).await;
+        let roots = resolver(&fx.glue)
+            .roots_for(&sid_str)
+            .unwrap_or_else(|| panic!("回合 {turn} 根解析必须命中"));
+        assert_eq!(
+            roots.workspace.canonicalize().unwrap_or_default(),
+            wt.canonicalize().unwrap_or_default(),
+            "回合 {turn} 应复用同一 worktree（收尾不销毁可复用资源）"
+        );
+        assert!(
+            !fx.glue.has_pending_writeback(&sid_str),
+            "回合 {turn} 不应残留 pending-writeback 标记"
+        );
+        hook(&fx.glue)
+            .finish(&sid_str, &format!("turn-{turn}"))
+            .await;
+        hook(&fx.glue).release(&sid_str);
+    }
+    // 会话行仍存在（收尾链不触会话表）
+    let row = db_entities::sessions::Entity::find_by_id(sid)
+        .one(fx.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("读 sessions 失败: {e}"));
+    assert!(row.is_some(), "收尾链不得删除会话行");
+    // worktree 仍在（收尾不销毁可复用资源）
+    assert!(wt.join(".git").is_file(), "收尾后 worktree 应保留供复用");
+}
