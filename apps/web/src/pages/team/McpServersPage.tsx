@@ -10,6 +10,7 @@ import { useApi } from '@/api/context';
 import type { McpServerDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
+import { useOwnershipView } from '@/auth/ownershipView';
 import { FilterBar, matchStatus, type StatusFilter } from '@/components/FilterBar';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
@@ -66,11 +67,9 @@ export function McpServersPage() {
   const { me } = useMe();
   const { currentTeam } = usePerm();
   // GLOBALVIEW 二期：归属列数据驱动显隐 + 行级写码判定（聚合行跨团队）
-  const multiTeam = (me?.teams.length ?? 0) > 1;
-  const multiTenant = (me?.tenants.length ?? 0) > 1;
   const hasTeams = (me?.teams.length ?? 0) > 0;
-  const teamNameOf = (id: string) => me?.teams.find((t) => t.id === id)?.name ?? '—';
-  const tenantNameOf = (id: string) => me?.teams.find((t) => t.id === id)?.tenantName ?? '—';
+  // 归属判定件（item 45 FE-1 单源化）：三档旗标 + 行内 join 消费共享 hook
+  const { multiTeam, multiTenant, teamNameOf, tenantNameOf } = useOwnershipView();
   const rowHasPerm = (tid: string, code: string) =>
     me?.teams.find((t) => t.id === tid)?.perms.includes(code) ?? false;
   const pickInitialTeamId = (): string | undefined => {
@@ -528,13 +527,13 @@ export function McpServersPage() {
                 <EmptyState
                   icon="layers"
                   variant={keyword ? 'no-match' : 'no-data'}
-                  title={keyword ? '没有匹配的 MCP Server' : hasTeams ? '暂无 MCP Server' : '选择租户与团队后查看'}
+                  title={keyword ? '没有匹配的 MCP Server' : hasTeams ? '暂无 MCP Server' : '暂无可访问的团队'}
                   hint={
                     keyword
                       ? '换个关键词或调整筛选条件试试'
                       : hasTeams
                         ? '聚合展示你有权限的团队 MCP 服务；点击「新建 MCP」接入（slug 所选团队内唯一）'
-                        : '在顶部切换器选择租户与团队后管理 MCP 服务'
+                        : 'MCP 服务按所属团队聚合展示，加入团队后即可在此管理'
                   }
                   action={
                     !keyword && hasTeams ? (

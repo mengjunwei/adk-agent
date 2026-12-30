@@ -14,6 +14,7 @@ import { useApi } from '@/api/context';
 import type { ProjectDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
+import { useOwnershipView } from '@/auth/ownershipView';
 import { Icon } from '@/components/feIcons';
 import { EmptyState } from '@/components/EmptyState';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
@@ -63,12 +64,9 @@ export function ProjectsPage() {
   }, [load]);
 
   // 归属列数据驱动显隐（owner 裁定）：单租户隐租户列、单团队隐团队列
-  const multiTeam = (me?.teams.length ?? 0) > 1;
-  const multiTenant = (me?.tenants.length ?? 0) > 1;
   const hasTeams = (me?.teams.length ?? 0) > 0;
-  const teamNameOf = (id: string) => me?.teams.find((t) => t.id === id)?.name ?? '—';
-  const tenantNameOf = (id: string) =>
-    me?.tenants.find((t) => t.id === id)?.name ?? me?.teams.find((t) => t.tenantId === id)?.tenantName ?? '—';
+  // 归属判定件（item 45 FE-1 单源化）：行自带 tenantId——租户列走 tenantNameById 直 join
+  const { multiTeam, multiTenant, teamNameOf, tenantNameById } = useOwnershipView();
 
   // 新建弹窗初始团队：记忆上次（仍属我的团队集）→ 当前团队 → 首个团队
   const pickInitialTeamId = (): string | undefined => {
@@ -131,7 +129,7 @@ export function ProjectsPage() {
             dataIndex: 'tenantId',
             width: 150,
             ellipsis: true,
-            render: (_: unknown, p: ProjectDto) => <span className="cell-muted">{tenantNameOf(p.tenantId)}</span>,
+            render: (_: unknown, p: ProjectDto) => <span className="cell-muted">{tenantNameById(p.tenantId)}</span>,
           },
         ]
       : []),
@@ -312,13 +310,13 @@ export function ProjectsPage() {
                 <EmptyState
                   icon="archive"
                   variant={keyword ? 'no-match' : 'no-data'}
-                  title={keyword ? '没有匹配的项目' : hasTeams ? '暂无项目' : '选择租户与团队后查看'}
+                  title={keyword ? '没有匹配的项目' : hasTeams ? '暂无项目' : '暂无可访问的团队'}
                   hint={
                     keyword
                       ? '换个关键词或调整筛选条件试试'
                       : hasTeams
                         ? '聚合展示你有权限的团队项目；会话新建时必须选择项目（必选语义）'
-                        : '在顶部切换器选择租户与团队后管理项目'
+                        : '项目按所属团队聚合展示，加入团队后即可在此管理'
                   }
                   action={
                     !keyword && hasTeams ? (

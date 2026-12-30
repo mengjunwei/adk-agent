@@ -128,11 +128,14 @@ describe('PluginsPage（插件管理 · W-NEW-13 批 1 管理面）', () => {
     expect(listPlugins).toHaveBeenCalledWith('tm-1');
   });
 
-  it('无团队上下文：空态引导 + 不发请求（FE2 隔离口径）', async () => {
+  it('无团队上下文：聚合空态引导（FE-4 切换器表述退役）+ 不发请求（FE2 隔离口径）', async () => {
     resetMe();
     const listPlugins = vi.fn();
     renderPage(makeClient({ listPlugins }));
-    expect(await screen.findByText('选择租户与团队后查看')).toBeInTheDocument();
+    expect(await screen.findByText('暂无可访问的团队')).toBeInTheDocument();
+    expect(screen.getByText('插件按所属团队聚合展示，加入团队后即可在此管理')).toBeInTheDocument();
+    // 旧「顶部切换器」表述不得残留（切换器已退役）
+    expect(screen.queryByText(/顶部切换器/)).not.toBeInTheDocument();
     expect(listPlugins).not.toHaveBeenCalled();
   });
 

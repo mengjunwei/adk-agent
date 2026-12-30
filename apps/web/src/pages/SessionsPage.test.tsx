@@ -184,11 +184,14 @@ describe('SessionsPage（会话管理页 · 导航重设计形态①）', () => 
     expect(screen.queryByText('评审评审任务')).not.toBeInTheDocument();
   });
 
-  it('无团队上下文：空态引导 + 不发请求', async () => {
+  it('无团队上下文：聚合空态引导（FE-4 切换器表述退役）+ 不发请求', async () => {
     resetMe();
     const listAllSessions = vi.fn();
     renderPage(makeClient({ listAllSessions }));
-    expect(await screen.findByText('选择租户与团队后查看')).toBeInTheDocument();
+    expect(await screen.findByText('暂无可访问的团队')).toBeInTheDocument();
+    expect(screen.getByText('会话按所属团队聚合展示，加入团队后即可在此开始交流')).toBeInTheDocument();
+    // 旧「顶部切换器」表述不得残留（切换器已退役）
+    expect(screen.queryByText(/顶部切换器/)).not.toBeInTheDocument();
     expect(listAllSessions).not.toHaveBeenCalled();
   });
 

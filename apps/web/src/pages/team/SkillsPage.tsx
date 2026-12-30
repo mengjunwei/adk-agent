@@ -12,6 +12,7 @@ import { useApi } from '@/api/context';
 import type { SkillDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
+import { useOwnershipView } from '@/auth/ownershipView';
 import { Icon } from '@/components/feIcons';
 import { EmptyState } from '@/components/EmptyState';
 import { FilterBar, matchStatus, type StatusFilter } from '@/components/FilterBar';
@@ -28,11 +29,9 @@ export function SkillsPage() {
   const { me } = useMe();
   const { currentTeam } = usePerm();
   // 归属列数据驱动显隐（owner 裁定）：单租户隐租户列、单团队隐团队列
-  const multiTeam = (me?.teams.length ?? 0) > 1;
-  const multiTenant = (me?.tenants.length ?? 0) > 1;
   const hasTeams = (me?.teams.length ?? 0) > 0;
-  const teamNameOf = (id: string) => me?.teams.find((t) => t.id === id)?.name ?? '—';
-  const tenantNameOf = (id: string) => me?.teams.find((t) => t.id === id)?.tenantName ?? '—';
+  // 归属判定件（item 45 FE-1 单源化）：三档旗标 + 行内 join 消费共享 hook
+  const { multiTeam, multiTenant, teamNameOf, tenantNameOf } = useOwnershipView();
   // 行级写码判定（聚合面行可跨团队——按钮显隐按行内团队 perms，服务端实闸兜底）
   const rowHasPerm = (teamId: string, code: string) =>
     me?.teams.find((t) => t.id === teamId)?.perms.includes(code) ?? false;
@@ -515,14 +514,14 @@ export function SkillsPage() {
                   icon="file-text"
                   variant={keyword ? 'no-match' : 'no-data'}
                   title={
-                    keyword ? '没有匹配的 Skill' : hasTeams ? '暂无 Skill' : '选择租户与团队后查看'
+                    keyword ? '没有匹配的 Skill' : hasTeams ? '暂无 Skill' : '暂无可访问的团队'
                   }
                   hint={
                     keyword
                       ? '换个关键词或调整筛选条件试试'
                       : hasTeams
                         ? '聚合展示你有权限的团队 Skill；点击「新建 Skill」上传 .md 全文并填显示名（建议中文）'
-                        : '在顶部切换器选择租户与团队后管理 Skill 服务'
+                        : 'Skill 按所属团队聚合展示，加入团队后即可在此管理'
                   }
                   action={
                     !keyword && hasTeams ? (

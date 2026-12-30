@@ -9,7 +9,7 @@ import { Alert, Input, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { AuditLogRow } from '@/api/types';
-import { useMe } from '@/auth/meStore';
+import { useOwnershipView } from '@/auth/ownershipView';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { Icon } from '@/components/feIcons';
 import { EmptyState } from '@/components/EmptyState';
@@ -21,14 +21,9 @@ const PAGE_LIMIT = 200; // 后端上限 min(200)——一次拉满进客户端�
 export function AuditLogsPage() {
   const client = useApi();
   const { tenantId } = useParams<{ tenantId: string }>();
-  const { me } = useMe();
-  // 归属列三档显隐（me 投影双旗标口径）——团队列=行内 teamId join（租户级/平台级行
-  // 与框架治理行 teamId null → '—'，E 件归属标注②）
-  const multiTeam = (me?.teams.length ?? 0) > 1;
-  const multiTenant = (me?.tenants.length ?? 0) > 1;
-  const teamNameOf = (id: string | null) => (id ? me?.teams.find((t) => t.id === id)?.name ?? '—' : '—');
-  const tenantNameOf = (id: string | null) =>
-    id ? me?.teams.find((t) => t.id === id)?.tenantName ?? '—' : '—';
+  // 归属判定件（item 45 FE-1 单源化）：三档旗标 + 行内 join（租户级/平台级行与框架
+  // 治理行 teamId null → '—'，E 件归属标注②）消费共享 hook
+  const { multiTeam, multiTenant, teamNameOf, tenantNameOf } = useOwnershipView();
   const [rows, setRows] = useState<AuditLogRow[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   // feature 未装配（404）标记：空态文案切降级提示
