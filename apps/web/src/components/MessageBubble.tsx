@@ -5,7 +5,7 @@ import type { MessageAttachment, MessageItem } from '@/state/chat';
 import { parseSubagentNotice } from '@/utils/subagentNotice';
 import { splitBoardInjected, type BoardEnvelope } from '@/utils/boardDigest';
 import { Icon, ICON_MAIL } from '@/components/icons';
-import { formatSize, isImageAttachment } from '@/utils/attachments';
+import { downloadNameOf, formatSize, isImageAttachment } from '@/utils/attachments';
 import { normalizeStreamingNewlines } from '@/utils/markdown';
 import { copyText } from '@/utils/clipboard';
 import { msg } from '@/feedback';
@@ -255,6 +255,18 @@ function ClampedText(props: {
   );
 }
 
+/** /api/files/{id} Bearer 字节拉取（回放轻引用共用通道——ArtifactCard 同款形态）：
+ * !ok（属主墙 403 / 不存在 404 / 能力缺席 4501 等）统一抛出，调用方各自落降级态。 */
+async function fetchFile(fileId: string): Promise<Response> {
+  const { tokenStore } = await import('@/auth/tokenStore');
+  const token = tokenStore.accessToken;
+  const res = await fetch(`/api/files/${fileId}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+  });
+  if (!res.ok) throw new Error(`GET /api/files/${fileId} → ${res.status}`);
+  return res;
+}
+
 /** 回放附件图片（期B B2 轻引用路径）：fileId 锚无本地 objectURL——经
  * /api/files/{id} Bearer fetch 重建 blob objectURL（ArtifactCard 同款通道），
  * 组件卸载 revoke 防泄漏。加载期渲染占位胶囊，失败回落纯展示胶囊（刷新回放
@@ -267,19 +279,13 @@ function FetchedImageAttachment(props: {
   const [url, setUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
-    if (!att.fileId) return;
+    // 常量捕获（窄化不入闭包——att.fileId 属性访问在 async 闭包内不收窄）
+    const fileId = att.fileId;
+    if (!fileId) return;
     let alive = true;
     void (async () => {
       try {
-        const { tokenStore } = await import('@/auth/tokenStore');
-        const token = tokenStore.accessToken;
-        const res = await fetch(`/api/files/${att.fileId}`, {
-          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-        });
-        if (!res.ok || !alive) {
-          if (alive) setFailed(true);
-          return;
-        }
+        const res = await fetchFile(fileId);
         const blob = await res.blob();
         if (alive) setUrl(URL.createObjectURL(blob));
       } catch {
@@ -323,10 +329,66 @@ function FetchedImageAttachment(props: {
   );
 }
 
+/** 回放非图附件下载胶囊（item 272 G2 前端面——B 方案：前端拿字节直出、不新增
+ * 端点形态）：点击经 /api/files/{id}（Bearer）拉字节 → Blob → a[download] 触发
+ * 保存。下载名回退链：Content-Disposition filename* → filename → `file-{id}`
+ * （Backend G5 同批补响应头，缺席窗口由回退链兜底；解析见 utils/attachments
+ * filenameFromDisposition）。无 fileId 锚的存量行不入此分支（纯展示胶囊不变
+ * ——登记限制仅新行生效）。不预取：胶囊常驻回放列表，挂载即拉字节会对每个
+ * PDF/zip 静默整包下载——字节只在用户点击时取。 */
+function ReplayFileAttachment(props: { att: MessageAttachment }) {
+  const { att } = props;
+  const fileId = att.fileId;
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const download = async () => {
+    if (!fileId || busy) return;
+    setBusy(true);
+    try {
+      const res = await fetchFile(fileId);
+      const blob = await res.blob();
+      const name = downloadNameOf(res.headers.get('content-disposition'), fileId);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      // 点击同帧 revoke 会与下载起始抢跑（浏览器时序差异）——延迟释放
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      setFailed(false);
+    } catch {
+      setFailed(true);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const label = `📄 ${att.name} ${formatSize(att.size)}${
+    busy ? '（下载中…）' : failed ? '（下载失败·点击重试）' : ''
+  }`;
+  return (
+    <button
+      type="button"
+      aria-label={`下载 ${att.name}`}
+      title={`下载 ${att.name}`}
+      data-testid="replay-attachment-download"
+      data-failed={failed || undefined}
+      disabled={busy}
+      onClick={() => void download()}
+      className="flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--card)] px-2.5 py-1 text-xs text-[var(--text)] transition-colors hover:bg-[var(--hover)] disabled:cursor-wait"
+    >
+      {label}
+    </button>
+  );
+}
+
 /** 用户气泡附件区：图片 120px 缩略图（hover 微放大 + 点击放大），
  * 文档/文件胶囊（图标+文件名+大小；当轮有本地 objectURL 时包 <a download>
  * 可取回原文件——审计 P3 #23 对齐参考实现）。回放路径（fileId 轻引用、无本地
- * objectURL）走 FetchedImageAttachment 惰性加载（期B B2 回放修复）。 */
+ * objectURL）：图片走 FetchedImageAttachment 惰性加载（期B B2 回放修复，lightbox
+ * 与实时态同款）；非图走 ReplayFileAttachment 下载胶囊（item 272 G2——字节
+ * 点击时直出）。无锚存量行维持纯展示胶囊（登记限制仅新行生效）。 */
 function AttachmentArea(props: { attachments: MessageAttachment[] }) {
   const [zoomed, setZoomed] = useState<MessageAttachment | null>(null);
   return (
@@ -351,6 +413,8 @@ function AttachmentArea(props: { attachments: MessageAttachment[] }) {
           </button>
         ) : !att.url && att.fileId && isImageAttachment(att) ? (
           <FetchedImageAttachment key={att.id} att={att} onZoom={setZoomed} />
+        ) : !att.url && att.fileId ? (
+          <ReplayFileAttachment key={att.id} att={att} />
         ) : att.url ? (
           <a
             key={att.id}

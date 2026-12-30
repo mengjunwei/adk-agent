@@ -11,6 +11,8 @@ import {
   isErrorResponse,
   isPlaceholderConfirmation,
   modelSwitchOf,
+  stripAttachmentNoteLines,
+  userAttachmentRefsOf,
 } from '@/utils/replayRows';
 
 /** codec RowMeta 最小夹具（actions 对象键是识别锚，parts 承载 FunctionCall/Response）。 */
@@ -135,7 +137,9 @@ describe('deriveResultSummary / isErrorResponse', () => {
 
 describe('isPlaceholderConfirmation 占位句判定', () => {
   it('"Tool confirmation required" 开头命中，业务行不误伤', () => {
-    expect(isPlaceholderConfirmation("Tool confirmation required for 'ask_user'. Provide approve/deny.")).toBe(true);
+    expect(
+      isPlaceholderConfirmation("Tool confirmation required for 'ask_user'. Provide approve/deny."),
+    ).toBe(true);
     expect(isPlaceholderConfirmation('Tool confirmation required')).toBe(true);
     expect(isPlaceholderConfirmation('Tool confirmation')).toBe(false);
     expect(isPlaceholderConfirmation('ask_user')).toBe(false);
@@ -153,5 +157,125 @@ describe('modelSwitchOf from/to 解析', () => {
     expect(modelSwitchOf({}, null)).toBeNull();
     // 单侧信息给 ? 补位
     expect(modelSwitchOf({ from: 'a' }, null)).toEqual({ from: 'a', to: '?' });
+  });
+});
+
+describe('userAttachmentRefsOf 附件轻引用（item 272 G2 泛化：不再限 image/*）', () => {
+  it('图片锚：kind=1，size 取 annotations.size', () => {
+    const refs = userAttachmentRefsOf(
+      rowMeta([
+        {
+          mime_type: 'image/png',
+          data: [137, 80, 78, 71],
+          uri: 'adk-attachment://01800000-0000-7000-8000-000000000001',
+          annotations: {
+            fileId: '01800000-0000-7000-8000-000000000001',
+            mime: 'image/png',
+            size: 4,
+          },
+        },
+      ]),
+    );
+    expect(refs).toEqual([
+      {
+        fileId: '01800000-0000-7000-8000-000000000001',
+        mime: 'image/png',
+        size: 4,
+        kind: 1,
+      },
+    ]);
+  });
+
+  it('非图锚（二进制直通形态）：kind=3 同收——G2 回放下载的数据源', () => {
+    const refs = userAttachmentRefsOf(
+      rowMeta([
+        {
+          mime_type: 'application/pdf',
+          data: [1, 2, 3],
+          uri: 'adk-attachment://01800000-0000-7000-8000-00000000000a',
+          annotations: {
+            fileId: '01800000-0000-7000-8000-00000000000a',
+            mime: 'application/pdf',
+            size: 3,
+          },
+        },
+      ]),
+    );
+    expect(refs).toEqual([
+      {
+        fileId: '01800000-0000-7000-8000-00000000000a',
+        mime: 'application/pdf',
+        size: 3,
+        kind: 3,
+      },
+    ]);
+  });
+
+  it('annotations.size 缺失回退 data.length；大写 mime 判图', () => {
+    const refs = userAttachmentRefsOf(
+      rowMeta([
+        {
+          mime_type: 'IMAGE/JPEG',
+          data: [1, 2],
+          annotations: { fileId: 'f-1' },
+        },
+        {
+          mime_type: 'application/zip',
+          data: [9, 9, 9, 9, 9],
+          annotations: { fileId: 'f-2' },
+        },
+      ]),
+    );
+    expect(refs).toHaveLength(2);
+    expect(refs[0]).toMatchObject({ fileId: 'f-1', size: 2, kind: 1 });
+    expect(refs[1]).toMatchObject({ fileId: 'f-2', size: 5, kind: 3 });
+  });
+
+  it('无 fileId 锚的 part 跳过（存量行口径）；非 InlineData part 不误收', () => {
+    expect(
+      userAttachmentRefsOf(
+        rowMeta([{ mime_type: 'application/pdf', data: [1] }, { text: '正文' }, { thinking: 'x' }]),
+      ),
+    ).toEqual([]);
+  });
+
+  it('非 codec meta / 空 parts 返回空', () => {
+    expect(userAttachmentRefsOf(null)).toEqual([]);
+    expect(userAttachmentRefsOf({ callId: 'c' })).toEqual([]);
+    expect(userAttachmentRefsOf(rowMeta([]))).toEqual([]);
+  });
+});
+
+describe('stripAttachmentNoteLines 标记行剥离（item 272 G3 渲染面防御）', () => {
+  const UUID = '01800000-0000-7000-8000-000000000001';
+  const MARKER = `[附件 file ${UUID}: image/png]`;
+
+  it('整行精确匹配的标记行剥离：正文保留、多标记全剥', () => {
+    expect(stripAttachmentNoteLines(`看这张图\n${MARKER}`)).toBe('看这张图');
+    expect(stripAttachmentNoteLines(`${MARKER}\n[附件 file ${UUID}: application/pdf]`)).toBe('');
+    expect(stripAttachmentNoteLines(`正文 A\n${MARKER}\n正文 B`)).toBe('正文 A\n正文 B');
+  });
+
+  it('防误剥：行中句式 / 非 uuid / 带前后缀 / 空 mime 一律保留', () => {
+    expect(stripAttachmentNoteLines(`日志里有 ${MARKER} 一行`)).toBe(`日志里有 ${MARKER} 一行`);
+    expect(stripAttachmentNoteLines('[附件 file abc: image/png]')).toBe(
+      '[附件 file abc: image/png]',
+    );
+    expect(stripAttachmentNoteLines(`前缀 ${MARKER}`)).toBe(`前缀 ${MARKER}`);
+    expect(stripAttachmentNoteLines(`[附件 file ${UUID}: ]`)).toBe(`[附件 file ${UUID}: ]`);
+    // 用户仿写机器句式（多余空格）不剥
+    expect(stripAttachmentNoteLines(`[附件 file  ${UUID}: image/png]`)).toBe(
+      `[附件 file  ${UUID}: image/png]`,
+    );
+  });
+
+  it('无标记行快路径：原样返回', () => {
+    const text = '普通多行\n用户输入';
+    expect(stripAttachmentNoteLines(text)).toBe(text);
+    expect(stripAttachmentNoteLines('')).toBe('');
+  });
+
+  it('CRLF 行尾同样剥（codec 落库恒 LF——防御历史脏行）', () => {
+    expect(stripAttachmentNoteLines(`看这张图\r\n${MARKER}`)).toBe('看这张图');
   });
 });
