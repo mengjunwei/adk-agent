@@ -748,7 +748,9 @@ export function ProvidersPage() {
             />
           }
           right={
-            <RequirePerm code="provider:manage" scope="team">
+            // item 45 FE-3：页头写钮并集判码（任一团队持 provider:manage，不系
+            // currentTeam；行级操作本就 rowHasPerm 行锚，服务端实闸兜底）
+            <RequirePerm permAny={['provider:manage']}>
               <Button type="primary" onClick={() => setCreating(true)}>
                 新建供应商
               </Button>
@@ -778,7 +780,8 @@ export function ProvidersPage() {
                   }
                   action={
                     !keyword && hasTeams ? (
-                      <RequirePerm code="provider:manage" scope="team">
+                      // FE-3：空态行动钮与页头写钮同一链（并集判码），两处形态一致
+                      <RequirePerm permAny={['provider:manage']}>
                         <Button type="primary" onClick={() => setCreating(true)}>
                           新建供应商
                         </Button>
