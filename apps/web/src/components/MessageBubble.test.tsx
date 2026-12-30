@@ -620,4 +620,144 @@ describe('MessageBubble 回放附件（fileId 惰性加载）', () => {
     });
     expect(screen.queryByTestId('replay-attachment-image')).not.toBeInTheDocument();
   });
+
+  it('回放图片附件：缩略图点击打开 lightbox（与实时态同款——G2 图片类回放对齐回归锁）', async () => {
+    const blob = new Blob(['png-bytes'], { type: 'image/png' });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({ ok: true, blob: () => Promise.resolve(blob) }),
+    );
+    render(
+      <MessageBubble
+        item={{
+          kind: 'message',
+          id: 'm-replay-3',
+          role: 'user',
+          text: '看这张图',
+          attachments: [
+            { id: 'file-7', name: '图片 1', mime: 'image/png', size: 9, kind: 1, fileId: 'file-7' },
+          ],
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('replay-attachment-image')).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('attachment-lightbox')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '放大查看 图片 1' }));
+    const lightbox = screen.getByTestId('attachment-lightbox');
+    expect(lightbox.querySelector('img')).toHaveAttribute('alt', '图片 1');
+    // 点击遮罩关闭（与实时态同交互）
+    fireEvent.click(lightbox);
+    expect(screen.queryByTestId('attachment-lightbox')).not.toBeInTheDocument();
+  });
+});
+
+// ---- item 272 G2：回放非图附件下载胶囊（字节直出——fetch → Blob → a[download]） ----
+
+describe('MessageBubble 回放非图附件下载胶囊（item 272 G2）', () => {
+  const PDF_ATT: MessageAttachment = {
+    id: 'f-pdf',
+    name: '文件 1',
+    mime: 'application/pdf',
+    size: 3,
+    kind: 3,
+    fileId: 'f-pdf',
+  };
+
+  /** 捕获 a[download]：组件点击后立即 remove 节点——在 click 原型桩里截住 this
+   *（jsdom 的 click 定义在 HTMLElement.prototype；fireEvent 走 dispatchEvent
+   * 不经此方法，只有组件显式的 a.click() 会被截到）。 */
+  function captureAnchorClicks(): HTMLAnchorElement[] {
+    const anchors: HTMLAnchorElement[] = [];
+    vi.spyOn(HTMLElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      anchors.push(this);
+    });
+    return anchors;
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('fileId 非图附件：渲染下载胶囊（button），点击经 /api/files/{id} Bearer 拉字节直出，下载名取 Content-Disposition filename*', async () => {
+    const anchors = captureAnchorClicks();
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      headers: new Headers({
+        'content-disposition': `attachment; filename*=UTF-8''%E6%8A%A5%E5%91%8A.pdf`,
+      }),
+      blob: () => Promise.resolve(new Blob(['pdf'], { type: 'application/pdf' })),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(
+      <MessageBubble
+        item={{ kind: 'message', id: 'm-dl-1', role: 'user', text: '资料', attachments: [PDF_ATT] }}
+      />,
+    );
+    const capsule = screen.getByTestId('replay-attachment-download');
+    expect(capsule.tagName).toBe('BUTTON');
+    expect(capsule).toHaveAttribute('aria-label', '下载 文件 1');
+    expect(capsule.textContent).toContain('3 B');
+    // 不预取：挂载零请求（字节只在用户点击时取）
+    expect(fetchMock).not.toHaveBeenCalled();
+    fireEvent.click(capsule);
+    await waitFor(() => expect(anchors).toHaveLength(1));
+    expect(fetchMock).toHaveBeenCalledWith('/api/files/f-pdf', { headers: undefined });
+    expect(anchors[0]?.download).toBe('报告.pdf');
+    expect(anchors[0]?.href).toMatch(/^blob:/);
+  });
+
+  it('Content-Disposition 缺席：下载名回退链兜底 file-{id}', async () => {
+    const anchors = captureAnchorClicks();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        headers: new Headers(),
+        blob: () => Promise.resolve(new Blob(['zip'], { type: 'application/zip' })),
+      }),
+    );
+    render(
+      <MessageBubble
+        item={{
+          kind: 'message',
+          id: 'm-dl-2',
+          role: 'user',
+          text: '资料',
+          attachments: [{ ...PDF_ATT, id: 'f-zip', fileId: 'f-zip', mime: 'application/zip' }],
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByTestId('replay-attachment-download'));
+    await waitFor(() => expect(anchors).toHaveLength(1));
+    expect(anchors[0]?.download).toBe('file-f-zip');
+  });
+
+  it('fetch 失败：胶囊落失败态（可点击重试），恢复后仍可直出', async () => {
+    const anchors = captureAnchorClicks();
+    const fetchMock = vi.fn().mockResolvedValueOnce({ ok: false, headers: new Headers() });
+    vi.stubGlobal('fetch', fetchMock);
+    render(
+      <MessageBubble
+        item={{ kind: 'message', id: 'm-dl-3', role: 'user', text: '资料', attachments: [PDF_ATT] }}
+      />,
+    );
+    fireEvent.click(screen.getByTestId('replay-attachment-download'));
+    const failed = await screen.findByTestId('replay-attachment-download');
+    expect(failed).toHaveAttribute('data-failed', 'true');
+    expect(failed.textContent).toContain('下载失败');
+    expect(anchors).toHaveLength(0);
+    // 重试成功
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      headers: new Headers({ 'content-disposition': 'attachment; filename=report.pdf' }),
+      blob: () => Promise.resolve(new Blob(['pdf'], { type: 'application/pdf' })),
+    });
+    fireEvent.click(failed);
+    await waitFor(() => expect(anchors).toHaveLength(1));
+    expect(anchors[0]?.download).toBe('report.pdf');
+    expect(screen.getByTestId('replay-attachment-download')).not.toHaveAttribute('data-failed');
+  });
 });

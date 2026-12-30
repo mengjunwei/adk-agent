@@ -20,7 +20,7 @@ import {
   isOutcomeUnknownResponse,
   isPlaceholderConfirmation,
   modelSwitchOf,
-  userImageRefsOf,
+  userAttachmentRefsOf,
 } from '@/utils/replayRows';
 import { estimateReasoningMs } from '@/utils/reasoning';
 import {
@@ -1305,15 +1305,21 @@ export function replayToItems(events: EventDto[]): UiItem[] {
           // worker 内部机制 user turn → 续跑轮取目标文本单行呈现、校验轮整行
           // 剥离；无可呈现内容（含空行）不渲染不冲刷挂起面
           const userText = stripUnattendedDirective(ev.text ?? '');
-          // 期B B2 回放轻引用：codec 行 meta.parts 的 annotations.fileId 锚 →
-          // 图片附件元数据（气泡附件区经 fileId 惰性加载；存量行无锚为空数组）
-          const imageRefs = isCodecRowMeta(meta) ? userImageRefsOf(meta) : [];
-          const replayAttachments: MessageAttachment[] = imageRefs.map((r, i) => ({
+          // 期B B2 回放轻引用 → item 272 G2 泛化：codec 行 meta.parts 的
+          // annotations.fileId 锚 → 附件元数据（image 与非图同收，kind 自 mime
+          // 推；气泡附件区经 fileId 走 /api/files/{id}——图片惰性重建缩略图、
+          // 非图下载胶囊。存量行无锚为空数组——登记限制仅新行生效）
+          const attRefs = isCodecRowMeta(meta) ? userAttachmentRefsOf(meta) : [];
+          // 展示名按类分计数（锚面无原文件名——下载名在取字节时由
+          // Content-Disposition 解析，见 MessageBubble ReplayFileAttachment）
+          let imageSeq = 0;
+          let fileSeq = 0;
+          const replayAttachments: MessageAttachment[] = attRefs.map((r) => ({
             id: r.fileId,
-            name: `图片 ${i + 1}`,
+            name: r.kind === 1 ? `图片 ${++imageSeq}` : `文件 ${++fileSeq}`,
             mime: r.mime,
             size: r.size,
-            kind: 1,
+            kind: r.kind,
             fileId: r.fileId,
           }));
           if (!userText.trim() && replayAttachments.length === 0) break;

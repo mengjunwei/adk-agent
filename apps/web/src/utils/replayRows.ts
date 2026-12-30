@@ -83,7 +83,13 @@ export function codecPartsOf(meta: unknown): CodecPart[] {
     }
     if ('name' in o && 'args' in o) {
       const name = str(o['name']);
-      if (name) out.push({ type: 'call', callId: callIdOf(o['id'], name), name, argsText: argsTextOf(o['args']) });
+      if (name)
+        out.push({
+          type: 'call',
+          callId: callIdOf(o['id'], name),
+          name,
+          argsText: argsTextOf(o['args']),
+        });
       continue;
     }
     const fr = asObject(o['functionResponse']);
@@ -261,33 +267,43 @@ export function modelSwitchOf(
   return null;
 }
 
-/** 用户行附件轻引用（item 186 期B B2 正法）：codec 行 meta.parts 里带
- * annotations.fileId 锚的 InlineData（user_content_of 归一化时注锚——后端
- * executor.rs 同源）。返回前端气泡附件元数据（图片缩略图按 fileId 惰性加载
- * /api/files/{id}；无锚的存量行返回空——登记限制仅对旧行生效）。 */
-export interface UserImageRef {
+/** 用户行附件轻引用（item 186 期B B2 正法 → item 272 G2 泛化）：codec 行
+ * meta.parts 里带 annotations.fileId 锚的 InlineData（user_content_of 归一化时
+ * 注锚——后端 executor.rs 同源）。锚面为自由 JSON，前端只消费 fileId/mime/size
+ * 三键。G2 起不再限 image/*：非图附件同走 /api/files/{id} 通道（回放下载胶囊
+ * ——前端拿字节直出，不新增端点形态）。无锚的存量行返回空——登记限制仅新行
+ * 生效（注锚泛化随 Backend 同批，前端按契约先行）。 */
+export interface UserAttachmentRef {
   fileId: string;
   mime: string;
   size: number;
+  /** wire UploadAck.kind 口径自 mime 推：1 图片 / 3 文件。回放面无 kind 落库，
+   * 文档(2)/文件(3) 二分仅上传面 sniff 有据——呈现分支只关心 image 与否。 */
+  kind: number;
 }
 
-export function userImageRefsOf(meta: unknown): UserImageRef[] {
+export function userAttachmentRefsOf(meta: unknown): UserAttachmentRef[] {
   const row = asObject(meta);
   const parts =
     isCodecRowMeta(meta) && row && Array.isArray(row.parts) ? (row.parts as unknown[]) : [];
-  const out: UserImageRef[] = [];
+  const out: UserAttachmentRef[] = [];
   for (const p of parts) {
     const o = asObject(p);
     if (!o) continue;
     const mime = str(o['mime_type']);
-    if (!mime.toLowerCase().startsWith('image/')) continue;
     const ann = asObject(o['annotations']);
     const fileId = ann ? str(ann['fileId']) : '';
     if (!fileId) continue;
-    const size = typeof o['data'] === 'object' && o['data'] !== null && 'length' in (o['data'] as object)
-      ? Number((o['data'] as unknown[]).length ?? 0)
-      : 0;
-    out.push({ fileId, mime, size: Number(ann?.['size'] ?? size) });
+    const size =
+      typeof o['data'] === 'object' && o['data'] !== null && 'length' in (o['data'] as object)
+        ? Number((o['data'] as unknown[]).length ?? 0)
+        : 0;
+    out.push({
+      fileId,
+      mime,
+      size: Number(ann?.['size'] ?? size),
+      kind: mime.toLowerCase().startsWith('image/') ? 1 : 3,
+    });
   }
   return out;
 }

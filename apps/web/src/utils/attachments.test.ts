@@ -1,6 +1,12 @@
-// 附件展示辅助单测：大小格式化与图片形态双口径判定。
+// 附件展示辅助单测：大小格式化、图片形态双口径判定、Content-Disposition
+// 下载名解析（item 272 G2 回放下载链的回退链口径）。
 import { describe, expect, it } from 'vitest';
-import { formatSize, isImageAttachment } from '@/utils/attachments';
+import {
+  downloadNameOf,
+  filenameFromDisposition,
+  formatSize,
+  isImageAttachment,
+} from '@/utils/attachments';
 
 describe('formatSize', () => {
   it('小于 1KB 整数字节直出', () => {
@@ -33,5 +39,75 @@ describe('isImageAttachment', () => {
   it('文档/文件形态不判图', () => {
     expect(isImageAttachment({ kind: 2, mime: 'application/pdf' })).toBe(false);
     expect(isImageAttachment({ kind: 3, mime: 'application/zip' })).toBe(false);
+  });
+});
+
+describe('filenameFromDisposition（item 272 G2 下载名回退链）', () => {
+  it('filename*（RFC 5987 ext-value）优先：utf-8 percent 序列解码（中文名）', () => {
+    expect(filenameFromDisposition(`attachment; filename*=UTF-8''%E6%8A%A5%E5%91%8A.pdf`)).toBe(
+      '报告.pdf',
+    );
+    // charset 小写 / lang 段非空同收
+    expect(filenameFromDisposition(`inline; filename*=utf-8'zh-CN'file%20name.zip`)).toBe(
+      'file name.zip',
+    );
+  });
+
+  it('filename* 优先于 filename 参：两者并存取 ext-value', () => {
+    expect(
+      filenameFromDisposition(
+        `attachment; filename="fallback.pdf"; filename*=UTF-8''%E6%8A%A5.pdf`,
+      ),
+    ).toBe('报.pdf');
+  });
+
+  it('非 utf-8 字符集不盲解（防 mojibake）：回退 filename 参', () => {
+    expect(
+      filenameFromDisposition(
+        `attachment; filename="fallback.pdf"; filename*=iso-8859-1''na%C3%AFve.pdf`,
+      ),
+    ).toBe('fallback.pdf');
+    expect(filenameFromDisposition(`attachment; filename*=iso-8859-1''a.pdf`)).toBeNull();
+  });
+
+  it('非法 percent 序列：回退 filename 参', () => {
+    expect(filenameFromDisposition(`attachment; filename="ok.pdf"; filename*=UTF-8''%zz.pdf`)).toBe(
+      'ok.pdf',
+    );
+    expect(filenameFromDisposition(`attachment; filename*=UTF-8''%zz.pdf`)).toBeNull();
+  });
+
+  it('带引号 filename 参：转义还原', () => {
+    expect(filenameFromDisposition(`attachment; filename="report.pdf"`)).toBe('report.pdf');
+    expect(filenameFromDisposition(`attachment; filename="say \\"hi\\".pdf"`)).toBe('say "hi".pdf');
+    expect(filenameFromDisposition(`attachment; filename="C:\\tmp\\a.pdf"`)).toBe('C:tmpa.pdf');
+  });
+
+  it('裸 token filename 参', () => {
+    expect(filenameFromDisposition('attachment; filename=report.pdf')).toBe('report.pdf');
+  });
+
+  it('皆缺/空白/空串返回 null（调用方兜 file-{id}）', () => {
+    expect(filenameFromDisposition(null)).toBeNull();
+    expect(filenameFromDisposition(undefined)).toBeNull();
+    expect(filenameFromDisposition('inline')).toBeNull();
+    expect(filenameFromDisposition('attachment; filename="  "')).toBeNull();
+    expect(filenameFromDisposition('attachment')).toBeNull();
+  });
+});
+
+describe('downloadNameOf（item 272 G2 任务书回退链）', () => {
+  it('Content-Disposition 有名：取解析名', () => {
+    expect(downloadNameOf(`attachment; filename*=UTF-8''%E6%8A%A5%E5%91%8A.pdf`, 'f-1')).toBe(
+      '报告.pdf',
+    );
+    expect(downloadNameOf('attachment; filename=report.pdf', 'f-1')).toBe('report.pdf');
+  });
+
+  it('头缺席/解析为空：回退 file-{id}', () => {
+    expect(downloadNameOf(null, '01800000-0000-7000-8000-000000000009')).toBe(
+      'file-01800000-0000-7000-8000-000000000009',
+    );
+    expect(downloadNameOf('inline', 'file-2')).toBe('file-file-2');
   });
 });

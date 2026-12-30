@@ -11,7 +11,7 @@ import {
   stripUnattendedDirective,
   type ChatState,
 } from '@/state/chat';
-import type { EventDto, SseEvent, SubagentSnapshot } from '@/api/types';
+import type { EventDto, JsonValue, SseEvent, SubagentSnapshot } from '@/api/types';
 
 const empty: ChatState = {
   items: [],
@@ -1754,7 +1754,11 @@ describe('replayToItems', () => {
               mime_type: 'image/jpeg',
               data: [1, 2],
               uri: 'adk-attachment://01800000-0000-7000-8000-000000000002',
-              annotations: { fileId: '01800000-0000-7000-8000-000000000002', mime: 'image/jpeg', size: 2 },
+              annotations: {
+                fileId: '01800000-0000-7000-8000-000000000002',
+                mime: 'image/jpeg',
+                size: 2,
+              },
             },
           ],
           usage: null,
@@ -1775,6 +1779,86 @@ describe('replayToItems', () => {
     const it = items[0];
     if (it?.kind !== 'message' || it.role !== 'user') throw new Error('应为用户消息行');
     expect(it.attachments).toHaveLength(1);
+  });
+
+  // item 272 G2：注锚泛化（image 与非图同收，kind 自 mime 推）——非图附件回放
+  // 下载胶囊的数据源。存量行无锚依旧为空（登记限制仅新行生效）。
+  const g2UserRow = (ordinal: bigint, text: string, parts: JsonValue[]): EventDto[] => [
+    {
+      ordinal,
+      kind: 'message',
+      role: 1,
+      text,
+      meta: {
+        id: `s:${ordinal}`,
+        timestamp: '2026-01-01T00:00:00Z',
+        invocation_id: `inv-${ordinal}`,
+        branch: '',
+        author: 'user',
+        actions: {},
+        parts,
+        usage: null,
+        finish_reason: null,
+        partial: false,
+        turn_complete: true,
+        llm_request: null,
+        long_running_tool_ids: [],
+        provider_metadata: {},
+      },
+      inputTokens: null,
+      outputTokens: null,
+      createdAt: '2026-01-01T00:00:00Z',
+    },
+  ];
+
+  it('item 272 G2 非图注锚 InlineData：附件随行（kind=3、name 文件 1）', () => {
+    const items = replayToItems(
+      g2UserRow(42n, '给到资料', [
+        {
+          mime_type: 'application/pdf',
+          data: [1, 2, 3],
+          uri: 'adk-attachment://01800000-0000-7000-8000-00000000000a',
+          annotations: {
+            fileId: '01800000-0000-7000-8000-00000000000a',
+            mime: 'application/pdf',
+            size: 3,
+          },
+        },
+      ]),
+    );
+    expect(items).toHaveLength(1);
+    const it = items[0];
+    if (it?.kind !== 'message' || it.role !== 'user') throw new Error('应为用户消息行');
+    expect(it.text).toBe('给到资料');
+    expect(it.attachments).toHaveLength(1);
+    expect(it.attachments?.[0]?.fileId).toBe('01800000-0000-7000-8000-00000000000a');
+    expect(it.attachments?.[0]?.kind).toBe(3);
+    expect(it.attachments?.[0]?.name).toBe('文件 1');
+    expect(it.attachments?.[0]?.mime).toBe('application/pdf');
+    expect(it.attachments?.[0]?.url).toBeUndefined();
+  });
+
+  it('item 272 G2 混合注锚：图片/文件按类分计数（图片 1、文件 1）', () => {
+    const items = replayToItems(
+      g2UserRow(43n, '', [
+        {
+          mime_type: 'image/png',
+          data: [137, 80],
+          annotations: { fileId: 'f-img', mime: 'image/png', size: 2 },
+        },
+        {
+          mime_type: 'application/zip',
+          data: [9, 9, 9],
+          annotations: { fileId: 'f-zip', mime: 'application/zip', size: 3 },
+        },
+      ]),
+    );
+    expect(items).toHaveLength(1);
+    const it = items[0];
+    if (it?.kind !== 'message' || it.role !== 'user') throw new Error('应为用户消息行');
+    expect(it.attachments).toHaveLength(2);
+    expect(it.attachments?.[0]).toMatchObject({ fileId: 'f-img', kind: 1, name: '图片 1' });
+    expect(it.attachments?.[1]).toMatchObject({ fileId: 'f-zip', kind: 3, name: '文件 1' });
   });
 
   it('审批行双键提取：questions JSON 串数组取首项 question（unknown 相位卡 question 字段）', () => {
