@@ -155,13 +155,30 @@ impl ArtifactService {
 
     /// 归属校验代理读：属主或管理员；读路径按 digest 校验（§3.4 残余风险兜底）。
     /// 读附件（组织基座 Task 4.1 用户全局化：attachments 行自携租户归属，id 全局
-    /// 唯一寻址——租户过滤移除；属主或平台管理员放行不变）。
+    /// 唯一寻址——租户过滤移除；属主或平台管理员放行不变）。带出展示名变体
+    /// [`Self::read_with_filename`]（G5 Content-Disposition——对象 key 末段即
+    /// store-sanitize 后的展示名），本方法为其丢名薄包装（判定/校验单源）。
     pub async fn read(
         &self,
         requester: Uuid,
         is_platform_admin: bool,
         attachment_id: Uuid,
     ) -> AppResult<(Vec<u8>, String)> {
+        let (bytes, mime, _) = self
+            .read_with_filename(requester, is_platform_admin, attachment_id)
+            .await?;
+        Ok((bytes, mime))
+    }
+
+    /// [`Self::read`] 带展示名变体（G5）：返回（字节，mime，文件名）——文件名取
+    /// 对象 key 末段（store 时 sanitize_filename 形态：空白/控制字符/路径分隔
+    /// 已清洗，中日韩保留；引号/分号不在场，响应头值安全）。
+    pub async fn read_with_filename(
+        &self,
+        requester: Uuid,
+        is_platform_admin: bool,
+        attachment_id: Uuid,
+    ) -> AppResult<(Vec<u8>, String, String)> {
         let m = db_entities::attachments::Entity::find_by_id(attachment_id)
             .one(self.db.conn())
             .await
@@ -174,7 +191,14 @@ impl ArtifactService {
         if Sha256::digest(&bytes)[..] != m.digest[..] {
             return Err(AppError::ObjectStore("对象摘要不一致（9102 路径）".into()));
         }
-        Ok((bytes, m.mime))
+        let filename = m
+            .object_key
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("file")
+            .to_string();
+        Ok((bytes, m.mime, filename))
     }
 
     /// 会话代操作读（item 186 期B D5 处置——**选择修复**，理由见下）：协作者对
@@ -331,11 +355,25 @@ pub struct ToolArtifactCtx {
 }
 
 impl ArtifactService {
-    /// 工具响应产物桥（后端联动批 4，两装配点共享单一逻辑——attended 链 BusSink
-    /// 与无人值守轮 forwarder 同源防漂移）：判定 write_file/edit_file 的成功响应
-    /// （带 path 字段——工具响应批 4 扩展）→ [`ArtifactService::capture_workspace_file`]
-    /// 抄送 → 产出（SSE `ArtifactCreated` 事件 + transcript `artifact` 落库行）。
-    /// None = 非写文件工具 / 失败响应 / 无 path / 抄送失败（旁路 warn 由调用方记）。
+    /// 产物桥工具判定单源（server-core forwarder 摘取点同款消费——判定面一处
+    /// 改、两处同步防漂移）。vision 编辑产物（G1）与 write/edit 工作区产物
+    /// 同走产物卡通道。
+    pub fn is_artifact_bridge_tool(tool: &str) -> bool {
+        matches!(
+            tool,
+            "write_file" | "edit_file" | "vision_crop" | "vision_redact" | "vision_annotate"
+        )
+    }
+
+    /// 工具响应产物桥（后端联动批 4，装配点共享单一逻辑）：write/edit_file 走
+    /// 工作区抄送（判定成功响应带 path 字段 → [`ArtifactService::capture_workspace_file`]
+    /// 抄送，产事件与行）；vision 编辑工具（G1 产物卡化）走响应直取分支——产物
+    /// 已在 store_edited 入库（附件行与对象存储），桥只补信号面（SSE
+    /// `ArtifactCreated` 与 transcript `artifact` 行），从响应 JSON 直取 fileId、
+    /// filename、mime、size、digest 构造，跳过工作区读文件路径（无 path 语义）；
+    /// filename 缺席防御性回落 `vision-artifact-{fileId}.png`。None = 非桥接
+    /// 工具、失败响应、响应缺 fileId、工作区抄送失败（旁路 warn 由调用方记）。
+    /// describe 纯文本回答无产物不涉及。
     pub async fn bridge_tool_response(
         &self,
         ctx: &ToolArtifactCtx,
@@ -343,7 +381,13 @@ impl ArtifactService {
         is_error: bool,
         response: &serde_json::Value,
     ) -> Option<(wire::SseEvent, transcript::NewSessionEvent)> {
-        if is_error || !matches!(tool, "write_file" | "edit_file") {
+        if is_error {
+            return None;
+        }
+        if matches!(tool, "vision_crop" | "vision_redact" | "vision_annotate") {
+            return vision_artifact_pair(tool, response);
+        }
+        if !matches!(tool, "write_file" | "edit_file") {
             return None;
         }
         let rel = response.get("path").and_then(|v| v.as_str())?;
@@ -394,6 +438,71 @@ impl ArtifactService {
         };
         Some((event, row))
     }
+}
+
+/// vision 编辑产物的信号面构造（G1）：工具响应直取 fileId/filename/mime/
+/// size/digest →（SSE `ArtifactCreated` + transcript `artifact` 行）。响应缺
+/// fileId → None（防御——描述性分支误入或旧响应形态）。事件与行同源同字段
+///（wire 零新变体；object_key 恒空串——产物定位走 fileId，与工作区抄送同型）。
+fn vision_artifact_pair(
+    tool: &str,
+    response: &serde_json::Value,
+) -> Option<(wire::SseEvent, transcript::NewSessionEvent)> {
+    let file_id = response
+        .get("fileId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let mime = response
+        .get("mime")
+        .and_then(|v| v.as_str())
+        .unwrap_or("image/png")
+        .to_string();
+    let size = u64::try_from(
+        response
+            .get("size")
+            .and_then(|v| v.as_i64())
+            .unwrap_or_default(),
+    )
+    .unwrap_or_default();
+    let digest = response
+        .get("digest")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let filename = response
+        .get("filename")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("vision-artifact-{file_id}.png"));
+    tracing::info!(file_id = %file_id, tool = %tool, "vision 编辑产物桥接（事件+行信号面）");
+    let event = wire::SseEvent::ArtifactCreated {
+        object_key: String::new(),
+        digest: digest.clone(),
+        filename: filename.clone(),
+        mime: mime.clone(),
+        size,
+        file_id: file_id.clone(),
+    };
+    let row = transcript::NewSessionEvent {
+        kind: transcript::EventKind::ARTIFACT,
+        role: Some(transcript::EventRole::SYSTEM),
+        agent_path: String::new(),
+        text: Some(filename.clone()),
+        content_ref: None,
+        content_digest: None,
+        meta: Some(serde_json::json!({
+            "fileId": file_id,
+            "digest": digest,
+            "mime": mime,
+            "size": size,
+            "path": filename,
+        })),
+        input_tokens: None,
+        output_tokens: None,
+    };
+    Some((event, row))
 }
 
 /// 路径末段文件名（sanitize 前的展示名——路径分隔统一 '/' 处理；空回落 "file"）。
