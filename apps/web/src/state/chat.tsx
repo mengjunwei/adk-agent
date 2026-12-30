@@ -20,6 +20,7 @@ import {
   isOutcomeUnknownResponse,
   isPlaceholderConfirmation,
   modelSwitchOf,
+  stripAttachmentNoteLines,
   userAttachmentRefsOf,
 } from '@/utils/replayRows';
 import { estimateReasoningMs } from '@/utils/reasoning';
@@ -1303,8 +1304,11 @@ export function replayToItems(events: EventDto[]): UiItem[] {
         if (ev.role === 1) {
           // 无人值守机制行剥离（追加批 B 续跑指令 + R2-I1 校验轮指令）：goal
           // worker 内部机制 user turn → 续跑轮取目标文本单行呈现、校验轮整行
-          // 剥离；无可呈现内容（含空行）不渲染不冲刷挂起面
-          const userText = stripUnattendedDirective(ev.text ?? '');
+          // 剥离；无可呈现内容（含空行）不渲染不冲刷挂起面。
+          // item 272 G3 渲染面防御：`[附件 file …]` 标记行剥离（Backend 同批
+          // 在锚层剥离主改；此处只兜旧会话回放/联调窗口——锚层未剥时渲染面
+          // 不重复渲染机器标记行，纯标记行剥空后按"无可呈现内容"走附件行守卫）
+          const userText = stripAttachmentNoteLines(stripUnattendedDirective(ev.text ?? ''));
           // 期B B2 回放轻引用 → item 272 G2 泛化：codec 行 meta.parts 的
           // annotations.fileId 锚 → 附件元数据（image 与非图同收，kind 自 mime
           // 推；气泡附件区经 fileId 走 /api/files/{id}——图片惰性重建缩略图、

@@ -1861,6 +1861,45 @@ describe('replayToItems', () => {
     expect(it.attachments?.[1]).toMatchObject({ fileId: 'f-zip', kind: 3, name: '文件 1' });
   });
 
+  // item 272 G3 渲染面防御：`[附件 file …]` 标记行（executor.rs attachment_note_line
+  // 单源——模型可见 fileId 暴露面，codec 落库拼进 text 列）不进回放气泡。
+  // Backend 同批锚层剥离主改；此处兜旧会话回放/联调窗口。
+  it('item 272 G3 标记行剥离：混合形态正文保留、标记行不渲染', () => {
+    const items = replayToItems(
+      g2UserRow(44n, '看这张图\n[附件 file 01800000-0000-7000-8000-000000000001: image/png]', [
+        {
+          mime_type: 'image/png',
+          data: [1],
+          annotations: { fileId: 'f-img', mime: 'image/png', size: 1 },
+        },
+      ]),
+    );
+    expect(items).toHaveLength(1);
+    const it = items[0];
+    if (it?.kind !== 'message' || it.role !== 'user') throw new Error('应为用户消息行');
+    expect(it.text).toBe('看这张图');
+    expect(it.attachments).toHaveLength(1);
+  });
+
+  it('item 272 G3 纯标记行（二进制直通+锚）：剥空后仍出附件行不静默丢弃', () => {
+    const items = replayToItems(
+      g2UserRow(45n, '[附件 file 01800000-0000-7000-8000-00000000000b: application/pdf]', [
+        {
+          mime_type: 'application/pdf',
+          data: [1, 2],
+          annotations: { fileId: 'f-pdf', mime: 'application/pdf', size: 2 },
+        },
+      ]),
+    );
+    expect(items).toHaveLength(1);
+    const it = items[0];
+    if (it?.kind !== 'message' || it.role !== 'user') throw new Error('应为用户消息行');
+    // 剥空文本与实时态同形（纯附件发送无气泡）——附件行照出
+    expect(it.text).toBe('');
+    expect(it.attachments).toHaveLength(1);
+    expect(it.attachments?.[0]?.fileId).toBe('f-pdf');
+  });
+
   it('审批行双键提取：questions JSON 串数组取首项 question（unknown 相位卡 question 字段）', () => {
     const events: EventDto[] = [
       {

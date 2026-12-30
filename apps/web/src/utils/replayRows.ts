@@ -307,3 +307,26 @@ export function userAttachmentRefsOf(meta: unknown): UserAttachmentRef[] {
   }
   return out;
 }
+
+/**
+ * `[附件 file {id}: {mime}]` 标记行剥离（item 272 G3 渲染面防御）：该行是模型
+ * 可见 fileId 暴露面（后端单源 executor.rs `attachment_note_line`，以 Text part
+ * 进 user turn、codec 落库拼进 text 列）——Backend 同批在锚层剥离（主改），本
+ * 函数只兜锚层剥离未生效的窗口：旧会话回放（text 列已落标记行）与联调窗口
+ * （后端未部署）。与后端剥离不双改：前端只做渲染面过滤，不动锚层数据。
+ *
+ * 格式常量与 executor.rs `attachment_note_line` 互锚（前端无共享通道、注释锚定
+ * ——与 GOAL_ 前缀同款先例）：`[附件 file <uuid>: <mime>]`。防误剥：仅整行
+ * 精确匹配才剥（UUID 8-4-4-4-12 hex 收紧 + mime 非空白非括号 token）——行中
+ * 句式/近似句式（非 uuid、带前后缀）一律保留。
+ */
+const ATTACHMENT_NOTE_LINE_RE =
+  /^\[附件 file [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}: [^\s[\]]+\]$/i;
+
+export function stripAttachmentNoteLines(text: string): string {
+  if (!text.includes('[附件 file ')) return text;
+  return text
+    .split(/\r?\n/)
+    .filter((line) => !ATTACHMENT_NOTE_LINE_RE.test(line))
+    .join('\n');
+}

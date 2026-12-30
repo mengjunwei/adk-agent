@@ -11,6 +11,7 @@ import {
   isErrorResponse,
   isPlaceholderConfirmation,
   modelSwitchOf,
+  stripAttachmentNoteLines,
   userAttachmentRefsOf,
 } from '@/utils/replayRows';
 
@@ -242,5 +243,39 @@ describe('userAttachmentRefsOf 附件轻引用（item 272 G2 泛化：不再限 
     expect(userAttachmentRefsOf(null)).toEqual([]);
     expect(userAttachmentRefsOf({ callId: 'c' })).toEqual([]);
     expect(userAttachmentRefsOf(rowMeta([]))).toEqual([]);
+  });
+});
+
+describe('stripAttachmentNoteLines 标记行剥离（item 272 G3 渲染面防御）', () => {
+  const UUID = '01800000-0000-7000-8000-000000000001';
+  const MARKER = `[附件 file ${UUID}: image/png]`;
+
+  it('整行精确匹配的标记行剥离：正文保留、多标记全剥', () => {
+    expect(stripAttachmentNoteLines(`看这张图\n${MARKER}`)).toBe('看这张图');
+    expect(stripAttachmentNoteLines(`${MARKER}\n[附件 file ${UUID}: application/pdf]`)).toBe('');
+    expect(stripAttachmentNoteLines(`正文 A\n${MARKER}\n正文 B`)).toBe('正文 A\n正文 B');
+  });
+
+  it('防误剥：行中句式 / 非 uuid / 带前后缀 / 空 mime 一律保留', () => {
+    expect(stripAttachmentNoteLines(`日志里有 ${MARKER} 一行`)).toBe(`日志里有 ${MARKER} 一行`);
+    expect(stripAttachmentNoteLines('[附件 file abc: image/png]')).toBe(
+      '[附件 file abc: image/png]',
+    );
+    expect(stripAttachmentNoteLines(`前缀 ${MARKER}`)).toBe(`前缀 ${MARKER}`);
+    expect(stripAttachmentNoteLines(`[附件 file ${UUID}: ]`)).toBe(`[附件 file ${UUID}: ]`);
+    // 用户仿写机器句式（多余空格）不剥
+    expect(stripAttachmentNoteLines(`[附件 file  ${UUID}: image/png]`)).toBe(
+      `[附件 file  ${UUID}: image/png]`,
+    );
+  });
+
+  it('无标记行快路径：原样返回', () => {
+    const text = '普通多行\n用户输入';
+    expect(stripAttachmentNoteLines(text)).toBe(text);
+    expect(stripAttachmentNoteLines('')).toBe('');
+  });
+
+  it('CRLF 行尾同样剥（codec 落库恒 LF——防御历史脏行）', () => {
+    expect(stripAttachmentNoteLines(`看这张图\r\n${MARKER}`)).toBe('看这张图');
   });
 });
