@@ -454,6 +454,30 @@ function ChatInner(props: { sessionId: string }) {
     );
   };
 
+  // ── 队列条目编辑回填（三态补缺③，报告 §4-③ 回填式最简形态）──
+  // 摘除条目（remove+persist）+ 原文透传 composer 草稿（draftBackfill seq 单向
+  // 通道）——零 registry 新方法；改完再提交按当轮运行态自然分流（排队/注入/
+  // 空闲直发）。「注入当前轮」失败原文还原走同一通道（composer 提交即清空，
+  // 失败不丢字）
+  const [draftBackfill, setDraftBackfill] = useState<{ text: string; seq: number } | null>(null);
+  const backfillSeqRef = useRef(0);
+  const pushDraftBackfill = useCallback(
+    (backfillText: string) => {
+      backfillSeqRef.current += 1;
+      setDraftBackfill({ text: backfillText, seq: backfillSeqRef.current });
+    },
+    [],
+  );
+  const handleEditSteer = useCallback(
+    (id: string) => {
+      const item = queueRegistry.getQueue(props.sessionId).find((q) => q.id === id);
+      if (!item) return;
+      queueRegistry.remove(props.sessionId, id);
+      pushDraftBackfill(item.text);
+    },
+    [queueRegistry, props.sessionId, pushDraftBackfill],
+  );
+
   // ── 附件 vision 门控（审计 P3 #24）──
   // 当前模型 vision 能力解析：会话 modelId（null=跟随默认 → isDefault 模型）在
   // GET /api/models 列表里查 capabilities.vision。拉取失败/模型未注册/字段缺席
@@ -1051,10 +1075,14 @@ function ChatInner(props: { sessionId: string }) {
                 // 本地消息队列（Zed MessageQueue 纪律）：运行中回车只入本地可见队列
                 //（localStorage 按 sessionId 持久化），不调 POST /steer；终态后按 FIFO
                 // 逐条作为新一轮发送（每条独立 user bubble，一条一轮不批排干）。
-                // 期B B3 steer 多模态：带附件草稿的运行中提交 = 显式注入当前轮
-                //（POST /steer 携带 UploadAck.id，不打断运行）——附件是「本轮就要看」
-                // 的意图信号，不走下轮队列；纯文本保持排队语义
-                onSteer={(text, attachments) => {
+                // 期B B3 steer 多模态 + 三态提交选择（报告 §4-②）：带附件草稿的
+                // 运行中提交 = 显式注入当前轮（POST /steer 携带 UploadAck.id，
+                // 不打断运行）——附件是「本轮就要看」的意图信号，不走下轮队列，
+                // 不随提交去向选择漂移；纯文本按 plan 分流：queue 默认排队（既有
+                // 语义）；injectNow 立即注入当前轮（失败原文回填输入框——composer
+                // 提交即清空，不丢字）；nextRound 入队并移到队首（当前轮终态后
+                // FIFO 自动派发首个发出——Zed Send Now 等价形态）
+                onSteer={(text, attachments, plan = 'queue') => {
                   if (attachments?.length) {
                     void run.steer(text, attachments).then(
                       () => msg.info('已注入当前轮（不打断运行）'),
@@ -1065,7 +1093,20 @@ function ChatInner(props: { sessionId: string }) {
                     );
                     return;
                   }
-                  queueRegistry.enqueue(props.sessionId, text);
+                  if (plan === 'injectNow') {
+                    void run.steer(text).then(
+                      () => msg.info('已注入当前轮（不打断运行）'),
+                      (e: unknown) => {
+                        pushDraftBackfill(text);
+                        msg.error(
+                          `注入当前轮失败，原文已回填输入框：${e instanceof Error ? e.message : '当前无活跃轮次'}`,
+                        );
+                      },
+                    );
+                    return;
+                  }
+                  const entry = queueRegistry.enqueue(props.sessionId, text);
+                  if (plan === 'nextRound') queueRegistry.promote(props.sessionId, entry.id);
                 }}
                 onCancel={() => {
                   run.cancel();
@@ -1073,6 +1114,8 @@ function ChatInner(props: { sessionId: string }) {
                 }}
                 steerQueue={steerQueue}
                 onRemoveSteer={(id) => queueRegistry.remove(props.sessionId, id)}
+                onEditSteer={handleEditSteer}
+                draftBackfill={draftBackfill}
                 onSteerNow={handleSteerNow}
                 canSteerNow={state.running}
                 queuePaused={queuePaused}
