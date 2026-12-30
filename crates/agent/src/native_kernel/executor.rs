@@ -30,7 +30,7 @@ use super::node::{PendingTerminal, enqueue_native_run_inner};
 use super::stores::{directive_value, format_dispatched_ref, split_dispatched_ref};
 use super::{HeldResponseVerdict, NativeKernelConfig, NativeStores, SliceRunStore};
 use super::{NATIVE_TARGET, SessionFrameBus};
-use crate::builder::{AgentBuildContext, build_agent};
+use crate::builder::{AgentBuildContext, DEFAULT_MAX_ITERATIONS, build_agent};
 use crate::deps::AgentDeps;
 use crate::deps::{RunInput, TeamTools};
 use crate::identity::identity_of;
@@ -670,7 +670,9 @@ impl NativeExecutor {
                 return Ok(Arc::clone(&entry.agent));
             }
         }
-        // instruction / max_iterations=8 与 legacy service 同口径（锚定防漂移）；
+        // instruction 组装见 assemble_base_instruction；max_iterations 引用 builder
+        // 单源默认 [`DEFAULT_MAX_ITERATIONS`]（500——旧 8 步硬顶掐死长任务，提上限
+        // 后消费方一律引常量防再漂移）；
         // tool_timeout 背板（item229 D2 修复）：必须 ≥ shell 硬上限（600s 单源
         // `SHELL_TIMEOUT_MAX_SECS`）——60s 旧背板会无视调用方 timeout_sec 在上限内
         // 的取值（工具在背板处被提前杀死）。
@@ -687,7 +689,7 @@ impl NativeExecutor {
             instruction,
             model: spec.model.clone(),
             tools: toolset,
-            max_iterations: 8,
+            max_iterations: DEFAULT_MAX_ITERATIONS,
             tool_timeout: Duration::from_secs(tools::builtin::shell::SHELL_TIMEOUT_MAX_SECS),
             intra: Some(crate::compaction::build_intra(10, 3)),
             events_compaction: None,

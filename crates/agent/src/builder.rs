@@ -12,6 +12,15 @@ use uuid::Uuid;
 
 use crate::compaction::{build_context, build_events, build_intra};
 
+/// max_iterations 装配默认值（全仓单源，消费方禁止再写字面量防漂移）：
+/// 旧值 8 步硬顶掐死「装依赖+写码+调试」类长任务（owner 实证），owner 改定
+/// 500——与 Claude Code 类产品的单回合步数预算同量级。消费方：native_kernel/executor.rs
+/// 装配与 server-core goal 链（TeamRunnerProvider）。软收尾链
+///（soft_finish::is_terminal_soft_failure）按「Max iterations (N) exceeded」
+/// message 两端形态识别超限错误，与数值无关——超 500 步仍软收尾
+///（tests/soft_finish_test.rs 超限端到端锁定）。
+pub const DEFAULT_MAX_ITERATIONS: u32 = 500;
+
 /// 一次装配所需的全部输入。
 ///
 /// 不实现 Clone：`CompactionConfig.strategy` 为 `Box<dyn CompactionStrategy>`
@@ -22,6 +31,8 @@ pub struct AgentBuildContext {
     pub instruction: String,
     pub model: Arc<dyn Llm>,
     pub tools: Arc<dyn adk_core::Toolset>,
+    /// 迭代硬顶（框架 llm_agent.rs 超限 yield Err「Max iterations (N) exceeded」）。
+    /// 装配默认取 [`DEFAULT_MAX_ITERATIONS`]；显式传小值仅限测试。
     pub max_iterations: u32,
     pub tool_timeout: Duration,
     pub intra: Option<IntraCompactionConfig>,
@@ -218,4 +229,19 @@ pub async fn build_runner(
 /// 模型变化判定（runtime 重建触发条件）。
 pub fn model_changed(current: Option<Uuid>, resolved: Uuid) -> bool {
     current != Some(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DEFAULT_MAX_ITERATIONS;
+
+    /// 默认值锁（小票修复回归：8 步硬顶掐死长任务→owner 改定 500）——防消费方
+    /// 再写死字面量回漂（executor/server-core 均引用本常量，编译期单源）。
+    #[test]
+    fn default_max_iterations_is_long_task_budget() {
+        assert_eq!(
+            DEFAULT_MAX_ITERATIONS, 500,
+            "装配默认迭代硬顶应为 500（长任务预算：装依赖+写码+调试）"
+        );
+    }
 }
