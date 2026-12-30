@@ -84,3 +84,71 @@ describe('RequirePermRoute（路由级守卫）', () => {
     expect(screen.queryByText('受限页面')).not.toBeInTheDocument();
   });
 });
+
+describe('RequirePermRoute permAny（item 45 FE-3：团队域路由并集守卫）', () => {
+  function renderPermAny(codes: string[]): void {
+    const client = { httpFetch: vi.fn() } as unknown as ApiClient;
+    render(
+      <MemoryRouter>
+        <ApiClientProvider client={client}>
+          <RequirePermRoute permAny={codes}>
+            <div>受限页面</div>
+          </RequirePermRoute>
+        </ApiClientProvider>
+      </MemoryRouter>,
+    );
+  }
+
+  /** 双团队夹具：首团队缺码、次团队持码（误杀修复锚形状）。 */
+  const TWO_TEAMS_SPLIT = {
+    user: { id: 'u-1', username: 'admin', displayName: '管理员' },
+    isPlatformAdmin: false,
+    tenants: [
+      { id: 't-1', name: '租户一', roleCode: 'tenant_admin', roleName: '租户管理员', perms: [] },
+    ],
+    teams: [
+      {
+        id: 'tm-1',
+        tenantId: 't-1',
+        tenantName: '租户一',
+        name: '团队一',
+        roleCode: 'team_admin',
+        roleName: '团队管理员',
+        perms: [],
+      },
+      {
+        id: 'tm-2',
+        tenantId: 't-1',
+        tenantName: '租户一',
+        name: '团队二',
+        roleCode: 'team_admin',
+        roleName: '团队管理员',
+        perms: ['menu:team_members'],
+      },
+    ],
+  };
+
+  it('首团队缺码、次团队持码 → children 正常渲染（团队路由不系 currentTeam）', async () => {
+    await setupMe(TWO_TEAMS_SPLIT);
+    renderPermAny(['menu:team_members']);
+    expect(screen.getByText('受限页面')).toBeInTheDocument();
+    expect(screen.queryByTestId('forbidden-page')).not.toBeInTheDocument();
+  });
+
+  it('码源已下发但两团队皆缺码 → ForbiddenPage（fail-closed 负例）', async () => {
+    await setupMe({
+      ...TWO_TEAMS_SPLIT,
+      teams: TWO_TEAMS_SPLIT.teams.map((t) => ({ ...t, perms: ['session:create'] })),
+    });
+    renderPermAny(['menu:team_members']);
+    expect(screen.getByTestId('forbidden-page')).toBeInTheDocument();
+    expect(screen.queryByText('受限页面')).not.toBeInTheDocument();
+  });
+
+  it('码源未下发（phase3 降级）→ fail-open 放行 children，不落 403 页', async () => {
+    await setupMe({ userId: 'u-9', tenantId: 't-9', username: 'legacy', isAdmin: false });
+    renderPermAny(['menu:team_members']);
+    expect(screen.getByText('受限页面')).toBeInTheDocument();
+    expect(screen.queryByTestId('forbidden-page')).not.toBeInTheDocument();
+  });
+});

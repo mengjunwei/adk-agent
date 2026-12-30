@@ -12,6 +12,7 @@ import { useApi } from '@/api/context';
 import type { ProjectDto, SessionDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe } from '@/auth/meStore';
+import { useOwnershipView } from '@/auth/ownershipView';
 import { EmptyState } from '@/components/EmptyState';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { Icon } from '@/components/feIcons';
@@ -33,11 +34,8 @@ export function SessionsPage() {
   const navigate = useNavigate();
   const { me } = useMe();
   const hasTeams = (me?.teams.length ?? 0) > 0;
-  const multiTeam = (me?.teams.length ?? 0) > 1;
-  const multiTenant = (me?.tenants.length ?? 0) > 1;
-  const teamNameOf = (id: string) => me?.teams.find((t) => t.id === id)?.name ?? '—';
-  // 租户列 join：SessionDto 只带 teamId——经 me.teams 反查 tenantName（Skills/Mcp 同款先例）
-  const tenantNameOf = (id: string) => me?.teams.find((t) => t.id === id)?.tenantName ?? '—';
+  // 归属判定件（item 45 FE-1 单源化）：三档旗标 + 行内 join 消费共享 hook
+  const { multiTeam, multiTenant, teamNameOf, tenantNameOf } = useOwnershipView();
 
   const [sessions, setSessions] = useState<SessionDto[] | null>(null);
   const [allProjects, setAllProjects] = useState<ProjectDto[]>([]);
@@ -368,14 +366,14 @@ export function SessionsPage() {
                       ? '没有匹配的会话'
                       : hasTeams
                         ? '暂无会话'
-                        : '选择租户与团队后查看'
+                        : '暂无可访问的团队'
                   }
                   hint={
                     keyword || teamFilter || projectFilter
                       ? '换个关键词或调整筛选条件试试'
                       : hasTeams
                         ? '点击「新建会话」开始交流'
-                        : '在顶部切换器选择租户与团队后开始交流'
+                        : '会话按所属团队聚合展示，加入团队后即可在此开始交流'
                   }
                   action={
                     !keyword && hasTeams ? (

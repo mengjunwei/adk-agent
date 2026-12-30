@@ -1,7 +1,10 @@
 // 菜单注册表（A1 Task 5.1 / spec §7）：静态声明 key/perm/scope/path/label/children。
 // 侧栏导航由 visibleMenus(me, tenantId, teamId) 渲染；路由用 <RequirePerm> 守卫；
 // 页内按钮用 usePerm().can。平台节点看 isPlatformAdmin；租户节点看当前租户权限码；
-// 团队节点看当前团队合并权限码。path 的 :tenantId / :teamId 占位按当前上下文替换。
+// 团队节点看任一团队持码并集（item 45 FE-2：聚合读端点本服务成员集语义，入口不再
+// 系 currentTeam——canAnyTeamPerm 单源，与路由/按钮守卫两链对齐）。
+// path 的 :tenantId / :teamId 占位按当前上下文替换。
+import { canAnyTeamPerm } from '@/auth/meStore';
 import type { Me } from '@/auth/meStore';
 
 export type MenuScope = 'platform' | 'tenant' | 'team';
@@ -17,10 +20,11 @@ export interface MenuNode {
   scope: MenuScope;
   children?: MenuNode[];
   /**
-   * GLOBALVIEW 跨团队聚合读面（QA-DEF-P3-GLOBALVIEW 同名口径）：可见性不依赖
-   * 当前团队上下文——任一团队持码（并集）∪ 平台管理员 ∪ 码源未下发 fail-open
-   * （usePerm().can 同款语义，两链对齐）；path 不含 :teamId/:tenantId 占位，
-   * 无上下文时链接同样成立。
+   * GLOBALVIEW 跨团队聚合读面标记（QA-DEF-P3-GLOBALVIEW 同名口径）：标示本节点
+   * 数据面为跨团队聚合读端点（path 无 :teamId 语境语义）。item 45 FE-2 后团队域
+   * 可见性已统一为并集判码（任一团队持码 ∪ 平台管理员 ∪ fail-open，见
+   * canAnyTeamPerm）——本字段不再参与判定，保留为聚合读面标记供 P3 路由平路径
+   * 化（D-4）识别 path 去参面。
    */
   aggregate?: boolean;
 }
@@ -70,34 +74,24 @@ function tenantPermsOf(me: Me | null, tenantId: string | null): ReadonlySet<stri
   return new Set(t?.perms ?? []);
 }
 
-function teamPermsOf(me: Me | null, teamId: string | null): ReadonlySet<string> {
-  if (me == null || teamId == null) return new Set();
-  const t = me.teams.find((x) => x.id === teamId);
-  return new Set(t?.perms ?? []);
-}
-
 /**
  * 按权限码过滤出可见菜单，并把路径占位替换为当前上下文 id。
- * 租户/团队节点在无对应上下文（无租户 / 无团队）时整体不可见；
- * aggregate 节点例外（跨团队聚合读面，判定见 MenuNode.aggregate 注释）。
+ * 租户节点在无对应租户上下文时整体不可见；团队节点（item 45 FE-2）按任一团队
+ * 持码并集判码——不系当前团队上下文（canAnyTeamPerm：并集 ∪ 平台管理员 ∪
+ * fail-open），无团队上下文时入口同样成立。
  */
 export function visibleMenus(me: Me | null, tenantId: string | null, teamId: string | null): MenuNode[] {
   const tenantPerms = tenantPermsOf(me, tenantId);
-  const teamPerms = teamPermsOf(me, teamId);
   return MENUS.flatMap((node) => {
     const ok =
       node.scope === 'platform'
         ? me?.isPlatformAdmin === true
         : node.scope === 'tenant'
           ? tenantPerms.has(node.perm)
-          : node.aggregate === true
-            ? // GLOBALVIEW：任一团队持码（并集，不系当前团队）∪ 平台管理员 ∪
-              // 码源未下发（teams/tenants 均空）不设闸——usePerm().can 同款
-              // fail-open，后端端点强制兜底（cortex 模式 6）
-              me?.isPlatformAdmin === true ||
-              (me?.teams.some((t) => codesOf(node).some((c) => t.perms.includes(c))) ?? false) ||
-              (me != null && me.teams.length === 0 && me.tenants.length === 0)
-            : codesOf(node).some((c) => teamPerms.has(c));
+          : // 团队域并集判码（FE-2，与路由/按钮守卫同源）：聚合端点按成员集语义
+            // 服务，入口不系 currentTeam；platform admin / fail-open 同 aggregate
+            // 会话入口既有口径
+            canAnyTeamPerm(me, codesOf(node));
     if (!ok) return [];
     const path = node.path
       ?.replace(':tenantId', tenantId ?? '')

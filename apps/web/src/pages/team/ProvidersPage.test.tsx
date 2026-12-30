@@ -70,12 +70,38 @@ describe('ProvidersPage（FE3 · 团队强绑定）', () => {
     expect(listAllProviders).toHaveBeenCalledWith();
   });
 
-  it('无团队上下文：空态引导 + 不发请求（FE1 降级口径复用）', async () => {
+  it('无团队上下文：聚合空态引导（FE-4 切换器表述退役）+ 不发请求（FE1 降级口径复用）', async () => {
     resetMe();
     const listAllProviders = vi.fn();
     renderPage({ listAllProviders });
-    expect(await screen.findByText('选择租户与团队后查看')).toBeInTheDocument();
+    expect(await screen.findByText('暂无可访问的团队')).toBeInTheDocument();
+    expect(screen.getByText('供应商按所属团队聚合展示，加入团队后即可在此管理')).toBeInTheDocument();
+    // 旧「顶部切换器」表述不得残留（切换器已退役）
+    expect(screen.queryByText(/顶部切换器/)).not.toBeInTheDocument();
     expect(listAllProviders).not.toHaveBeenCalled();
+  });
+
+  it('FE-3 页面级锚（F1 回归锁）：首团队缺 provider:manage、次团队持码 → 页头与空态两处写钮仍渲染（调用点走 permAny 并集，非 currentTeam 锚）', async () => {
+    const base = makeMeFixture({ teamPerms: ['provider:read'] });
+    await setupMe({
+      ...base,
+      teams: [
+        ...base.teams,
+        {
+          id: 'tm-2',
+          tenantId: 't-1',
+          tenantName: '租户一',
+          name: '团队二',
+          roleCode: 'team_admin',
+          roleName: '团队管理员',
+          perms: ['provider:read', 'provider:manage'],
+        },
+      ],
+    });
+    // 空数据面：页头写钮 + 空态行动钮同屏（hasTeams + 零行）。旧 code+scope 形态
+    // 锚 currentTeam=tm-1（无码）两处均不渲染——count=2 断言即锁死两调用点回归
+    renderPage({ listAllProviders: vi.fn().mockResolvedValue([]) });
+    await waitFor(() => expect(screen.getAllByText('新建供应商')).toHaveLength(2));
   });
 
   it('新建：提交 ProviderUpsert 形状（apiKey 空转 null）与当前 teamId', async () => {

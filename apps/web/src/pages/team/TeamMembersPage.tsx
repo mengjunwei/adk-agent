@@ -11,6 +11,7 @@ import { useApi } from '@/api/context';
 import type { MemberDto, RoleDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
+import { useOwnershipView } from '@/auth/ownershipView';
 import { Icon } from '@/components/feIcons';
 import { EmptyState } from '@/components/EmptyState';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
@@ -39,9 +40,9 @@ export function TeamMembersPage() {
 
   // 页面路由只有 teamId：所属租户优先从 me.teams 反查，回退当前租户上下文
   const tenantId = me?.teams.find((t) => t.id === teamId)?.tenantId ?? currentTenant?.id ?? null;
-  // 租户列三档显隐（me 投影双旗标口径；定域页行同租户——显式体现行内归宿，
+  // 租户列三档显隐（item 45 FE-1 单源化：定域页行同租户——显式体现行内归宿，
   // 行值=页面级租户（teamId 反查），名称经 me.tenants join）
-  const multiTenant = (me?.tenants.length ?? 0) > 1;
+  const { multiTenant } = useOwnershipView();
   const tenantName = tenantId ? me?.tenants.find((t) => t.id === tenantId)?.name ?? '—' : '—';
 
   const load = useCallback(() => {

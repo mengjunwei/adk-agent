@@ -103,6 +103,28 @@ describe('CapabilitiesPage（Skill/MCP/插件三合一 · cortex 形态借面）
     expect(screen.getByText('Skill 管理')).toBeVisible();
   });
 
+  it('FE-3 并集判码：首团队缺码、次团队持码 → 入页（不系 currentTeam）', async () => {
+    const base = makeMeFixture({ teamPerms: ['session:create'] });
+    await setupMe({
+      ...base,
+      teams: [
+        ...base.teams,
+        {
+          id: 'tm-2',
+          tenantId: 't-1',
+          tenantName: '租户一',
+          name: '团队二',
+          roleCode: 'team_admin',
+          roleName: '团队管理员',
+          perms: ['mcp:read'],
+        },
+      ],
+    });
+    renderCapabilities();
+    expect(screen.getByText('Skill 管理')).toBeVisible();
+    expect(screen.queryByText('无权限访问')).not.toBeInTheDocument();
+  });
+
   it('三码皆无 → ForbiddenPage', async () => {
     await setupMe(makeMeFixture({ teamPerms: ['session:create', 'provider:read'] }));
     renderCapabilities();

@@ -12,6 +12,7 @@ import { useApi } from '@/api/context';
 import type { PermItemDto, RoleDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe } from '@/auth/meStore';
+import { useOwnershipView } from '@/auth/ownershipView';
 import { Icon } from '@/components/feIcons';
 import { EmptyState } from '@/components/EmptyState';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
@@ -21,14 +22,10 @@ import { PermCheckTree } from '@/components/PermCheckTree';
 export function RolesPage() {
   const client = useApi();
   const { tenantId } = useParams<{ tenantId: string }>();
-  const { me, refresh } = useMe();
-  // 团队锚列三档显隐（me 投影双旗标口径）——RoleDto.teamId null = 租户全域
-  // （存量语义：任意团队可挂），非空 = 锚定该团队（E 件归属标注③）
-  const multiTeam = (me?.teams.length ?? 0) > 1;
-  const multiTenant = (me?.tenants.length ?? 0) > 1;
-  const teamNameOf = (id: string | null) => (id ? me?.teams.find((t) => t.id === id)?.name ?? '—' : '—');
-  const tenantNameOf = (id: string | null) =>
-    id ? me?.teams.find((t) => t.id === id)?.tenantName ?? '—' : '—';
+  const { refresh } = useMe();
+  // 归属判定件（item 45 FE-1 单源化）：三档旗标 + 行内 join（RoleDto.teamId null =
+  // 租户全域 → '—'，E 件归属标注③）消费共享 hook
+  const { multiTeam, multiTenant, teamNameOf, tenantNameOf } = useOwnershipView();
   const [roles, setRoles] = useState<RoleDto[] | null>(null);
   const [tree, setTree] = useState<PermItemDto[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);

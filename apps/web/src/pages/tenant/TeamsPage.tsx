@@ -9,7 +9,7 @@ import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { TeamDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
-import { useMe } from '@/auth/meStore';
+import { useOwnershipView } from '@/auth/ownershipView';
 import { Icon } from '@/components/feIcons';
 import { EmptyState } from '@/components/EmptyState';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
@@ -19,11 +19,9 @@ import { formatTime } from '@/utils/format';
 export function TeamsPage() {
   const client = useApi();
   const { tenantId } = useParams<{ tenantId: string }>();
-  const { me } = useMe();
-  // 租户列三档显隐（me 投影双旗标口径；定域页行同租户——显式体现行内归宿）
-  const multiTenant = (me?.tenants.length ?? 0) > 1;
-  const tenantNameOf = (id: string | null) =>
-    id ? me?.tenants.find((t) => t.id === id)?.name ?? me?.teams.find((tm) => tm.tenantId === id)?.tenantName ?? '—' : '—';
+  // 归属判定件（item 45 FE-1 单源化）：租户列三档旗标（定域页行同租户——显式体现行内
+  // 归宿）+ 行自带 tenantId 直 join 消费共享 hook
+  const { multiTenant, tenantNameById } = useOwnershipView();
   const [teams, setTeams] = useState<TeamDto[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [keyword, setKeyword] = useState('');
@@ -79,7 +77,7 @@ export function TeamsPage() {
             dataIndex: 'tenantId',
             width: 150,
             ellipsis: true,
-            render: (_, t) => <span className="text-xs">{tenantNameOf(t.tenantId)}</span>,
+            render: (_, t) => <span className="text-xs">{tenantNameById(t.tenantId)}</span>,
           } as ColumnsType<TeamDto>[number],
         ]
       : []),

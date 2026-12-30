@@ -14,6 +14,7 @@ import { useApi } from '@/api/context';
 import type { PluginDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
+import { useOwnershipView } from '@/auth/ownershipView';
 import { EmptyState } from '@/components/EmptyState';
 import { FilterBar, matchStatus, type StatusFilter } from '@/components/FilterBar';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
@@ -37,12 +38,9 @@ export function PluginsPage() {
   const { me } = useMe();
   const { currentTeam } = usePerm();
   const hasTeams = (me?.teams.length ?? 0) > 0;
-  // 归属列三档显隐+行内 join（E 件二阶段）：PluginDto 只带 teamId——行内 teamId 经
-  // me.teams 反查团队/租户名（Skills/Mcp 同款），修旧 render 恒取 currentTeam 的串名隐患
-  const multiTeam = (me?.teams.length ?? 0) > 1;
-  const multiTenant = (me?.tenants.length ?? 0) > 1;
-  const teamNameOf = (id: string) => me?.teams.find((t) => t.id === id)?.name ?? '—';
-  const tenantNameOf = (id: string) => me?.teams.find((t) => t.id === id)?.tenantName ?? '—';
+  // 归属判定件（item 45 FE-1 单源化）：行内 teamId 经共享 hook join 团队/租户名
+  // （E 件二阶段口径），修旧 render 恒取 currentTeam 的串名隐患
+  const { multiTeam, multiTenant, teamNameOf, tenantNameOf } = useOwnershipView();
   const canManage = (me?.teams.find((t) => t.id === currentTeam?.id)?.perms ?? []).includes(
     'skill:manage',
   );
@@ -368,14 +366,14 @@ export function PluginsPage() {
                       ? '没有匹配的插件'
                       : hasTeams
                         ? '暂无插件'
-                        : '选择租户与团队后查看'
+                        : '暂无可访问的团队'
                   }
                   hint={
                     keyword || sourceFilter
                       ? '换个关键词或调整筛选条件试试'
                       : hasTeams
                         ? '点击「安装插件」上传压缩包（.zip / .tar.gz / .tgz ≤50MB，支持多格式 manifest 与根级 SKILL.md）'
-                        : '在顶部切换器选择租户与团队后管理插件'
+                        : '插件按所属团队聚合展示，加入团队后即可在此管理'
                   }
                   action={
                     !keyword && hasTeams ? (
