@@ -839,10 +839,71 @@ async fn uploads_and_proxy_read_roundtrip() {
         "image/png",
         "代理读回显 sniff mime"
     );
+    // G5 下载提示：Content-Disposition attachment + RFC 5987 filename*（ASCII
+    // 名原样进 filename* 与 filename=）
+    let disp = resp
+        .headers()
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        disp.starts_with("attachment;") && disp.contains("filename=\"pic.png\""),
+        "ASCII 名 disposition：{disp}"
+    );
+    assert!(
+        disp.contains("filename*=UTF-8''pic.png"),
+        "filename* 编码形态：{disp}"
+    );
     let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
         .await
         .unwrap_or_default();
     assert_eq!(&bytes[..], png, "代理读字节与上传一致");
+
+    // G5 非 ASCII 名（store-sanitize 保留中日韩——filename* percent-encoding、
+    // filename= ASCII 折 '_'）
+    let mut body2: Vec<u8> = Vec::new();
+    body2.extend_from_slice(
+        format!(
+            "--{boundary}\r\ncontent-disposition: form-data; name=\"file\"; filename=\"报表.png\"\r\ncontent-type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body2.extend_from_slice(png);
+    body2.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let up2 = Request::post(format!("/api/teams/{team}/uploads"))
+        .header("authorization", &token)
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(body2))
+        .unwrap_or_else(|e| panic!("构造上传请求失败: {e}"));
+    let resp2 = send(&app, up2).await;
+    assert_eq!(resp2.status(), StatusCode::OK, "CJK 名上传失败");
+    let json2 = body_json(resp2, 65536).await;
+    let fid2 = json2["data"]["id"].as_str().unwrap_or_default().to_string();
+    let resp3 = send(
+        &app,
+        empty_req(Method::GET, &format!("/api/files/{fid2}"), Some(&token)),
+    )
+    .await;
+    assert_eq!(resp3.status(), StatusCode::OK, "CJK 名读回失败");
+    let disp2 = resp3
+        .headers()
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    // "报表" = E6 8A A5 E8 A1 A8 → percent-encoded；ASCII 兜底折 '_'（扩展名 .png 保留）
+    assert!(
+        disp2.contains("filename*=UTF-8''%E6%8A%A5%E8%A1%A8.png"),
+        "CJK 名 filename* 编码：{disp2}"
+    );
+    assert!(
+        disp2.contains("filename=\"__.png\""),
+        "CJK 名 ASCII 兜底：{disp2}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1597,4 +1658,119 @@ async fn pairing_first_run_bootstraps_local_org() {
         "pairing 首启必须为默认团队播种默认项目"
     );
     let _ = team;
+}
+
+// ---------------------------------------------------------------------------
+// G3 回放标记行剥离（呈现面单点）：user 行文本中的附件元数据标记行
+//（[附件 file …]——模型可见 fileId 暴露面）不出现在 events 回放 DTO；
+// 纯标记行消息剥后 text=null（前端只渲染附件区）；非 user 行（模型正文引用
+// 标记的形态）不误剥；codec 行/框架历史投影不受影响（仅此 DTO 面）。
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn events_replay_strips_attachment_note_lines_from_user_rows() {
+    let (st, tenant, team) = http_api::test_support::minimal_state().await;
+    let app = http_api::build_router(st.clone());
+    let owner = seed_plain_user(&st, tenant, "g3-strip").await;
+    let token = format!("Bearer {}", sign_access_token(owner));
+    let project = seed_team_project(&st, team).await;
+    let provider = seed_team_provider(&st, team).await;
+    let create = json_req(
+        Method::POST,
+        &format!("/api/teams/{team}/sessions"),
+        Some(&token),
+        format!(r#"{{"title":"g3 剥离","projectId":"{project}","providerId":"{provider}"}}"#),
+    );
+    let resp = send(&app, create).await;
+    assert_eq!(resp.status(), StatusCode::OK, "建会话失败");
+    let json = body_json(resp, 65536).await;
+    let id = json["data"]["id"].as_str().unwrap_or_default().to_string();
+
+    // 三行造数：①正文+标记行（剥标记留正文）②纯标记行（剥后 null）③模型行
+    // 正文内引用标记（不剥）
+    let id1 = uuid::Uuid::now_v7();
+    let id2 = uuid::Uuid::now_v7();
+    let id3 = uuid::Uuid::now_v7();
+    let note1 = format!("[附件 file {id1}: image/png]");
+    let note2 = format!("[附件 file {id2}: application/pdf]");
+    let inline3 = format!("标记样例 [附件 file {id3}: image/png] 出现在正文中");
+    let mut rows = vec![
+        transcript::NewSessionEvent {
+            kind: transcript::EventKind::MESSAGE,
+            role: Some(transcript::EventRole::USER),
+            agent_path: String::new(),
+            text: Some(format!("看这张图\n{note1}")),
+            content_ref: None,
+            content_digest: None,
+            meta: None,
+            input_tokens: None,
+            output_tokens: None,
+        },
+        transcript::NewSessionEvent {
+            kind: transcript::EventKind::MESSAGE,
+            role: Some(transcript::EventRole::USER),
+            agent_path: String::new(),
+            text: Some(note2.clone()),
+            content_ref: None,
+            content_digest: None,
+            meta: None,
+            input_tokens: None,
+            output_tokens: None,
+        },
+        transcript::NewSessionEvent {
+            kind: transcript::EventKind::MESSAGE,
+            role: Some(transcript::EventRole::ASSISTANT),
+            agent_path: String::new(),
+            text: Some(inline3.clone()),
+            content_ref: None,
+            content_digest: None,
+            meta: None,
+            input_tokens: None,
+            output_tokens: None,
+        },
+    ];
+    let session = uuid::Uuid::parse_str(&id).unwrap_or_else(|e| panic!("会话 id: {e}"));
+    st.transcript
+        .append(session, &mut rows)
+        .await
+        .unwrap_or_else(|e| panic!("造数失败: {e}"));
+
+    let resp = send(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("/api/sessions/{id}/events"),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "回放读失败");
+    let json = body_json(resp, 262_144).await;
+    let items = json["data"]["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("items 缺席"));
+    assert!(items.len() >= 3, "至少三行，实际 {}", items.len());
+    // ①正文行保留、标记行剥离
+    assert_eq!(
+        items[0]["text"].as_str().unwrap_or_default(),
+        "看这张图",
+        "标记行剥离、正文保留：{}",
+        items[0]["text"]
+    );
+    // ②纯标记行 → text=null（前端只渲染附件区）
+    assert!(
+        items[1]["text"].is_null(),
+        "纯标记行剥后应为 null：{}",
+        items[1]["text"]
+    );
+    // ③模型行正文内引用标记不误剥
+    assert_eq!(
+        items[2]["text"].as_str().unwrap_or_default(),
+        inline3,
+        "非 user 行零触碰：{}",
+        items[2]["text"]
+    );
+    // role 断言（形态自证：user/assistant 各就各位）
+    assert_eq!(items[0]["role"], 1, "首行 user");
+    assert_eq!(items[2]["role"], 2, "第三行 assistant");
 }

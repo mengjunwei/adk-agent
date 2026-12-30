@@ -569,7 +569,13 @@ pub async fn events(
                     kind: kind_name(e.kind),
                     // EventRole i16 → dto i32
                     role: e.role.map(i32::from),
-                    text: e.text.clone(),
+                    // G3 回放剥离（呈现面单点）：user 行文本中的附件元数据标记行
+                    //（[附件 file …]——模型可见 fileId 暴露面，executor 注入）
+                    // 不进用户气泡——实时气泡是乐观原文无该行，剥离后两态一致。
+                    // 仅此 DTO 面：codec 行/框架历史投影/M-P1-5 恢复判据不受影响
+                    //（模型可见面保真）；非 user 行零触碰（模型引用标记的正文
+                    // 不误剥）。整行精确匹配才剥（agent 单源判定）。
+                    text: strip_user_note_line(e.role, &e.text),
                     meta: e.meta.clone(),
                     input_tokens: e.input_tokens.map(i64::from),
                     output_tokens: e.output_tokens.map(i64::from),
@@ -586,6 +592,19 @@ pub async fn events(
         }
         Err(e) => error_response(e, &new_trace_id()),
     }
+}
+
+/// G3 回放剥离（呈现面单点）：user 行剥附件元数据标记行（[附件 file …]——
+/// 模型可见 fileId 暴露面不出现在用户气泡）；纯标记行消息剥后为空 → None
+///（前端只渲染附件区）。非 user 行零触碰；整行精确匹配才剥（agent 单源
+/// [`agent::native_kernel::strip_attachment_note_lines`]，严格 UUID 判定）。
+fn strip_user_note_line(role: Option<i16>, text: &Option<String>) -> Option<String> {
+    if role != Some(transcript::EventRole::USER) {
+        return text.clone();
+    }
+    let stripped =
+        agent::native_kernel::strip_attachment_note_lines(text.as_deref().unwrap_or_default());
+    (!stripped.is_empty()).then_some(stripped)
 }
 
 /// session_events.kind（EventKind i16 常量组，phase2 权威）→ snake_case 事件名

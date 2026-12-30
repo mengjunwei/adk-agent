@@ -530,19 +530,24 @@ async fn store_edited(
     for b in &digest {
         digest_hex.push_str(&format!("{b:02x}"));
     }
+    // 展示名随响应带出（G1 产物桥信号面：bridge_tool_response vision 分支以
+    // 响应字段直构 ArtifactCreated + ARTIFACT 行——filename 供前端产物卡标签
+    // 与 /api/files Content-Disposition）。
+    let filename = format!("vision-{label}-{}.png", Uuid::now_v7().simple());
     let ack = deps
         .artifacts
         .store(
             tenant,
             user,
             (session != Uuid::nil()).then_some(session),
-            &format!("vision-{label}-{}.png", Uuid::now_v7().simple()),
+            &filename,
             png,
         )
         .await
         .map_err(|e| adk_tool_error("tool.vision.store_failed", e.to_string()))?;
     Ok(json!({
         "fileId": ack.id,
+        "filename": filename,
         "mime": ack.mime,
         "size": ack.size,
         "digest": format!("sha256:{digest_hex}"),

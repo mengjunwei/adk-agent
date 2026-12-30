@@ -55,11 +55,20 @@ pub async fn get_file(
             "本节点未装配 attachments 能力".into(),
         ));
     };
-    match artifacts.read(p.user_id, p.is_platform_admin, id).await {
-        Ok((bytes, mime)) => {
+    match artifacts
+        .read_with_filename(p.user_id, p.is_platform_admin, id)
+        .await
+    {
+        Ok((bytes, mime, filename)) => {
             let mut resp = (StatusCode::OK, bytes).into_response();
             if let Ok(v) = mime.parse() {
                 resp.headers_mut().insert("content-type", v);
+            }
+            // G5 下载提示（RFC 6266/5987）：attachment + filename*（UTF-8
+            // percent-encoding——store-sanitize 保留的中日韩名）+ ASCII 兜底
+            // filename=（旧客户端）。行无文件名列，对象 key 末段即展示名。
+            if let Ok(v) = content_disposition_value(&filename).parse() {
+                resp.headers_mut().insert("content-disposition", v);
             }
             resp.headers_mut().insert(
                 "cache-control",
@@ -69,6 +78,27 @@ pub async fn get_file(
         }
         Err(e) => error_response(e, &new_trace_id()),
     }
+}
+
+/// Content-Disposition 值（RFC 6266 attachment + RFC 5987 filename*）：
+/// filename* 走 UTF-8 percent-encoding（保留集 = RFC 3986 unreserved：字母
+/// 数字与 `-._~`，其余逐字节 %XX）；filename= 为 ASCII 兜底（非 ASCII 字符
+/// 折 '_'——store-sanitize 已除引号/控制字符，引号包裹安全）。
+fn content_disposition_value(filename: &str) -> String {
+    let mut encoded = String::with_capacity(filename.len() * 3);
+    for b in filename.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(b as char);
+            }
+            _ => encoded.push_str(&format!("%{b:02X}")),
+        }
+    }
+    let ascii_fallback: String = filename
+        .chars()
+        .map(|c| if c.is_ascii() { c } else { '_' })
+        .collect();
+    format!("attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}")
 }
 
 /// 删除附件（QA 两轮窄回归披露面收口：uploads 此前无 DELETE——附件一经上传

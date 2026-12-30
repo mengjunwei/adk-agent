@@ -420,6 +420,108 @@ async fn bridge_tool_response_only_write_tools_success() {
     assert!(meta["fileId"].is_string());
 }
 
+/// G1 产物卡化（vision 编辑产物桥）：crop/redact/annotate 产物已在 store_edited
+/// 入库，桥从工具响应直取字段构造事件+行（信号面），跳过工作区抄送；describe
+/// 纯文本无产物、失败响应、缺 fileId 均不产卡。
+#[tokio::test]
+async fn bridge_tool_response_emits_vision_artifact_pair() {
+    let (svc, tenant, owner) = setup().await;
+    let root = std::env::temp_dir().join(format!("artifact-vbridge-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("夹具目录创建失败: {e}"));
+    let ctx = attachments::artifact::ToolArtifactCtx {
+        tenant_id: tenant,
+        owner_user_id: owner,
+        session_id: None,
+        workspace_root: root.clone(),
+    };
+    // 判定单源：vision 编辑三工具与 write/edit 同桥，describe/shell 不入桥
+    assert!(attachments::artifact::ArtifactService::is_artifact_bridge_tool("vision_crop"));
+    assert!(attachments::artifact::ArtifactService::is_artifact_bridge_tool("vision_annotate"));
+    assert!(!attachments::artifact::ArtifactService::is_artifact_bridge_tool("vision_describe"));
+    assert!(!attachments::artifact::ArtifactService::is_artifact_bridge_tool("shell"));
+
+    // 正例：vision_crop 成功响应（store_edited 响应形态——字段直取构造）
+    let vision_resp = serde_json::json!({
+        "fileId": Uuid::now_v7().to_string(),
+        "filename": "vision-crop-abc123.png",
+        "mime": "image/png",
+        "size": 2048_i64,
+        "digest": "sha256:aa11",
+        "note": "编辑产物已入库为新附件",
+    });
+    let (event, row) = svc
+        .bridge_tool_response(&ctx, "vision_crop", false, &vision_resp)
+        .await
+        .unwrap_or_else(|| panic!("vision 编辑成功响应应产产物卡"));
+    let file_id = ack_id_of(&event);
+    assert_eq!(file_id, vision_resp["fileId"], "fileId 直取自响应");
+    match event {
+        wire::SseEvent::ArtifactCreated {
+            ref filename,
+            ref mime,
+            size,
+            ref digest,
+            ..
+        } => {
+            assert_eq!(filename, "vision-crop-abc123.png", "filename 自响应带出");
+            assert_eq!(mime, "image/png");
+            assert_eq!(size, 2048);
+            assert_eq!(digest, "sha256:aa11");
+        }
+        other => panic!("应为 ArtifactCreated 事件，实际 {other:?}"),
+    }
+    assert_eq!(
+        row.kind,
+        transcript::EventKind::ARTIFACT,
+        "落库行 kind=artifact"
+    );
+    assert_eq!(row.text.as_deref(), Some("vision-crop-abc123.png"));
+    let meta = row.meta.unwrap_or_default();
+    assert_eq!(meta["fileId"], vision_resp["fileId"]);
+    assert_eq!(meta["mime"], "image/png");
+    assert_eq!(meta["size"], 2048);
+    assert_eq!(
+        meta["path"], "vision-crop-abc123.png",
+        "path=展示名（工作区语义缺席）"
+    );
+
+    // filename 缺席 → 防御性回落 vision-artifact-{fileId}.png
+    let no_name = serde_json::json!({ "fileId": Uuid::now_v7().to_string(), "mime": "image/png" });
+    let (event, _) = svc
+        .bridge_tool_response(&ctx, "vision_redact", false, &no_name)
+        .await
+        .unwrap_or_else(|| panic!("缺 filename 应回落构造"));
+    match event {
+        wire::SseEvent::ArtifactCreated { ref filename, .. } => assert!(
+            filename.starts_with("vision-artifact-") && filename.ends_with(".png"),
+            "filename 防御回落：{filename}"
+        ),
+        other => panic!("应为 ArtifactCreated 事件，实际 {other:?}"),
+    }
+
+    // 负例：describe 纯文本（无产物）/ is_error / 缺 fileId → None
+    let describe_resp = serde_json::json!({ "answer": "图中是一个方块" });
+    assert!(
+        svc.bridge_tool_response(&ctx, "vision_describe", false, &describe_resp)
+            .await
+            .is_none(),
+        "describe 无产物不产卡"
+    );
+    assert!(
+        svc.bridge_tool_response(&ctx, "vision_crop", true, &vision_resp)
+            .await
+            .is_none(),
+        "失败响应不产卡"
+    );
+    let no_file = serde_json::json!({ "filename": "x.png" });
+    assert!(
+        svc.bridge_tool_response(&ctx, "vision_annotate", false, &no_file)
+            .await
+            .is_none(),
+        "缺 fileId 不产卡"
+    );
+}
+
 /// 事件自洽辅助（fileId 从事件体取——避免断言重复解析）。
 fn ack_id_of(event: &wire::SseEvent) -> String {
     match event {

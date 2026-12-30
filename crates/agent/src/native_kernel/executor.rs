@@ -452,6 +452,36 @@ pub(crate) fn attachment_note_lines(atts: &[attachments::AttachmentInput]) -> St
         .join("\n")
 }
 
+/// 一行是否恰为附件元数据标记行（`[附件 file {uuid}: {mime}]`——
+/// [`attachment_note_line`] 的产出形态）。严格判定：前缀/后缀整行匹配 + id 段
+/// 过 UUID 解析 + mime 段非空——用户正文里同形文本（非整行/非 UUID）不误剥。
+///
+/// 消费面 = **呈现面剥离**（G3 回放泄漏修复：http-api sessions events DTO 按
+/// 此剥 user 行的标记行，机器文本不进用户气泡）。模型可见面（codec 行、框架
+/// 历史投影、M-P1-5 恢复判据）**不剥离**——标记行是模型自助引用 fileId 的
+/// 唯一文本通道，恢复判据按持久化文本精确比对，剥离会让判据漂移。
+pub fn is_attachment_note_line(line: &str) -> bool {
+    let Some(inner) = line
+        .strip_prefix("[附件 file ")
+        .and_then(|s| s.strip_suffix(']'))
+    else {
+        return false;
+    };
+    let Some((id, mime)) = inner.split_once(": ") else {
+        return false;
+    };
+    Uuid::parse_str(id.trim()).is_ok() && !mime.trim().is_empty()
+}
+
+/// 剥离文本中的全部附件元数据标记行（整行精确匹配才剥）。剥离仅用于呈现面
+/// （回放 DTO）——语义面（模型上下文/判据）恒保真。
+pub fn strip_attachment_note_lines(text: &str) -> String {
+    text.lines()
+        .filter(|line| !is_attachment_note_line(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// attempt 恢复判据的期望 user 文本（M-P1-5 `user_turn_already_persisted`
 /// fallback 分支的 expected 侧构造，单源）：非空消息文本 + 附件元数据行块。
 ///
@@ -2495,5 +2525,47 @@ mod attachment_note_consistency_tests {
         let input = input_of(&["纯文本"], 0);
         assert_eq!(expected_user_text_of(&input), "纯文本", "无附件形态零变化");
         assert!(attachment_note_lines(&[]).is_empty());
+    }
+
+    /// 呈现面剥离严格性锁（G3 回放泄漏修复）：整行精确标记才剥；用户正文同形
+    /// 片段（行中/非 UUID/缺 mime 段）不误剥；纯标记行消息剥后为空串。
+    #[test]
+    fn strip_attachment_note_lines_is_strict() {
+        let id = Uuid::now_v7();
+        let note = format!("[附件 file {id}: image/png]");
+        // 整行标记剥除；正文行保留、行序保持
+        let text = format!("看这张图\n{note}\n再帮我看下");
+        assert_eq!(
+            super::strip_attachment_note_lines(&text),
+            "看这张图\n再帮我看下",
+            "标记行剥离、正文保留"
+        );
+        // 纯标记行消息 → 空串（DTO 面转 None）
+        assert_eq!(super::strip_attachment_note_lines(&note), "");
+        // 正文行中同形片段（非整行）不剥
+        let inline = format!("这个 {note} 是刚才那张");
+        assert_eq!(
+            super::strip_attachment_note_lines(&inline),
+            inline,
+            "行中片段不误剥"
+        );
+        // 非 UUID id 段 / 缺 mime 段 / 无闭合 —— 不剥
+        assert!(!super::is_attachment_note_line(
+            "[附件 file not-a-uuid: image/png]"
+        ));
+        assert!(!super::is_attachment_note_line(&format!(
+            "[附件 file {id}]"
+        )));
+        assert!(!super::is_attachment_note_line(&format!(
+            "[附件 file {id}: image/png"
+        )));
+        // 判定与注入产出互证：attachment_note_line 产出的行必判真
+        let att = attachments::AttachmentInput {
+            id,
+            filename: String::new(),
+            mime_type: "image/png".to_string(),
+            bytes: Vec::new(),
+        };
+        assert!(super::is_attachment_note_line(&attachment_note_line(&att)));
     }
 }

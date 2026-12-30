@@ -1320,9 +1320,11 @@ impl goal::RunEventForwarder for BusRunEventForwarder {
             ) {
                 continue;
             }
-            // 产物桥摘取（F3）：write/edit_file 的成功响应（与 attended 链 BusSink
-            // 同款判定——主事件先发布，抄送 spawn 在后；ArtifactCreated 经抄送完成
-            // 后追加发布，总线序天然在工具完成事件之后——产物卡时序正确）
+            // 产物桥摘取（F3）：write/edit_file 与 vision 编辑工具的成功响应
+            //（判定单源 attachments::artifact::is_artifact_bridge_tool——桥内
+            // 分支同源防漂移；主事件先发布，抄送 spawn 在后；ArtifactCreated
+            // 经抄送完成后追加发布，总线序天然在工具完成事件之后——产物卡时序
+            // 正确）
             let bridge_input = match (&self.artifacts, &sse) {
                 (
                     Some(_),
@@ -1332,7 +1334,7 @@ impl goal::RunEventForwarder for BusRunEventForwarder {
                         response,
                         ..
                     },
-                ) if matches!(tool.as_str(), "write_file" | "edit_file") => {
+                ) if attachments::artifact::ArtifactService::is_artifact_bridge_tool(tool) => {
                     Some((tool.clone(), *is_error, response.clone()))
                 }
                 _ => None,
@@ -6629,6 +6631,90 @@ mod tests {
             "抄送成功须落 artifact 行，实际 kinds：{:?}",
             rows.iter().map(|r| r.kind).collect::<Vec<_>>()
         );
+    }
+
+    /// vision_crop 成功响应的内核事件（G1 产物卡化——forwarder 摘取点 vision
+    /// 分支：响应直取构造，跳过工作区读文件路径）。
+    fn vision_crop_event(call_id: &str) -> adk_core::Event {
+        let mut ev = adk_core::Event::new("goal-round-vision");
+        let mut content = adk_core::Content::new("function");
+        content.parts.push(adk_core::Part::FunctionResponse {
+            function_response: adk_core::FunctionResponseData::new(
+                "vision_crop",
+                serde_json::json!({
+                    "fileId": uuid::Uuid::now_v7().to_string(),
+                    "filename": "vision-crop-e2e.png",
+                    "mime": "image/png",
+                    "size": 4096_i64,
+                    "digest": "sha256:bb22",
+                }),
+            ),
+            id: Some(call_id.into()),
+            annotations: None,
+        });
+        ev.llm_response = adk_core::LlmResponse::new(content);
+        ev
+    }
+
+    #[tokio::test]
+    async fn forwarder_bridges_vision_edit_to_artifact_created() {
+        let (forwarder, bus, transcript, tenant, owner, session) = artifact_bridge_rig().await;
+        let mut rx = bus
+            .subscribe_session(session)
+            .await
+            .unwrap_or_else(|e| panic!("订阅失败：{e}"));
+        let ctx = goal::RunContext {
+            run_id: "goal-round-vision".into(),
+            goal_id: None,
+            tenant_id: Some(tenant.to_string()),
+            user_id: owner.to_string(),
+            session_id: Some(session.to_string()),
+            source: None,
+        };
+        forwarder
+            .on_event(&ctx, &vision_crop_event("call-v1"))
+            .await
+            .unwrap_or_else(|e| panic!("on_event 失败：{e}"));
+        // 帧序同 write_file：ToolCallFinished 主事件先发，ArtifactCreated 后补
+        let frame = wait_frame(&mut rx, 5).await;
+        let wire::SseEvent::ToolCallFinished { tool, is_error, .. } = frame else {
+            panic!("首帧应为 ToolCallFinished，实际 {frame:?}");
+        };
+        assert_eq!(tool, "vision_crop");
+        assert!(!is_error);
+        let frame = wait_frame(&mut rx, 5).await;
+        let wire::SseEvent::ArtifactCreated {
+            filename,
+            mime,
+            size,
+            digest,
+            file_id,
+            ..
+        } = frame
+        else {
+            panic!("次帧应为 ArtifactCreated，实际 {frame:?}");
+        };
+        assert_eq!(filename, "vision-crop-e2e.png", "filename 自工具响应带出");
+        assert_eq!(mime, "image/png");
+        assert_eq!(size, 4096);
+        assert_eq!(digest, "sha256:bb22");
+        assert!(
+            !file_id.is_empty(),
+            "fileId 直取自响应（store_edited 已入库）"
+        );
+        // transcript artifact 行（回放侧产物卡同源）
+        let rows = transcript
+            .read(session, 0, i64::MAX as u64)
+            .await
+            .unwrap_or_else(|e| panic!("transcript 读失败：{e}"));
+        let row = rows
+            .iter()
+            .find(|r| r.kind == transcript::EventKind::ARTIFACT)
+            .unwrap_or_else(|| panic!("vision 桥接须落 artifact 行"));
+        assert_eq!(row.text.as_deref(), Some("vision-crop-e2e.png"));
+        let meta = row.meta.clone().unwrap_or_default();
+        assert_eq!(meta["fileId"], file_id, "行 fileId 与事件同源");
+        assert_eq!(meta["path"], "vision-crop-e2e.png");
     }
 
     #[tokio::test]
