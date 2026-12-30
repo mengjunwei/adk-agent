@@ -2,14 +2,20 @@
 //! vision_redact / vision_annotate 四工具——图像问答与确定性编辑与主对话解耦。
 //!
 //! fileId 寻址（视觉四工具可用性修复，QA 三轮实测「贴图后 agent 拿不到 ID 被
-//! 格式校验拒 → blocked」）：
+//! 格式校验拒 → blocked」；句柄形态对齐上游 native 用法——adk-vision
+//! toolset/mod.rs resolve 的「digest ∨ 会话 artifact 名」双形态与「前序工具
+//! 结果/上下文文本暴露句柄」暴露形态，对照结论见交付报告）：
 //! - **显式直用（兼容面）**：fileId = 附件 UUID，来源 = 带图消息的模型可见
 //!   元数据行 `[附件 file {id}: {mime}]`（agent executor.rs 注入——uri/
 //!   annotations 是 adk 内部元数据、provider 不外发，模型此前无从得知 ID），
 //!   或编辑工具响应 JSON 的 fileId（链式处理）。
+//! - **digest 句柄（native 对齐）**：`sha256:{64hex}` 直用——编辑工具结果
+//!   JSON 恒携带 digest（store_edited），模型链式处理可直接引用（native 用法
+//!   同款：前序工具返回的 digest 即合法句柄）；按租户+digest 定位附件行。
 //! - **缺省引用（新增面）**：fileId 省略/空 → [`latest_session_image_id`]
 //!   取会话最近一张图（codec 行锚主源 + 会话绑定附件行兜底，双源择序理由见
-//!   该函数文档）——「看这张图/裁一下刚发的图」零 ID 直用。
+//!   该函数文档）——「看这张图/裁一下刚发的图」零 ID 直用。上游 native 的
+//!   image 参数恒必填、无缺省对应物——本面为自研增件（贴图主流程形态差，有据）。
 //! - 校验失败文案带教学指认（格式来源 + 缺省用法），模型可自纠重发。
 //!
 //! 装配（镜像三件套的 V1 对应面）：
@@ -256,11 +262,20 @@ async fn resolve_file_id(
 ) -> adk_core::Result<Uuid> {
     let raw = raw.trim();
     if !raw.is_empty() {
+        // native 双形态句柄对齐（镜像 adk-vision toolset/mod.rs:465-502 resolve
+        // 的 digest-first 分支）：`sha256:{hex}` 先行——编辑工具结果 JSON 恒携带
+        // digest（store_edited），模型链式处理可直接引用（native 用法：前序工具
+        // 返回的 digest 即合法句柄）。
+        if let Some(hex) = raw.strip_prefix("sha256:") {
+            let (tenant, _user, _session) = ids_of(ctx);
+            return resolve_digest(&deps.db, tenant, hex).await;
+        }
         return Uuid::parse_str(raw).map_err(|e| {
             adk_tool_error(
                 "tool.vision.invalid_file",
                 format!(
-                    "fileId 需为附件 UUID（对话中 [附件 file …] 标记内的 id）：「{raw}」不是合法 UUID（{e}）；\
+                    "fileId 需为附件 UUID（对话中 [附件 file …] 标记内的 id）或 sha256:<64hex> \
+                     digest（视觉工具结果携带）：「{raw}」不是合法句柄（{e}）；\
                      也可省略 fileId 自动引用会话最近一张图片"
                 ),
             )
@@ -284,6 +299,43 @@ async fn resolve_file_id(
                     .into(),
             )
         })
+}
+
+/// digest 句柄解析（native 对齐，镜像 adk-vision toolset/mod.rs:473-491 的
+/// sha256 分支语义）：`sha256:{64hex}` → attachments 行按 digest 字节定位
+///（同租户过滤 + created_at 倒序取最新——同内容多行收敛到最近；行级属主校验
+/// 由紧随的 read/read_in_session 承担，与 fileId 路径同一授权面）。native 在
+/// 工具集内存 remembered 表定位 digest，我方无进程内媒体记忆表（MediaStore
+/// artifact 化登记演进），DB digest 列即定位面。
+async fn resolve_digest(db: &db_core::Database, tenant: Uuid, hex: &str) -> adk_core::Result<Uuid> {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+    let digest = hex::decode(hex.trim().to_ascii_lowercase())
+        .ok()
+        .filter(|d| d.len() == 32)
+        .ok_or_else(|| {
+            adk_tool_error(
+                "tool.vision.invalid_file",
+                format!(
+                    "sha256 digest 需为 64 位 hex（视觉工具结果携带的 sha256:… 值）：「{hex}」"
+                ),
+            )
+        })?;
+    let row = db_entities::attachments::Entity::find()
+        .filter(db_entities::attachments::Column::TenantId.eq(tenant))
+        .filter(db_entities::attachments::Column::Digest.eq(digest))
+        .order_by_desc(db_entities::attachments::Column::CreatedAt)
+        .one(db.read_conn())
+        .await
+        .map_err(|e| adk_tool_error("tool.vision.read_failed", e.to_string()))?
+        .ok_or_else(|| {
+            adk_tool_error(
+                "tool.vision.invalid_file",
+                "本会话/租户无此 digest 的附件：请引用视觉工具结果或 [附件 file …] 标记内的句柄，\
+                 或省略 fileId 自动引用会话最近一张图片"
+                    .into(),
+            )
+        })?;
+    Ok(row.id)
 }
 
 async fn load_source_image(
@@ -314,9 +366,10 @@ pub(crate) fn vision_describe_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
         FunctionTool::new(
             "vision_describe",
             "Ask a vision model about an image (independent of the main conversation). \
-             Args: fileId (optional — the image attachment UUID shown in the \
-             \"[附件 file …]\" marker of the message that carried the image; \
-             omitted = the session's most recent image), prompt (the question or \
+             Args: fileId (optional — the image: an attachment UUID shown in the \
+             \"[附件 file …]\" marker of the message that carried the image, or the \
+             `sha256:` digest an earlier vision tool returned; omitted = the \
+             session's most recent image), prompt (the question or \
              instruction). Returns the answer text.",
             move |ctx: Arc<dyn ToolContext>, args: Value| {
                 let deps = Arc::clone(&deps);
@@ -477,10 +530,11 @@ pub(crate) fn vision_crop_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
     Arc::new(
         FunctionTool::new(
             "vision_crop",
-            "Crop an image to a box. Args: fileId (optional — image attachment \
-             UUID from the \"[附件 file …]\" marker; omitted = the session's \
+            "Crop an image to a box. Args: fileId (optional — an image attachment \
+             UUID from the \"[附件 file …]\" marker, or the `sha256:` digest an \
+             earlier vision tool returned; omitted = the session's \
              most recent image), bbox {x0,y0,x1,y1} (source pixels). Returns \
-             the new attachment's fileId.",
+             the new attachment's fileId and digest.",
             move |ctx: Arc<dyn ToolContext>, args: Value| {
                 let deps = Arc::clone(&deps);
                 async move {
@@ -506,10 +560,11 @@ pub(crate) fn vision_redact_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
         FunctionTool::new(
             "vision_redact",
             "Redact regions of an image by filling them solid black \
-             (irreversible). Args: fileId (optional — image attachment UUID \
-             from the \"[附件 file …]\" marker; omitted = the session's most \
+             (irreversible). Args: fileId (optional — an image attachment UUID \
+             from the \"[附件 file …]\" marker, or the `sha256:` digest an \
+             earlier vision tool returned; omitted = the session's most \
              recent image), regions: [{x0,y0,x1,y1}, …]. Returns the new \
-             attachment's fileId.",
+             attachment's fileId and digest.",
             move |ctx: Arc<dyn ToolContext>, args: Value| {
                 let deps = Arc::clone(&deps);
                 async move {
@@ -533,10 +588,11 @@ pub(crate) fn vision_annotate_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
         FunctionTool::new(
             "vision_annotate",
             "Draw red box outlines over regions of an image (pixels inside \
-             unchanged). Args: fileId (optional — image attachment UUID from \
-             the \"[附件 file …]\" marker; omitted = the session's most recent \
+             unchanged). Args: fileId (optional — an image attachment UUID from \
+             the \"[附件 file …]\" marker, or the `sha256:` digest an earlier \
+             vision tool returned; omitted = the session's most recent \
              image), regions: [{x0,y0,x1,y1}, …]. Returns the new attachment's \
-             fileId.",
+             fileId and digest.",
             move |ctx: Arc<dyn ToolContext>, args: Value| {
                 let deps = Arc::clone(&deps);
                 async move {
@@ -791,6 +847,7 @@ mod tests {
         vision_describe_defaults_falls_back_to_session_bound_attachment().await;
         vision_describe_default_absent_guides_error().await;
         vision_describe_malformed_file_id_teaches_marker_form().await;
+        vision_digest_handle_chains_from_edit_result().await;
     }
 
     async fn vision_describe_answers_via_governed_runtime() {
@@ -1232,6 +1289,71 @@ mod tests {
         assert!(
             err.message.contains("最近一张"),
             "文案带缺省用法教学：{err}"
+        );
+        llm::test_support::reset_default();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// digest 句柄链式处理（native 用法对齐——镜像 toolset/tools.rs:564-567 编辑
+    /// 结果返回 digest、模型直接以下序工具的 image 句柄引用）：crop 结果 JSON 的
+    /// `sha256:…` digest → vision_describe 直用该 digest → 描述成功。
+    async fn vision_digest_handle_chains_from_edit_result() {
+        let (deps, tenant, user, session, mock, dir) = fixture().await;
+        let ack = deps
+            .artifacts
+            .store(
+                tenant,
+                user,
+                Some(session),
+                "chain-src.png",
+                png_bytes(8, 6, [1, 2, 3, 255]),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("上传: {e}"));
+        let ctx: StdArc<dyn ToolContext> = StdArc::new(TestToolCtx {
+            app: tenant.to_string(),
+            user: user.to_string(),
+            session: session.to_string(),
+        });
+        // 第一腿：crop（显式 fileId）→ 结果 JSON 携带 digest（native 链式货币）
+        let crop = vision_crop_tool(Arc::clone(&deps));
+        let crop_out = crop
+            .execute(
+                StdArc::new(TestToolCtx {
+                    app: tenant.to_string(),
+                    user: user.to_string(),
+                    session: session.to_string(),
+                }),
+                serde_json::json!({
+                    "fileId": ack.id,
+                    "bbox": { "x0": 0.0, "y0": 0.0, "x1": 4.0, "y1": 6.0 },
+                }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("crop 执行: {e}"));
+        let digest = crop_out["digest"].as_str().unwrap_or_default().to_string();
+        assert!(
+            digest.starts_with("sha256:") && digest.len() == 71,
+            "crop 结果携带 sha256 digest（链式句柄）：{crop_out}"
+        );
+        // 第二腿：describe 直用该 digest（native「前序工具返回的 digest 即合法
+        // 句柄」用法）→ 成功
+        let tool = vision_describe_tool(Arc::clone(&deps));
+        let out = tool
+            .execute(
+                ctx,
+                serde_json::json!({ "fileId": digest, "prompt": "图里是什么？" }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("describe digest 句柄执行: {e}"));
+        assert_eq!(
+            out["answer"], "图中是一个纯色方块",
+            "digest 句柄描述成功: {out}"
+        );
+        assert_eq!(
+            mock.recorded().len(),
+            1,
+            "digest 句柄经 describer 一轮模型调用"
         );
         llm::test_support::reset_default();
         let _ = std::fs::remove_dir_all(&dir);

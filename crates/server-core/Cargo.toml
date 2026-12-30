@@ -120,6 +120,7 @@ tokio-util.workspace = true
 axum.workspace = true
 futures.workspace = true
 tracing.workspace = true
+hex.workspace = true                 # vision 工具 digest 句柄解析（native sha256: 句柄对齐，attachments digest 列定位）
 reqwest.workspace = true            # WebFetchBridge 抓取（rustls + stream，SSRF 手动重定向）
 moka.workspace = true               # web_fetch 15 分钟 URL 缓存
 url.workspace = true                # web_fetch URL 解析/重定向 join

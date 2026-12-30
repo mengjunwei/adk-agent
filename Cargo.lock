@@ -6775,6 +6775,7 @@ dependencies = [
  "db-migration",
  "futures",
  "goal",
+ "hex",
  "http-api",
  "image",
  "kv-core",
