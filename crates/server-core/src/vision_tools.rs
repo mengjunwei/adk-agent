@@ -1505,9 +1505,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 回归锁 ④-a（真机 01a2c663 失败形态原样复刻）：**fileId 与嵌套参数同传**
-    /// ——crop（bbox 对象数字）/annotate（regions 数组对象）/redact（regions）
-    /// 三工具各一调，全部成功（修复前：嵌套参数整段丢失 → invalid_arguments）。
+    /// 回归锁 ④-a（fileId 与嵌套参数同传契约 + 真机退化形态锁）。
+    ///
+    /// 如实口径（定点评审 D1 纠偏）：前两段（crop/redact/annotate 良构对象
+    /// 数字形态 + fileId）锁的是「fileId 与嵌套参数同传照常工作」的主契约
+    /// ——该形态在修复前的旧代码上也成功（无 schema 校验、数字照单全收），
+    /// 对本次修复零区分度，不作「修复前失败」宣称。真机实证（会话
+    /// 01a2c663）是 GLM 在多参数嵌套调用下的**形态退化**：缺键/整段缺失/
+    /// 数值字符串化——后段退化腿锁修复真区分面：数值字符串化与字符串化
+    /// regions 在旧代码必红（as_f64/as_array 失败）、新代码经宽容 coerce
+    /// 全绿；整段缺失（bbox/regions）新旧均拒，锁新文案带期望形态示例
+    /// （模型可自纠——真机裸「必填」文案让模型试错 9 次）。
     async fn vision_edit_tools_accept_file_id_with_nested_args() {
         let (deps, tenant, user, session, _mock, dir) = fixture().await;
         let ack = deps
@@ -1528,6 +1536,7 @@ mod tests {
                 session: session.to_string(),
             })
         };
+        // ── 主契约段（良构形态 + fileId；对修复零区分度，防同传面回退）──
         let crop = vision_crop_tool(Arc::clone(&deps));
         let out = crop
             .execute(
@@ -1558,7 +1567,7 @@ mod tests {
             !out["fileId"].as_str().unwrap_or_default().is_empty(),
             "redact 成功: {out}"
         );
-        let annotate = vision_annotate_tool(deps);
+        let annotate = vision_annotate_tool(Arc::clone(&deps));
         let out = annotate
             .execute(
                 ctx(),
@@ -1572,6 +1581,58 @@ mod tests {
         assert!(
             !out["fileId"].as_str().unwrap_or_default().is_empty(),
             "annotate 成功: {out}"
+        );
+        // ── 真机退化段（GLM 形态退化 × fileId 同传；修复区分面）──
+        // 退化一：数值字符串化（bbox 坐标全为字符串数字——旧码 as_f64 必红）
+        let out = crop
+            .execute(
+                ctx(),
+                serde_json::json!({
+                    "fileId": ack.id,
+                    "bbox": { "x0": "0", "y0": "0", "x1": "5", "y1": "4" },
+                }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("crop 数值字符串化 bbox 应经宽容 coerce 成功: {e}"));
+        assert!(
+            !out["fileId"].as_str().unwrap_or_default().is_empty(),
+            "数值字符串化 crop 成功: {out}"
+        );
+        // 退化二：字符串化 regions（JSON 串编码数组 + fileId 同传——旧码
+        // as_array 必红；test 2 同型腿无 fileId，本腿补同传面）
+        let out = annotate
+            .execute(
+                ctx(),
+                serde_json::json!({
+                    "fileId": ack.id,
+                    "regions": r#"[{"x0": 0, "y0": 0, "x1": 10, "y1": 8}]"#,
+                }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("annotate 字符串化 regions 应经宽容还原成功: {e}"));
+        assert!(
+            !out["fileId"].as_str().unwrap_or_default().is_empty(),
+            "字符串化 regions 同传 fileId 成功: {out}"
+        );
+        // 退化三：regions 整段缺失（新旧均拒——锁新文案带期望形态示例）
+        let err = redact
+            .execute(ctx(), serde_json::json!({ "fileId": ack.id }))
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("regions 整段缺失应拒绝"));
+        assert!(
+            err.message.contains("期望形态") && err.message.contains("regions"),
+            "整段缺失文案带期望形态示例：{err}"
+        );
+        // 退化四：bbox 整段缺失（同上——文案示例锁）
+        let err = crop
+            .execute(ctx(), serde_json::json!({ "fileId": ack.id }))
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("bbox 整段缺失应拒绝"));
+        assert!(
+            err.message.contains("期望形态") && err.message.contains("bbox"),
+            "bbox 整段缺失文案带期望形态示例：{err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
