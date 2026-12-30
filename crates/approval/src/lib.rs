@@ -445,7 +445,12 @@ impl ApprovalGateImpl {
     /// P3 R2-1 宽视图幽灵对账（单会话）——判定与收口实现，trait 方法薄转发至此。
     ///
     /// 幽灵判定（共享面为事实源，逐条目）：
-    /// ① 共享框架 SQL 面仍有该指纹 pending（governed 停靠中）→ 活卡，不动；
+    /// ① 共享框架 SQL 面仍有该停靠调用（按 **function_call_id** 匹配；call_id 空
+    ///    的纯 adk_pending/adk_decisions 残留键退回指纹匹配）→ 活卡，不动。
+    ///    P2-A1 双重挂卡同指纹幽灵修复：同参重挂的新卡在框架面是 decide 清行后
+    ///    重登记的**新 call_id** 新 pending 行（存储层同指纹幂等保留原行），旧
+    ///    指纹匹配会把已决首卡永久豁免——改按 call_id 匹配后同指纹新卡不再豁免
+    ///    旧残留；
     /// ② 业务窄表有该 call 的**未决**行（桥轮询/工具消费面在途）→ 活卡，不动；
     /// ③ 其余（框架 pending 已清 且 窄行已决/已消费/已清；无 call 的纯请求形态
     ///    只看 ①）→ 幽灵/已决残留：withdraw 关单 + 清宽视图条目。
@@ -510,9 +515,22 @@ impl ApprovalGateImpl {
         };
         let mut withdrawn = 0u64;
         for e in entries {
-            // ① 共享框架面仍挂起 → 活卡。
+            // ① 共享框架面仍挂起 → 活卡。判定键 = 停靠调用自身的 function_call_id
+            //    （宽视图条目 call_id 反查自本节点 adk_pending slot，lib.rs 上方
+            //    条目收集处）：同参重挂的新卡在框架面是 decide 清行后重登记的新
+            //    call_id 新 pending 行，指纹匹配会把已决首卡永久豁免（P2-A1 双重
+            //    挂卡同指纹幽灵）；call_id 空（纯残留键、无停靠调用 id）维持指纹
+            //    判定（保守 fail-open 不变）。
             let fw_pending = match framework_store.pending(&e.scope).await {
-                Ok(v) => v.iter().any(|p| p.fingerprint == e.fingerprint),
+                Ok(v) => {
+                    if e.call_id.is_empty() {
+                        v.iter().any(|p| p.fingerprint == e.fingerprint)
+                    } else {
+                        v.iter().any(|p| {
+                            p.request.function_call_id.as_deref() == Some(e.call_id.as_str())
+                        })
+                    }
+                }
                 Err(err) => {
                     tracing::debug!(
                         session_id = %session_id,

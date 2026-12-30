@@ -120,18 +120,41 @@ pub async fn run(
             // 已收尾，第二个决定需新一轮 RESUME HELD CALLS 消费）才新建 resume 轮。
             // P2 D-P2-4：否则本轮已收尾（approve 自动 wake 的恢复 run 已跑完）——
             // 前端 approve/ask-answer 后固定再发空文本 `run.start('')`，若据此 submit
-            // 会新建一条空用户轮 run（模型收到空消息多产一轮）。此时返回 200 空 SSE
-            // 流立即 EOF（与 `run_stream` 无活跃 run 同形：前端零特判、不 submit、
-            // 不写 transcript、不调模型）。真人输入侧空文本本就被 Composer 拦死
-            // （`text.trim().length === 0` 不发；附件-only 发送 `attachments` 非空 →
-            // `empty_resume=false` 走正常提交），不受影响。
+            // 会新建一条空用户轮 run（模型收到空消息多产一轮）。此时返回 200 SSE 流
+            // 后立即 EOF：P2-A2（订阅竞态 0 帧窗口）——deny/approve 的 decide+wake
+            // 先于前端补发的空 POST（React 审批 HTTP 返回后才发），快响应下恢复 run
+            // 可在本流订阅建立**之前**跑完并发布终态（bus 无回放：memory broadcast
+            // 订阅点后生效 / redis SUBSCRIBE 服务端确认后返回，两后端订阅点后零丢失
+            // ——传输层零竞态，窗口全在「前端补发时序 × 恢复完成时序」），旧口径的
+            // 0 帧空流使前端无终态帧可收口。EOF 前查该会话最近一条终态 run 行，存在
+            // 则先发一枚复用既有 wire 变体的合成 `RunFinished{run_id}`（终态 id 用该
+            // run 的业务 id）再关流——前端按既有协议正常收口，协议零新增（SSE 枚举
+            // 无新变体、PROTOCOL_VERSION 不 bump）；从无 run（窗口外场景）维持空 EOF
+            // 不变；探测失败 fail-open 同空 EOF（决定面已收口，仅显示层兜底）。
             Ok(None) => match rt.control.has_pending_approval_resume(id).await {
                 Ok(true) => {}
                 Ok(false) => {
+                    let last = match rt.control.last_terminal_run_biz_id(s_tenant_id, id).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            tracing::warn!(
+                                session_id = %id,
+                                error = %e,
+                                "空 resume 链终态探测失败，按空 EOF 收敛"
+                            );
+                            None
+                        }
+                    };
                     drop(bus_rx);
-                    let mut resp =
-                        Sse::new(futures::stream::empty::<Result<SseFrame, Infallible>>())
-                            .into_response();
+                    let frames: Vec<Result<SseFrame, Infallible>> = last
+                        .map(|run_id| {
+                            let ev = wire::SseEvent::RunFinished { run_id };
+                            let value = serde_json::to_value(&ev).unwrap_or_default();
+                            let name = value["type"].as_str().unwrap_or("message").to_string();
+                            vec![Ok(SseFrame::default().event(name).data(value.to_string()))]
+                        })
+                        .unwrap_or_default();
+                    let mut resp = Sse::new(futures::stream::iter(frames)).into_response();
                     resp.headers_mut().insert(
                         "cache-control",
                         axum::http::HeaderValue::from_static("no-cache"),

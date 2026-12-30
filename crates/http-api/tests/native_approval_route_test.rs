@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use adk_core::{
-    Content, Llm, LlmRequest, LlmResponse, LlmResponseStream, Part, RunFilter, ToolEffect,
+    Content, Llm, LlmRequest, LlmResponse, LlmResponseStream, Part, RunFilter, RunState, ToolEffect,
 };
 use agent::native_kernel::{
     NativeAdmissionGate, NativeControlPlane, NativeExecutor, NativeKernelConfig,
@@ -834,7 +834,8 @@ async fn http_native_repeated_approve_is_idempotent_4101() {
 }
 
 // ---------------------------------------------------------------------------
-// ④b D-P2-4：approve 后空文本 POST /run 在恢复 run 已收尾时不新建空用户轮 run
+// ④b D-P2-4 + P2-A2：approve 后空文本 POST /run 在恢复 run 已收尾时——不新建
+// 空用户轮 run，且 EOF 前必发一枚合成 RunFinished（订阅竞态 0 帧窗口修复口径）
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -875,11 +876,42 @@ async fn http_native_empty_text_run_after_resume_completed_creates_no_empty_run(
     assert_eq!(calls_before, 2, "首轮 + 恢复轮恰 2 次模型调用");
 
     // 前端 approve 后固定补发的空文本 POST /run：此刻无在途 run、无待消费决定 →
-    // 必须 200 空 SSE 流立即 EOF；绝不 submit 空用户轮新 run / 不调模型 / 不写新轮次。
+    // 200 SSE 流立即 EOF；绝不 submit 空用户轮新 run / 不调模型 / 不写新轮次。
+    // P2-A2（订阅竞态 0 帧窗口修复）：恢复 run 已收尾的会话 EOF 前必发一枚合成
+    // RunFinished（最近终态 run 的业务 id）——resume 流恒有终态帧口径。
     let frames = rig.run_sse(session, "").await;
-    assert!(
-        frames.is_empty(),
-        "空文本且无待恢复决定必须返回空流：{frames:?}"
+    let terminal_biz = rig
+        .stores
+        .inner_runs
+        .list(
+            RunFilter::default()
+                .queue(rig.queue.clone())
+                .session_id(session.to_string())
+                .states([RunState::Completed, RunState::Failed, RunState::Cancelled]),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("list terminal runs: {e}"))
+        .last()
+        .and_then(|r| {
+            r.input
+                .get("run_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| panic!("恢复 run 必已终态落库"));
+    assert_eq!(
+        frames.len(),
+        1,
+        "空文本已收尾会话的 resume 流必须恰一枚合成终态帧：{frames:?}"
+    );
+    assert_eq!(
+        frames[0].0, "run_finished",
+        "合成终态帧名必须复用既有 wire 变体：{frames:?}"
+    );
+    assert_eq!(
+        frames[0].1["runId"].as_str(),
+        Some(terminal_biz.as_str()),
+        "合成 RunFinished 的 run_id 必须是最近终态 run 的业务 id：{frames:?} vs {terminal_biz}"
     );
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert_eq!(
@@ -893,6 +925,33 @@ async fn http_native_empty_text_run_after_resume_completed_creates_no_empty_run(
         "不得多调一次模型（模型不得收到空用户消息）"
     );
     assert_eq!(rig.danger.load(Ordering::SeqCst), 1, "工具不得重复执行");
+
+    rig.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// ④b' P2-A2：从无 run 的会话空文本 POST /run 维持空 EOF（合成终态帧窗口外场景）
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http_native_empty_text_run_on_fresh_session_stays_empty_eof() {
+    let rig = Rig::new(vec![]).await;
+    let session = rig.session().await;
+
+    // 从无 run 的会话发空文本 resume 链：无在途 run、无待消费决定、**无任何终态
+    // run 行**（合成帧窗口外场景）→ 维持 200 空 SSE 流立即 EOF（P2-A2 前既有
+    // 口径不变），且绝不 submit 新 run。
+    let frames = rig.run_sse(session, "").await;
+    assert!(
+        frames.is_empty(),
+        "从无 run 的会话空文本 resume 必须维持空 EOF：{frames:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        rig.run_count(session).await,
+        0,
+        "空文本 resume 绝不得新建 run 行"
+    );
 
     rig.cleanup().await;
 }

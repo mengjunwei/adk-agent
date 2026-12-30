@@ -1705,6 +1705,35 @@ impl NativeControlPlane {
             > 0)
     }
 
+    /// P2-A2：会话最近一条**终态** native run 的业务 id（`input.run_id`，与 SSE
+    /// 帧同键）。空 resume 链 0 帧窗口的合成 `RunFinished` 依据（订阅竞态：恢复
+    /// run 已在 SSE 订阅建立前跑完并发布终态，bus 无回放——前端收 0 帧流）；
+    /// 无终态 run 返回 None（窗口外场景维持空 EOF 不变）。runs 列表 oldest
+    /// first，取末位即最近终态。
+    pub async fn last_terminal_run_biz_id(
+        &self,
+        tenant_id: Uuid,
+        session_id: Uuid,
+    ) -> AppResult<Option<String>> {
+        let list = self
+            .runs
+            .list(
+                RunFilter::default()
+                    .queue(self.config.queue.clone())
+                    .app_name(tenant_id.to_string())
+                    .session_id(session_id.to_string())
+                    .states([RunState::Completed, RunState::Failed, RunState::Cancelled]),
+            )
+            .await
+            .map_err(|e| adk_to_app(&e))?;
+        Ok(list.last().and_then(|r| {
+            r.input
+                .get("run_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        }))
+    }
+
     pub async fn steer(
         &self,
         tenant_id: Uuid,
