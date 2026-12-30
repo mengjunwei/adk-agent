@@ -207,6 +207,7 @@ async fn native_kernel_assembly_runs_worker_and_stops_on_shutdown_token() {
         deps,
         Some(&url),
         shutdown.clone(),
+        None,
     )
     .await
     .unwrap_or_else(|e| panic!("enabled assemble: {e}"))

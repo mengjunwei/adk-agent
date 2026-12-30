@@ -894,6 +894,20 @@ pub(crate) async fn build_domain_services(
                 agent_deps.clone(),
                 stores,
                 shutdown.clone(),
+                // G1-attended：产物桥材料（本装配域局部——artifacts 能力缺席
+                // None = 桥旁路既有行为；root_resolver 与 goal forwarder 同锚
+                // workspace_glue——读锚同源防漂移）
+                Some(crate::native_setup::ArtifactBridgeMaterials {
+                    artifacts: artifacts.clone(),
+                    transcript: Arc::new(transcript::TranscriptStore::new(
+                        db.as_ref().clone(),
+                        storage.clone(),
+                    )),
+                    db: db.as_ref().clone(),
+                    root_resolver: Some(
+                        Arc::clone(&workspace_glue) as Arc<dyn tools::SessionRootResolver>
+                    ),
+                }),
             )
             .await,
         ),
@@ -1370,21 +1384,20 @@ impl goal::RunEventForwarder for BusRunEventForwarder {
                 let transcript = self.transcript.clone();
                 let bus = self.bus.clone();
                 // 抄送 fire-and-forget（产物是旁路——失败仅 warn 不影响 pump 与
-                // 主事件流；阻塞等待会让事件泵串行吃文件读+对象写的时延）
+                // 主事件流；阻塞等待会让事件泵串行吃文件读+对象写的时延）。
+                // 执行体与 attended 帧装饰器共享单源（run_artifact_bridge——
+                // 防第三处旁路实现漂移）
                 tokio::spawn(async move {
-                    if let Some((artifact_ev, row)) = artifacts
-                        .bridge_tool_response(&tool_ctx, &tool, is_error, &response)
-                        .await
-                    {
-                        let mut rows = vec![row];
-                        if let Err(error) = transcript.append(session_id, &mut rows).await {
-                            tracing::warn!(error = %error, "产物落库行写入失败（回放兜底缺席）");
-                        }
-                        if let Err(error) = bus.publish_session_event(session_id, artifact_ev).await
-                        {
-                            tracing::warn!(error = %error, "ArtifactCreated 发布失败（旁路）");
-                        }
-                    }
+                    crate::native_setup::run_artifact_bridge(
+                        &artifacts,
+                        &transcript,
+                        &tool_ctx,
+                        &tool,
+                        is_error,
+                        &response,
+                        |artifact_ev| bus.publish_session_event(session_id, artifact_ev),
+                    )
+                    .await;
                 });
             }
         }

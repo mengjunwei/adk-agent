@@ -16,6 +16,7 @@ use agent::native_kernel::{
     NativeModelProvider, NativeRuntime, NativeStores, NativeWorker, ResolverModelProvider,
     SessionFrameBus, SliceRunStore, spawn_native_reconcile_loop,
 };
+use sea_orm::EntityTrait as _;
 use tokio_util::sync::CancellationToken;
 use util::{AppError, AppResult};
 
@@ -43,6 +44,164 @@ impl SessionFrameBus for EventBusFrameBridge {
     ) -> futures::future::BoxFuture<'a, AppResult<tokio::sync::mpsc::Receiver<wire::SseEvent>>>
     {
         Box::pin(async move { self.0.subscribe_session(session_id).await })
+    }
+}
+
+/// attended 产物桥材料（G1-attended 收口）：`None` artifacts = 桥旁路（能力缺席
+/// 既有行为）；root_resolver 缺席回落 `tool_workspace_root()` 固定根（forwarder
+/// 同款）。
+pub struct ArtifactBridgeMaterials {
+    pub artifacts: Option<Arc<attachments::artifact::ArtifactService>>,
+    pub transcript: Arc<transcript::TranscriptStore>,
+    pub db: db_core::Database,
+    pub root_resolver: Option<Arc<dyn tools::SessionRootResolver>>,
+}
+
+impl std::fmt::Debug for ArtifactBridgeMaterials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArtifactBridgeMaterials")
+            .field("artifacts", &self.artifacts.is_some())
+            .field("root_resolver", &self.root_resolver.is_some())
+            .finish()
+    }
+}
+
+/// 产物桥执行体（attended 帧装饰器与 goal 无人值守 forwarder **共享单源**——
+/// 防第三处旁路实现漂移）：bridge_tool_response → transcript ARTIFACT 行 →
+/// ArtifactCreated 发布。旁路语义：三步各自失败仅 warn 不上抛（抄送是旁路，
+/// 不阻塞主事件流）；行先于事件（回放兜底行先落，订阅方随到随收）。
+pub(crate) async fn run_artifact_bridge<P, Fut>(
+    artifacts: &attachments::artifact::ArtifactService,
+    transcript: &transcript::TranscriptStore,
+    tool_ctx: &attachments::artifact::ToolArtifactCtx,
+    tool: &str,
+    is_error: bool,
+    response: &serde_json::Value,
+    publish: P,
+) where
+    P: FnOnce(wire::SseEvent) -> Fut,
+    Fut: std::future::Future<Output = AppResult<()>>,
+{
+    // 会话寻址随 ctx（两侧装配点恒 Some——None = 契约外旁路）
+    let Some(session_id) = tool_ctx.session_id else {
+        return;
+    };
+    if let Some((artifact_ev, row)) = artifacts
+        .bridge_tool_response(tool_ctx, tool, is_error, response)
+        .await
+    {
+        let mut rows = vec![row];
+        if let Err(error) = transcript.append(session_id, &mut rows).await {
+            tracing::warn!(error = %error, "产物落库行写入失败（回放兜底缺席）");
+        }
+        if let Err(error) = publish(artifact_ev).await {
+            tracing::warn!(error = %error, "ArtifactCreated 发布失败（旁路）");
+        }
+    }
+}
+
+/// attended 产物桥帧总线装饰器（G1-attended）：attended 轮经 executor frames
+/// 通道发布（与 goal 无人值守 forwarder 的 bus 直发通道不相交——两链无双发
+/// 面），拦截桥接工具（[`attachments::artifact::ArtifactService::is_artifact_bridge_tool`]
+/// 单源判定：vision 编辑三工具 + write/edit parity）的 `ToolCallFinished`：
+/// 主事件**先发布**（ArtifactCreated 恒在工具完成事件之后——forwarder 同款
+/// 时序），随后 fire-and-forget 桥接——会话行反查身份（frames 无 run 身份
+/// 载荷，session FK 单查；查不到 = 契约外会话旁路跳过）→ root_resolver 读锚
+/// → 共享执行体 [`run_artifact_bridge`]。旁路语义同 forwarder：桥失败仅 warn，
+/// 不阻塞主事件流。
+pub struct ArtifactBridgeFrameBus {
+    inner: Arc<dyn SessionFrameBus>,
+    materials: ArtifactBridgeMaterials,
+}
+
+impl ArtifactBridgeFrameBus {
+    pub fn new(inner: Arc<dyn SessionFrameBus>, materials: ArtifactBridgeMaterials) -> Self {
+        Self { inner, materials }
+    }
+}
+
+impl std::fmt::Debug for ArtifactBridgeFrameBus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArtifactBridgeFrameBus")
+            .field("inner", &self.inner)
+            .field("materials", &self.materials)
+            .finish()
+    }
+}
+
+impl SessionFrameBus for ArtifactBridgeFrameBus {
+    fn publish_frame<'a>(
+        &'a self,
+        session_id: uuid::Uuid,
+        event: wire::SseEvent,
+    ) -> futures::future::BoxFuture<'a, AppResult<()>> {
+        Box::pin(async move {
+            // 主事件先行（订阅方时序：ArtifactCreated 恒在工具完成之后）
+            self.inner.publish_frame(session_id, event.clone()).await?;
+            let wire::SseEvent::ToolCallFinished {
+                tool,
+                is_error,
+                response,
+                ..
+            } = event
+            else {
+                return Ok(());
+            };
+            let Some(artifacts) = self.materials.artifacts.clone() else {
+                return Ok(());
+            };
+            if is_error || !attachments::artifact::ArtifactService::is_artifact_bridge_tool(&tool) {
+                return Ok(());
+            }
+            let transcript = self.materials.transcript.clone();
+            let db = self.materials.db.clone();
+            let root_resolver = self.materials.root_resolver.clone();
+            let inner = self.inner.clone();
+            tokio::spawn(async move {
+                // 会话行反查身份（契约外会话旁路跳过——防御性静默）
+                let Some(row) = db_entities::sessions::Entity::find_by_id(session_id)
+                    .one(db.conn())
+                    .await
+                    .ok()
+                    .flatten()
+                else {
+                    return;
+                };
+                let workspace_root = root_resolver
+                    .as_ref()
+                    .and_then(|r| r.root_for(&session_id.to_string()))
+                    .unwrap_or_else(crate::tool_workspace_root);
+                let tool_ctx = attachments::artifact::ToolArtifactCtx {
+                    tenant_id: row.tenant_id,
+                    owner_user_id: row.owner_user_id,
+                    session_id: Some(session_id),
+                    workspace_root,
+                };
+                let bus = inner.clone();
+                run_artifact_bridge(
+                    &artifacts,
+                    &transcript,
+                    &tool_ctx,
+                    &tool,
+                    is_error,
+                    &response,
+                    |ev| {
+                        let bus = bus.clone();
+                        async move { bus.publish_frame(session_id, ev).await }
+                    },
+                )
+                .await;
+            });
+            Ok(())
+        })
+    }
+
+    fn subscribe_session<'a>(
+        &'a self,
+        session_id: uuid::Uuid,
+    ) -> futures::future::BoxFuture<'a, AppResult<tokio::sync::mpsc::Receiver<wire::SseEvent>>>
+    {
+        self.inner.subscribe_session(session_id)
     }
 }
 
@@ -143,12 +302,20 @@ pub async fn build_native_runtime_from_stores(
     agent_deps: Arc<AgentDeps>,
     stores: Arc<NativeStores>,
     shutdown: CancellationToken,
+    bridge: Option<ArtifactBridgeMaterials>,
 ) -> Arc<NativeRuntime> {
     // 反思注入段（`[retry_reflect]`）：From<&HaSection> 看不到顶层段，装配处覆盖赋值
     //（kill switch 默认关——executor 构建面按段值决定是否注册插件）
     let mut kcfg = NativeKernelConfig::from(&cfg.ha);
     kcfg.retry_reflect = cfg.retry_reflect;
-    let frames: Arc<dyn SessionFrameBus> = Arc::new(EventBusFrameBridge(bus.clone()));
+    // 帧总线（G1-attended）：桥材料在场时挂产物桥装饰器（attended 轮 vision/
+    // write·edit 工具响应 → ArtifactCreated + ARTIFACT 行——与 goal 无人值守
+    // forwarder 共享 bridge_tool_response 单源）；None = 裸桥（旁路既有行为）。
+    let inner_frames: Arc<dyn SessionFrameBus> = Arc::new(EventBusFrameBridge(bus.clone()));
+    let frames: Arc<dyn SessionFrameBus> = match bridge {
+        Some(materials) => Arc::new(ArtifactBridgeFrameBus::new(inner_frames, materials)),
+        None => inner_frames,
+    };
     let slice_runs =
         Arc::new(SliceRunStore::new(stores.inner_runs.clone()).with_lease_ttl(kcfg.lease_ttl));
     // 视觉出站防线工厂（item 186 期C1）：编译面 feature `vision` + 装配开关
@@ -299,16 +466,19 @@ pub async fn build_native_runtime_from_stores(
 }
 
 /// 便捷入口（测试与直接装配；P5 起无开关恒装配——返回 None 的形态已随 legacy
-/// 残留清零退役）。`sqlite_url_override` 仅测试指向临时库用，生产传 `None`。
+/// 残留清零退役）。`sqlite_url_override` 仅测试指向临时库用，生产传 `None`；
+/// `bridge` 传 Some 时 attended 帧通道挂产物桥装饰器（G1-attended——vision/
+/// write·edit 工具响应 → 产物卡事件+行），None = 桥旁路。
 pub async fn assemble_native_kernel(
     cfg: &config::AppConfig,
     bus: &bus::EventBus,
     agent_deps: Arc<AgentDeps>,
     sqlite_url_override: Option<&str>,
     shutdown: CancellationToken,
+    bridge: Option<ArtifactBridgeMaterials>,
 ) -> AppResult<Option<Arc<NativeRuntime>>> {
     let stores = connect_native_stores_for_profile(cfg, sqlite_url_override).await?;
     Ok(Some(
-        build_native_runtime_from_stores(cfg, bus, agent_deps, stores, shutdown).await,
+        build_native_runtime_from_stores(cfg, bus, agent_deps, stores, shutdown, bridge).await,
     ))
 }
