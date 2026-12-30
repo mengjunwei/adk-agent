@@ -29,7 +29,9 @@ pub mod vision;
 pub mod window;
 pub mod workspace_hook;
 
-pub use builder::{AgentBuildContext, build_agent, build_runner, model_changed};
+pub use builder::{
+    AgentBuildContext, DEFAULT_MAX_ITERATIONS, build_agent, build_runner, model_changed,
+};
 pub use deps::{AgentDeps, RunInput, StaticToolset, SubagentSlot, TeamTools, ToolsetSource};
 pub use history_compactor::SummarizingHistoryProcessor;
 pub use hooks::PlatformHooks;

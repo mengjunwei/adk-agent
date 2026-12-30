@@ -2118,7 +2118,7 @@ async fn connect_run_store_for_profile(
 ///
 /// 对齐点（与 agent::builder 的 attended 装配同构；原工厂闭包体逐段平移）：
 /// - LlmAgent：agent_name "root" / instruction 与 AgentService 同款 / 团队工具面 /
-///   max_iterations 8 / tool_timeout 60s / FC-FR 归一化回调 / SoftFinishAgent 软收尾；
+///   max_iterations agent::DEFAULT_MAX_ITERATIONS（500 单源，旧 8 掐死长任务已提）/ tool_timeout 60s / FC-FR 归一化回调 / SoftFinishAgent 软收尾；
 /// - Runner：app_name = run 身份租户 / PlatformHooks / intra+context 压缩档 /
 ///   durable_run_store（Runner::interrupt 直通 request_cancel 的前提）/
 ///   approval_store（无人值守轮审批 hold 通道）/
@@ -2210,7 +2210,9 @@ impl goal::RunnerProvider for TeamRunnerProvider {
             .model(model.clone() as Arc<dyn adk_core::Llm>)
             .instruction(instruction)
             .toolset(team_tools.toolset.clone())
-            .max_iterations(8)
+            // 迭代硬顶单源（builder::DEFAULT_MAX_ITERATIONS=500——旧 8 步硬顶掐死
+            // 「装依赖+写码+调试」长任务；消费方引常量防再漂移）
+            .max_iterations(agent::DEFAULT_MAX_ITERATIONS)
             // tool_timeout 背板（item229 D2 修复）：与 shell 硬上限单源（600s）——
             // 60s 旧背板会无视调用方 timeout_sec 在上限内的取值
             .tool_timeout(std::time::Duration::from_secs(
