@@ -228,9 +228,24 @@ function ChatInner(props: { sessionId: string }) {
   // 不挂载不回读；装载走 GET 回读，实时刷新走 SSE GoalUpdated（reducer）
   const goalEnabled = hasCapability(useCapabilities(), CAPABILITY_GOAL);
   useGoalSnapshot(client, props.sessionId, goalEnabled);
-  // 子代理状态卡（subagent P3 Task 6）：同 goal 口径——能力位门控挂载与回读
+  // 子代理状态卡（subagent P3 Task 6）：同 goal 口径——能力位门控挂载与回读；
+  // runEnded 补拉臂（G1）：主回合结束（含竞态丢帧形态）回读事实源，pill 立即
+  // 在位/刷新（hook 注释载明接法与 P2 预留面）
   const subagentsEnabled = hasCapability(useCapabilities(), CAPABILITY_SUBAGENT);
-  useSubagentSnapshots(client, props.sessionId, subagentsEnabled);
+  const { refresh: refreshSubagents } = useSubagentSnapshots(
+    client,
+    props.sessionId,
+    subagentsEnabled,
+    !state.running,
+  );
+  // notice 到达自动刷新（steer_accepted 消费）：Steered 臂回报注入父活跃轮后
+  // 框架步边界消费即发 SteerAccepted → steerNote 置位——此刻补拉子代理快照
+  // （launches+adk_runs 事实源），pill 即收敛服务端事实（完成子代理翻「已结束」）。
+  // 用户手动 steer 同帧同语义，同值幂等 GET 无害。Queued 臂（空闲期回报轮）P1
+  // 无通道不可见——P2 探针接法见 useSubagentSnapshots 注释（本期不做）
+  useEffect(() => {
+    if (state.steerNote) refreshSubagents();
+  }, [state.steerNote, refreshSubagents]);
 
   // ── 子代理分屏态（分屏交互批，用户裁定：对齐参照实现分屏形态——撤跳页/新标签）──
   // URL query 承载分屏态（?child=<快照 sessionId>）：刷新保持、关闭移除、多子代理
