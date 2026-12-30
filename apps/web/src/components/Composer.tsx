@@ -35,14 +35,58 @@ import {
   ICON_TERMINAL,
 } from '@/components/icons';
 
+/**
+ * 运行中提交去向（三态提交选择，调查报告 §4-②「提交时三选一」形态）：queue=
+ * 排队（默认，当前轮终态后 FIFO 自动派发——既有语义不变）；injectNow=立即注入
+ * 当前轮（POST /steer，不打断运行）；nextRound=下轮优先直发（入队并移到队首，
+ * 当前轮终态后首个发出——Zed Send Now 等价形态）。带附件提交恒注入当前轮
+ * （附件是「本轮就要看」的意图信号——期B B3 裁决，不因选择漂移），三态只对
+ * 纯文本生效。
+ */
+export type SteerSubmitPlan = 'queue' | 'injectNow' | 'nextRound';
+
+/** 三态选项词表（选择器渲染与提交钮文案回显单源）：label/title=选择器 pill；
+ *  sendLabel/sendTitle=提交钮可访问名/悬停（queue 保持既有「排队发送」可访问名
+ *  ——旧断言与读屏口径零波及）。 */
+const SUBMIT_PLAN_OPTIONS: Array<{
+  value: SteerSubmitPlan;
+  label: string;
+  title: string;
+  sendLabel: string;
+  sendTitle: string;
+}> = [
+  {
+    value: 'queue',
+    label: '排队',
+    title: '排队发送：当前轮结束后按顺序自动处理',
+    sendLabel: '排队发送',
+    sendTitle: '加入队列（当前轮结束后自动处理）',
+  },
+  {
+    value: 'injectNow',
+    label: '注入当前轮',
+    title: '立即注入当前轮（不打断运行）：steer 注入进行中轮次，不中断当前 run',
+    sendLabel: '注入当前轮',
+    sendTitle: '立即注入当前轮（不打断运行）——steer 注入进行中轮次，不中断当前 run',
+  },
+  {
+    value: 'nextRound',
+    label: '下轮优先',
+    title: '下轮优先直发：移到队首，当前轮结束后第一个发送',
+    sendLabel: '下轮优先直发',
+    sendTitle: '下轮优先直发：移到队首，当前轮结束后第一个发送',
+  },
+];
+
 export interface ComposerProps {
   running: boolean;
   disabled?: boolean;
   /** 发送：attachments 为已上传附件元数据（无附件时以单参调用，兼容纯文本形态） */
   onSend(text: string, attachments?: MessageAttachment[]): void;
-  /** 运行中补注（期B B3 steer 多模态）：带附件时 ChatPage 直发 POST /steer
-   *  （注入当前轮，不打断运行）；纯文本保持本地队列语义（缺省第二参兼容）。 */
-  onSteer(text: string, attachments?: MessageAttachment[]): void;
+  /** 运行中补注（期B B3 steer 多模态 + 三态提交选择）：带附件时 ChatPage 直发
+   *  POST /steer（注入当前轮，不打断运行）；纯文本按第三参 plan 分流（缺省
+   *  'queue' 排队语义——旧调用形态单参/双参兼容，显式选择才携带第三参）。 */
+  onSteer(text: string, attachments?: MessageAttachment[], plan?: SteerSubmitPlan): void;
   onCancel(): void;
   /** 附件上传通道（ChatPage 注入 client.upload）；缺省时附件按钮隐藏 */
   upload?: (file: File) => Promise<UploadAck>;
@@ -55,6 +99,14 @@ export interface ComposerProps {
   steerQueue?: { id: string; text: string }[];
   /** 队列条目删除（用户点 × 从队列摘除不发送） */
   onRemoveSteer?(id: string): void;
+  /** 队列条目编辑（报告 §4-③ 回填式最简形态）：点「编辑」宿主页摘除条目并把
+   *  原文经 draftBackfill 回填 composer 草稿——复用 remove+文本透传，零 registry
+   *  新方法；改完再提交按当轮运行态自然分流。缺省时编辑钮不渲染 */
+  onEditSteer?(id: string): void;
+  /** 草稿回填载荷（宿主页→composer 单向通道）：seq 递增触发（dropFiles 同款
+   *  seq 判别），effect 消费 setText+聚焦——队列条目编辑回填与「注入当前轮」
+   *  失败原文还原共用同一通道。null/缺席=无回填 */
+  draftBackfill?: { text: string; seq: number } | null;
   /** 队列条目「注入当前轮（不打断运行）」（显式调 POST /steer，steer 本身不打断 run） */
   onSteerNow?(id: string): void;
   /** 仅确有活跃运行轮时为 true：非运行态隐藏注入入口，防 4101 无活跃轮误触 */
@@ -140,6 +192,10 @@ const LONG_TEXT_PASTE = 15_360;
 export function Composer(props: ComposerProps) {
   const [text, setText] = useState('');
   const [drafts, setDrafts] = useState<DraftAttachment[]>([]);
+  // 运行中提交去向（三态提交选择）：选择器仅运行期渲染（空闲提交走 send 通道
+  // 与此无关）；选择跨运行期保持（Zed Steer toggle 同款粘性——选择器常驻可见，
+  // 当前去向始终诚实回显，不隐式重置）
+  const [submitPlan, setSubmitPlan] = useState<SteerSubmitPlan>('queue');
   // 附件上限提示（对齐参照实现 Z9 toast 语义——无 toast 体系，框下内联提示行
   // 3 秒自动消退；同批连续触发重置计时）
   const [limitNotice, setLimitNotice] = useState(false);
@@ -242,6 +298,24 @@ export function Composer(props: ComposerProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.dropFiles?.seq]);
 
+  // 草稿回填消费（宿主页→composer 单向通道）：队列条目「编辑」回填与「注入当前
+  // 轮」失败原文还原共用——seq 递增触发（dropFiles 同款 seq 装置），applyBackfill
+  // 落文本并聚焦（立即续改；替换式回填——草稿区已有文字被覆盖是编辑语义的诚实
+  // 形态，拼接会产生畸形合并消息）
+  const backfillSeqRef = useRef(0);
+  const applyBackfill = (backfillText: string) => {
+    setText(backfillText);
+    textareaRef.current?.focus();
+  };
+  useEffect(() => {
+    const payload = props.draftBackfill;
+    if (!payload || payload.seq === backfillSeqRef.current) return;
+    backfillSeqRef.current = payload.seq;
+    applyBackfill(payload.text);
+    // 仅按 seq 触发：applyBackfill 引用不稳定（每次渲染重建）不入依赖
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.draftBackfill?.seq]);
+
   // 粘贴（对齐参照实现粘贴插件的判定次序）：
   // ① 剪贴板含文件（截图 Ctrl+V / 复制的图片或文件）且非表格形态 → 拦截为附件
   //    上传，复用「+」按钮同链路（文件内容不走文本粘贴通道——截图 png 会粘出
@@ -306,9 +380,12 @@ export function Composer(props: ComposerProps) {
       if (attachments.length > 0) props.onSend(text.trim(), attachments);
       else props.onSend(text.trim());
     } else {
-      // steer 通道（期B B3 多模态）：携带已上传附件走 POST /steer（运行中补图，
-      // 不打断运行）；纯文本保持本地队列语义。草稿随注入清空（与 send 同口径——
-      // 附件已随 steer 请求消费，服务端收件箱持久化不丢）
+      // steer 通道（期B B3 多模态 + 三态提交选择）：携带已上传附件走 POST /steer
+      // （运行中补图，不打断运行；附件恒注入当前轮——「本轮就要看」的意图信号，
+      // 不随提交去向选择漂移）；纯文本按 submitPlan 分流（queue=默认排队保持
+      // 既有单参调用形态兼容；injectNow=立即注入当前轮；nextRound=入队并置队首
+      // 下轮优先直发）。草稿随提交清空（与 send 同口径——注入失败时宿主页经
+      // draftBackfill 通道回填原文，不丢字）
       const attachments: MessageAttachment[] = ackedDrafts.map((d) => ({
         id: (d.ack as UploadAck).id,
         name: d.file.name,
@@ -319,8 +396,15 @@ export function Composer(props: ComposerProps) {
       }));
       setDrafts([]);
       setText('');
-      if (attachments.length > 0) props.onSteer(text.trim(), attachments);
-      else props.onSteer(text.trim());
+      // plan=queue（默认）保持既有单参/双参调用形态（旧断言与调用方零波及）；
+      // 显式选择才携带第三参
+      if (submitPlan === 'queue') {
+        if (attachments.length > 0) props.onSteer(text.trim(), attachments);
+        else props.onSteer(text.trim());
+      } else {
+        if (attachments.length > 0) props.onSteer(text.trim(), attachments, submitPlan);
+        else props.onSteer(text.trim(), undefined, submitPlan);
+      }
     }
   };
 
@@ -346,7 +430,7 @@ export function Composer(props: ComposerProps) {
        无分隔线无底色，消息列不滚入其下 */
     <div className="input-area">
       {/* 本地消息队列（FIFO 逐条新轮派发）：运行中回车进本地队列，自然轮末按序自动发送；暂停态显示已暂停+恢复/清空；
-          运行中提供「注入当前轮（不打断运行）」显式 steer 入口，删除钮单条摘除 */}
+          运行中提供「注入当前轮（不打断运行）」显式 steer 入口，编辑钮回填式改稿（摘条目+原文回填输入框），删除钮单条摘除 */}
       {props.steerQueue && props.steerQueue.length > 0 ? (
         <div className="composer-queue" data-testid="steer-queue">
           <div className="composer-queue-count flex items-center justify-between gap-2" data-testid="steer-queue-count">
@@ -383,6 +467,20 @@ export function Composer(props: ComposerProps) {
               <span className="composer-queue-text" title={q.text}>
                 {q.text}
               </span>
+              {/* 编辑（回填式，报告 §4-③）：摘除条目+原文回填输入框（改完再提交，
+                  宿主页 remove+draftBackfill 承载——零 registry 新方法最简形态） */}
+              {props.onEditSteer ? (
+                <button
+                  type="button"
+                  aria-label={`编辑待处理 ${q.text}`}
+                  title="编辑：摘除条目并把原文回填输入框（改完再提交）"
+                  className="cursor-pointer rounded border border-[var(--border)] px-1.5 py-0.5 text-[11px] text-[var(--muted)] hover:text-[var(--text)]"
+                  data-testid="steer-queue-edit"
+                  onClick={() => props.onEditSteer?.(q.id)}
+                >
+                  编辑
+                </button>
+              ) : null}
               {props.onSteerNow && props.canSteerNow ? (
                 <button
                   type="button"
@@ -526,6 +624,40 @@ export function Composer(props: ComposerProps) {
                 ))}
               </div>
             ) : null}
+          </div>
+        ) : null}
+        {/* 运行中提交去向三选（三态提交选择，报告 §4-②「提交时三选一」形态）：
+            紧贴输入框上沿常驻可见（提交前可切换，当前去向诚实回显——不隐式弹层
+            不抢焦点）；默认排队=既有语义不变。仅运行期渲染（空闲提交走 send 通道
+            无此选择）；带附件提交恒注入当前轮（期B B3 裁决），选择只对纯文本生效。
+            与右簇四档审批快切/模型快切/会话配置并存正交：那些改 settings 下一轮
+            生效，本选择器只决定「本次提交怎么送」 */}
+        {props.running ? (
+          <div
+            className="flex flex-wrap items-center gap-1.5"
+            data-testid="steer-submit-plan"
+            role="radiogroup"
+            aria-label="本次提交去向"
+          >
+            <span className="text-[11px] text-[var(--muted)]">本次提交</span>
+            {SUBMIT_PLAN_OPTIONS.map((o) => (
+              <button
+                key={o.value}
+                type="button"
+                role="radio"
+                aria-checked={submitPlan === o.value}
+                title={o.title}
+                data-testid={`steer-submit-plan-${o.value}`}
+                onClick={() => setSubmitPlan(o.value)}
+                className={`cursor-pointer rounded-full border px-2 py-0.5 text-[11px] transition-colors ${
+                  submitPlan === o.value
+                    ? 'border-[var(--accent)] bg-[var(--accent-dim)] text-[var(--accent-secondary)]'
+                    : 'border-[var(--border)] text-[var(--muted)] hover:text-[var(--text)]'
+                }`}
+              >
+                {o.label}
+              </button>
+            ))}
           </div>
         ) : null}
         <textarea
@@ -705,17 +837,25 @@ export function Composer(props: ComposerProps) {
               />
             ) : null}
             {props.running ? (
-              /* 运行中单钮两态：空文本=打断方块；有文本=加入本地队列（下轮自动处理，
-                 带附件草稿时=注入当前轮（B3 steer 多模态——附件即本轮意图）） */
+              /* 运行中单钮两态：空文本=打断方块；有文本=按提交去向分流（排队=
+                 加入本地队列下轮自动处理；injectNow=立即注入当前轮；nextRound=
+                 下轮优先直发；带附件草稿时恒=注入当前轮（B3 steer 多模态——附件
+                 即本轮意图））。label/title 随选择回显（提交去向诚实呈现） */
               text.trim().length > 0 || drafts.some((d) => d.ack !== null) ? (
                 <button
                   type="submit"
                   disabled={props.disabled}
-                  aria-label={hasAckedDrafts ? '注入当前轮' : '排队发送'}
+                  aria-label={
+                    hasAckedDrafts
+                      ? '注入当前轮'
+                      : (SUBMIT_PLAN_OPTIONS.find((o) => o.value === submitPlan)?.sendLabel ??
+                        '排队发送')
+                  }
                   title={
                     hasAckedDrafts
                       ? '注入当前轮（不打断运行）——附件随本轮注入'
-                      : '加入队列（当前轮结束后自动处理）'
+                      : (SUBMIT_PLAN_OPTIONS.find((o) => o.value === submitPlan)?.sendTitle ??
+                        '加入队列（当前轮结束后自动处理）')
                   }
                   className="tool-btn pill-btn"
                 >

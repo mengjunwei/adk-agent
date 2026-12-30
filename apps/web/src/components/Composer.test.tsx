@@ -1218,3 +1218,145 @@ describe('Composer steer 多模态', () => {
     expect(onSteer.mock.calls[0]?.[1]).toBeUndefined();
   });
 });
+
+// ---- 三态提交选择（steer-submit-plan）+ 队列条目编辑回填（subagent-steer 件二）----
+
+describe('Composer 运行中提交去向三选（steer-submit-plan）', () => {
+  it('运行期渲染三选 radiogroup 默认排队选中；空闲不渲染', () => {
+    const { rerender } = render(
+      <Composer running onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} />,
+    );
+    const group = screen.getByTestId('steer-submit-plan');
+    expect(group.getAttribute('role')).toBe('radiogroup');
+    expect(screen.getByTestId('steer-submit-plan-queue').getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByTestId('steer-submit-plan-injectNow').textContent).toBe('注入当前轮');
+    expect(screen.getByTestId('steer-submit-plan-nextRound').textContent).toBe('下轮优先');
+    // 空闲（send 通道）不渲染选择器
+    rerender(<Composer running={false} onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} />);
+    expect(screen.queryByTestId('steer-submit-plan')).not.toBeInTheDocument();
+  });
+
+  it('三态提交分流：默认排队单参（旧调用形态）；injectNow/nextRound 携带第三参', () => {
+    const onSteer = vi.fn();
+    const { rerender } = render(
+      <Composer running onSend={vi.fn()} onSteer={onSteer} onCancel={vi.fn()} />,
+    );
+    const box = screen.getByLabelText('消息输入框');
+    // 默认排队：单参（兼容旧断言与调用方）
+    fireEvent.change(box, { target: { value: '排队文本' } });
+    fireEvent.submit(screen.getByTestId('composer'));
+    expect(onSteer).toHaveBeenCalledWith('排队文本');
+    // 切注入当前轮：第三参携带
+    fireEvent.click(screen.getByTestId('steer-submit-plan-injectNow'));
+    expect(screen.getByTestId('steer-submit-plan-injectNow').getAttribute('aria-checked')).toBe(
+      'true',
+    );
+    fireEvent.change(box, { target: { value: '插入说明' } });
+    fireEvent.submit(screen.getByTestId('composer'));
+    expect(onSteer).toHaveBeenCalledWith('插入说明', undefined, 'injectNow');
+    // 切下轮优先：第三参携带
+    fireEvent.click(screen.getByTestId('steer-submit-plan-nextRound'));
+    fireEvent.change(box, { target: { value: '优先任务' } });
+    fireEvent.submit(screen.getByTestId('composer'));
+    expect(onSteer).toHaveBeenCalledWith('优先任务', undefined, 'nextRound');
+    // rerender 不重置选择（粘性——当前去向诚实回显）
+    rerender(<Composer running onSend={vi.fn()} onSteer={onSteer} onCancel={vi.fn()} />);
+    expect(screen.getByTestId('steer-submit-plan-nextRound').getAttribute('aria-checked')).toBe(
+      'true',
+    );
+  });
+
+  it('提交钮 label/title 随提交去向回显（排队发送/注入当前轮/下轮优先直发）', () => {
+    const { rerender } = render(
+      <Composer running onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} />,
+    );
+    const box = screen.getByLabelText('消息输入框');
+    fireEvent.change(box, { target: { value: 'x' } });
+    expect(screen.getByRole('button', { name: '排队发送' })).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('steer-submit-plan-injectNow'));
+    expect(screen.getByRole('button', { name: '注入当前轮' })).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('steer-submit-plan-nextRound'));
+    expect(screen.getByRole('button', { name: '下轮优先直发' })).toBeInTheDocument();
+    // 队列行注入钮全称与提交钮短名互不冲突（getByRole 全串匹配）
+    rerender(
+      <Composer
+        running
+        onSend={vi.fn()}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        steerQueue={[{ id: 'q-1', text: '排队' }]}
+        onSteerNow={vi.fn()}
+        canSteerNow
+      />,
+    );
+    expect(screen.getByRole('button', { name: '下轮优先直发' })).toBeInTheDocument();
+    expect(screen.getByTestId('steer-queue-insert-now')).toBeInTheDocument();
+  });
+});
+
+describe('Composer 队列条目编辑回填（draftBackfill 通道）', () => {
+  it('编辑钮回调携带条目 id；缺省回调不渲染', () => {
+    const onEditSteer = vi.fn();
+    const { rerender } = render(
+      <Composer
+        running
+        onSend={vi.fn()}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        steerQueue={QUEUE}
+        onEditSteer={onEditSteer}
+      />,
+    );
+    const edits = screen.getAllByTestId('steer-queue-edit');
+    expect(edits).toHaveLength(2);
+    fireEvent.click(edits[1] as HTMLElement);
+    expect(onEditSteer).toHaveBeenCalledWith('q-2');
+    // 缺省回调：编辑钮不渲染（注入钮/删除钮不受影响）
+    rerender(
+      <Composer running onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} steerQueue={QUEUE} />,
+    );
+    expect(screen.queryByTestId('steer-queue-edit')).not.toBeInTheDocument();
+    expect(screen.getAllByTestId('steer-queue-remove')).toHaveLength(2);
+  });
+
+  it('draftBackfill seq 递增触发回填+聚焦；同 seq 不重复（用户续改不被抹）', () => {
+    const { rerender } = render(
+      <Composer running onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} draftBackfill={null} />,
+    );
+    const box = screen.getByLabelText('消息输入框') as HTMLTextAreaElement;
+    rerender(
+      <Composer
+        running
+        onSend={vi.fn()}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        draftBackfill={{ text: '改后的草稿', seq: 1 }}
+      />,
+    );
+    expect(box.value).toBe('改后的草稿');
+    expect(document.activeElement).toBe(box);
+    // 用户续改后旧 seq 重放不回滚
+    fireEvent.change(box, { target: { value: '改后的草稿（续写）' } });
+    rerender(
+      <Composer
+        running
+        onSend={vi.fn()}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        draftBackfill={{ text: '改后的草稿', seq: 1 }}
+      />,
+    );
+    expect(box.value).toBe('改后的草稿（续写）');
+    // 新 seq 再次回填（替换式——编辑语义）
+    rerender(
+      <Composer
+        running
+        onSend={vi.fn()}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        draftBackfill={{ text: '第二条原文', seq: 2 }}
+      />,
+    );
+    expect(box.value).toBe('第二条原文');
+  });
+});

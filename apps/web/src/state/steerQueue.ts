@@ -303,6 +303,26 @@ export class SteerQueueRegistry {
     this.notify();
   }
 
+  /**
+   * 「下轮优先直发」（三态提交选择，调查报告 §4-②）：条目移到队首——当前轮
+   * 自然终态后 FIFO 自动派发即首个发出（跳过原入队序；Zed Send Now 的等价
+   * 形态：该条目成为当前中断后的下一输入）。仅重排不触发派发（运行中/暂停态
+   * 重排即可，canAutoDispatch 挡在派发面）；seq 保持原值——早退退回按原 FIFO
+   * 位归位的 restoreEntryAtFifoPosition 语义不受影响。已在队首幂等。
+   */
+  promote(sessionId: string, id: string): void {
+    const s = this.slot(sessionId);
+    const idx = s.items.findIndex((q) => q.id === id);
+    if (idx <= 0) return;
+    const items = [...s.items];
+    const entry = items.splice(idx, 1)[0];
+    if (!entry) return;
+    items.unshift(entry);
+    s.items = items;
+    persist(sessionId, s.items);
+    this.notify();
+  }
+
   noteNormalRunStart(sessionId: string): void {
     const s = this.slot(sessionId);
     this.stopCancelRetry(s);

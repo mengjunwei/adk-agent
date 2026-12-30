@@ -2,7 +2,7 @@
 import { act, render, renderHook, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { ChatProvider, useChatDispatch, useChatState } from '@/state/chat';
-import { useRunRestore, useRunStream, useSession, useSubagentEvents } from '@/api/hooks';
+import { useRunRestore, useRunStream, useSession, useSubagentEvents, useSubagentSnapshots } from '@/api/hooks';
 import { ApiClient } from '@/api/client';
 
 /** 直接驱动 SSE 回调的假 ApiClient：记录请求（含 signal）并回调 onEvent。 */
@@ -638,5 +638,112 @@ describe('useSubagentEvents 游标循环拉全（评审 I-1：尾部报告行必
     expect(calls).toEqual([`/api/sessions/${childUuid}/events?cursor=&limit=200`]);
     expect(result.current.items).toHaveLength(1);
     expect(result.current.failed).toBe(false);
+  });
+});
+
+// ---- useSubagentSnapshots（G1 runEnded 补拉臂 + notice 到达自动刷新通道）----
+
+/** 快照夹具（回读放行形态宽松——reducer 按 id 键整表替换，消费面只断言键数）。 */
+const SUBAGENT_ROWS = [{ id: 'sa-1', status: 'running' }, { id: 'sa-2', status: 'queued' }];
+
+function makeSubagentSnapshotClient(list: unknown): {
+  client: ApiClient;
+  calls: string[];
+} {
+  const calls: string[] = [];
+  const client = {
+    httpFetch: vi.fn((path: string) => {
+      calls.push(path);
+      return Promise.resolve(list);
+    }),
+  } as unknown as ApiClient;
+  return { client, calls };
+}
+
+/** 探针组件：挂 hook + 渲染快照表键数 + 暴露 refresh（notice 到达刷新通道）。 */
+function SubagentProbe(props: {
+  client: ApiClient;
+  sessionId: string;
+  enabled: boolean;
+  runEnded: boolean;
+}) {
+  const { refresh } = useSubagentSnapshots(props.client, props.sessionId, props.enabled, props.runEnded);
+  const subagents = useChatState().subagents;
+  return (
+    <div>
+      <span data-testid="sa-count">{Object.keys(subagents).length}</span>
+      <button data-testid="sa-refresh" onClick={() => refresh()}>
+        refresh
+      </button>
+    </div>
+  );
+}
+
+function renderProbe(client: ApiClient, runEnded: boolean) {
+  return render(
+    <ChatProvider>
+      <SubagentProbe client={client} sessionId="s-1" enabled runEnded={runEnded} />
+    </ChatProvider>,
+  );
+}
+
+describe('useSubagentSnapshots runEnded 补拉臂（G1）', () => {
+  it('挂载拉取一次并装载快照（enabled 门控）', async () => {
+    const { client, calls } = makeSubagentSnapshotClient(SUBAGENT_ROWS);
+    const { getByTestId } = renderProbe(client, true);
+    await waitFor(() => expect(getByTestId('sa-count').textContent).toBe('2'));
+    expect(calls).toEqual(['/api/sessions/s-1/subagents']);
+  });
+
+  it('enabled=false 不请求（能力位门控降级不挂卡不回读）', () => {
+    const { client, calls } = makeSubagentSnapshotClient(SUBAGENT_ROWS);
+    const { getByTestId } = render(
+      <ChatProvider>
+        <SubagentProbe client={client} sessionId="s-1" enabled={false} runEnded />
+      </ChatProvider>,
+    );
+    expect(calls).toEqual([]);
+    expect(getByTestId('sa-count').textContent).toBe('0');
+  });
+
+  it('runEnded false→true 补拉一次；运行期（false 保持）与同值重跑不拉', async () => {
+    const { client, calls } = makeSubagentSnapshotClient(SUBAGENT_ROWS);
+    const { getByTestId, rerender } = renderProbe(client, false);
+    // 挂载臂（runEnded=false 同值也拉——挂载必拉口径）
+    await waitFor(() => expect(getByTestId('sa-count').textContent).toBe('2'));
+    expect(calls).toHaveLength(1);
+    // 运行开始（true→false）不拉；运行中同值重跑不拉（对照：owner 竞态丢帧形态
+    // 期间无补拉——负例由 ChatPage.subagentPill 测试在页面级锁定徽标不出现）
+    rerender(
+      <ChatProvider>
+        <SubagentProbe client={client} sessionId="s-1" enabled runEnded={false} />
+      </ChatProvider>,
+    );
+    expect(calls).toHaveLength(1);
+    // 回合结束 false→true：补拉
+    rerender(
+      <ChatProvider>
+        <SubagentProbe client={client} sessionId="s-1" enabled runEnded />
+      </ChatProvider>,
+    );
+    await waitFor(() => expect(calls).toHaveLength(2));
+    // 终态后同值重跑不再拉
+    rerender(
+      <ChatProvider>
+        <SubagentProbe client={client} sessionId="s-1" enabled runEnded />
+      </ChatProvider>,
+    );
+    expect(calls).toHaveLength(2);
+  });
+
+  it('refresh 手动触发拉取（steerNote 置位=notice 到达的宿主侧通道）', async () => {
+    const { client, calls } = makeSubagentSnapshotClient(SUBAGENT_ROWS);
+    const { getByTestId } = renderProbe(client, true);
+    await waitFor(() => expect(calls).toHaveLength(1));
+    await act(async () => {
+      getByTestId('sa-refresh').click();
+    });
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(getByTestId('sa-count').textContent).toBe('2');
   });
 });

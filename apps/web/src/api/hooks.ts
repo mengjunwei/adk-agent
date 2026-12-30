@@ -127,28 +127,77 @@ export function useGoalSnapshot(client: ApiClient, sessionId: string, enabled: b
  * 重建；后续实时性由 SSE 三变体经 reducer subagent_* 分支承担）。enabled=false
  * （health capabilities 无 subagent 能力位：kill switch 未启用或装配降级）不
  * 请求——避免必然失败的噪音请求。空数组 hydrate 兼承担清空语义（会话无子代理）。
+ *
+ * **runEnded 补拉臂（G1，调查报告 subagent-ui-state-report §3）**：主回合结束
+ * （run_finished/run_interrupted/run_error → runEnded false→true）补拉一次——
+ * SubagentStarted 是 spawn 异步旁路推送（BusSubagentSink），主 run 快速收尾时
+ * 该帧可落在流关闭之后（竞态窗）：state.subagents 空 → pill 不渲染，与「主回合
+ * 已结束而子代理在途、UI 却空闲」的 owner 真机主诉（会话 01a2c72d）吻合。
+ * runEnded 时机回读事实源 → subagents_loaded 整表替换 → pill 立即在位/刷新。
+ * 时机判定照抄 usePendingApprovals（prevRef + mountOrSwitch/runEnd 判定式），
+ * StrictMode 面不同：无 cleanup 基线回滚（回滚装置在 runEnded deps 沿会把基线
+ * 打回 null 误判挂载多拉）——首跑响应幂等派发 + 第二跑 prev 命中跳过即闭环。
+ *
+ * **notice 到达自动刷新（steer_accepted 消费）**：refresh 供宿主页在 steerNote
+ * 置位时调用——子代理 Steered 臂回报注入父活跃轮后，框架步边界消费即发
+ * SteerAccepted（agent/translate.rs steering marker），该帧到达=回报已进本轮；
+ * 此刻补拉快照使 pill 收敛服务端事实（完成子代理翻「已结束」）。用户手动
+ * steer 同帧同语义，同值幂等 GET 无害。Queued 臂（空闲期回报轮）P1 无通道
+ * 不可见——P2 预留接法见下。
+ *
+ * **P2 预留接口注释（空闲期探针/挂流，本期不做、不留死代码）**：pill 活跃数>0
+ * 期间低频探 `GET /run`（复用 steerQueue probeRunStatus 形态，30-60s 或面板
+ * 打开时）——回报轮在场报 running:true → 复用 useRunRestore 挂
+ * `GET /run/stream` → spinner+回报轮全量可见（run/stream 是 bus 全帧通道，含
+ * subagent_* 变体与工具卡），终态关流自动回空闲；活跃数归零退订。零后端改动。
  */
-export function useSubagentSnapshots(client: ApiClient, sessionId: string, enabled: boolean): void {
+export function useSubagentSnapshots(
+  client: ApiClient,
+  sessionId: string,
+  enabled: boolean,
+  runEnded: boolean,
+): { refresh: () => void } {
   const dispatch = useChatDispatch();
+  // 会话现行指针：切换后作废在途回读（旧会话响应不得写入新会话快照表——refresh
+  // 通道无 effect cleanup 可依赖，响应落点以「发起时 sessionId == 现行 sessionId」
+  // 判别）。不采用 gen 递增/基线回滚装置：两者都会把 StrictMode 双挂载或 runEnded
+  // deps 沿的首跑响应误作废/误重放（挂载首拉丢失）——sessionRef 比对对两条沿都
+  // 无感（同会话首跑响应幂等派发，第二跑 prev 命中跳过即可）
+  const sessionRef = useRef(sessionId);
   useEffect(() => {
+    sessionRef.current = sessionId;
+  }, [sessionId]);
+  const load = useCallback(() => {
     if (!enabled) return;
-    let alive = true;
+    const sid = sessionId;
     void (async () => {
       try {
-        const list = await client.httpFetch<SubagentSnapshot[]>(
-          `/api/sessions/${sessionId}/subagents`,
-        );
-        if (!alive) return;
+        const list = await client.httpFetch<SubagentSnapshot[]>(`/api/sessions/${sid}/subagents`);
+        if (sessionRef.current !== sid) return;
         dispatch({ type: 'subagents_loaded', subagents: Array.isArray(list) ? list : [] });
       } catch {
         // 回读失败不阻断会话页：状态卡降级为不显示，SSE 推送仍可补装载
         //（Task 5 端点合入前必然 404——静默兜底正是并行期的预期路径）
       }
     })();
-    return () => {
-      alive = false;
-    };
   }, [client, sessionId, enabled, dispatch]);
+  // 拉取时机裁决基线：null=挂载首跑；{sessionId, enabled, runEnded}=上次 effect 运行面。
+  // 无 cleanup 回滚（见 sessionRef 注）——StrictMode 双挂载首跑已派发，第二跑 prev
+  // 命中跳过；run 开始沿（true→false）无 fetch 无重拉
+  const prevRef = useRef<{ sessionId: string; enabled: boolean; runEnded: boolean } | null>(null);
+  useEffect(() => {
+    const prev = prevRef.current;
+    prevRef.current = { sessionId, enabled, runEnded };
+    const mountOrSwitch =
+      prev === null || prev.sessionId !== sessionId || prev.enabled !== enabled;
+    const runEnd = prev !== null && prev.sessionId === sessionId && !prev.runEnded && runEnded;
+    if (!mountOrSwitch && !runEnd) return;
+    load();
+  }, [client, sessionId, enabled, runEnded, load]);
+  const refresh = useCallback(() => {
+    load();
+  }, [load]);
+  return { refresh };
 }
 
 /**
