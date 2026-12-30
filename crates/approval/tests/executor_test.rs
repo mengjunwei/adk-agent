@@ -478,3 +478,69 @@ async fn unconfined_timeout_returns_within_bound_silent_long_command() {
         "超时收束必须在时限量级返回（红态≈子进程自然退出全程）: {elapsed:?}"
     );
 }
+
+/// QA item 254 F-B 锁：full_access 直执面子进程 env **敏感键剥离**（纵深防御）：
+/// 平台密钥不属于调用方可见面（full_access 语义=文件/网络全放行，密钥不在其列）。
+/// 红证据：剥离去位时子进程回显 ADK_MASTER_KEY/FAKE_API_TOKEN 值（env 继承面）。
+#[tokio::test]
+async fn full_access_direct_exec_strips_sensitive_env() {
+    let (gate, db) = gate_fixture().await;
+    let sid = seed_session_with_policy(&db, "full_access").await;
+    let ws = tempfile::tempdir().unwrap_or_else(|e| panic!("工作区临时目录失败: {e}"));
+    let ex = SandboxShellExecutor::with_workspace_root(ws.path().to_path_buf())
+        .with_full_access_gate(std::sync::Arc::new(gate));
+
+    // 进程 env 预置：敏感键（服务密钥可达面模拟）+ 非敏感控制键（继承面活性
+    // 对照——控制变量在 child env 缺席即探针失效假阴性）。set_var 进程级 unsafe
+    // 为 std 规约（单线程测试段顺序写读，无并发读环境风险）
+    #[allow(unsafe_code)]
+    unsafe {
+        std::env::set_var("ADK_MASTER_KEY", "master-secret-value-9f86");
+        std::env::set_var("FAKE_API_TOKEN", "token-secret-value-4b21");
+        std::env::set_var("P2_PROBE_CONTROL", "control-value-77e4");
+    }
+    // 探针形态：set 前缀列举控制键（cmd 单遍展开不吃嵌套 %VAR%——relay 值里的
+    // %VAR% 不会被二次展开，故控制变量直列举观测）
+    let probe = if cfg!(windows) {
+        "set ADK_MASTER_KEY& set P2_PROBE_CONTROL& echo DONE-MARKER"
+    } else {
+        "echo control=$P2_PROBE_CONTROL done"
+    };
+    let out = ex
+        .exec_for(Some(&sid.to_string()), probe, None, Duration::from_secs(30))
+        .await
+        .unwrap_or_else(|e| panic!("full_access 直执失败: {e:?}"));
+    assert!(
+        !out.stdout.contains("master-secret-value"),
+        "ADK_MASTER_KEY 值不得进入子进程可见面: {:?}",
+        out.stdout
+    );
+    assert!(
+        !out.stdout.contains("token-secret-value"),
+        "FAKE_API_TOKEN 值不得进入子进程可见面: {:?}",
+        out.stdout
+    );
+    // 继承面活性对照：控制变量必须在 child env 在场（探针有效性与继承面证明）
+    assert!(
+        out.stdout.contains("control-value-77e4"),
+        "继承面探针失效（控制变量缺席——观测面不成立）: {:?}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("DONE-MARKER"),
+        "执行完整性: {:?}",
+        out.stdout
+    );
+    // F-B 断言：敏感键值不得进入子进程可见面（红证据形态：剥离去位时 set 列举
+    // 出 ADK_MASTER_KEY=master-secret-value-9f86 全值行）
+    assert!(
+        !out.stdout.contains("master-secret-value"),
+        "ADK_MASTER_KEY 值不得进入子进程可见面: {:?}",
+        out.stdout
+    );
+    assert!(
+        !out.stdout.contains("token-secret-value"),
+        "FAKE_API_TOKEN 值不得进入子进程可见面: {:?}",
+        out.stdout
+    );
+}
