@@ -786,3 +786,136 @@ async fn global_aggregate_lists_across_member_teams() {
     .await;
     assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED, "聚合路径只读：POST 405");
 }
+
+// ---- item229 P3 硬删级联：行删后同批工作区清理 + workspace.purge 审计行 ----
+
+/// 收集型工作区清理实现（级联挂点被路由调用的证据面）：锁存收到的 pid。
+struct CapturingCleaner(std::sync::Mutex<Vec<Uuid>>);
+
+impl CapturingCleaner {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self(std::sync::Mutex::new(Vec::new())))
+    }
+
+    fn captured(&self) -> Vec<Uuid> {
+        self.0.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+impl http_api::state::ProjectWorkspaceCleaner for CapturingCleaner {
+    fn purge_project(
+        &self,
+        project_id: Uuid,
+    ) -> futures::future::BoxFuture<'static, util::AppResult<http_api::state::WorkspacePurgeOutcome>>
+    {
+        if let Ok(mut g) = self.0.lock() {
+            g.push(project_id);
+        }
+        Box::pin(async move {
+            Ok(http_api::state::WorkspacePurgeOutcome {
+                main_repo_removed: true,
+                worktree_layer_removed: true,
+                session_worktrees: 2,
+            })
+        })
+    }
+}
+
+/// DELETE 项目：级联挂点收到正确 pid、回体带 workspacePurge、审计行
+/// `workspace.purge` 落库（tenant/team/user/resource_id + detail 计数）——
+/// audit_mw 的 `projects.delete` API 行之外的第二条（级联结果明细）。
+#[tokio::test]
+async fn project_delete_triggers_workspace_cascade_and_audit_row() {
+    let mut org = http_api::test_support::minimal_org().await;
+    let cleaner = CapturingCleaner::new();
+    let recorder = http_api::test_support::CollectingRecorder::new();
+    org.state.inject_workspace_cleaner(cleaner.clone());
+    org.state.inject_audit(recorder.clone());
+    let app = http_api::build_router(org.state.clone());
+    let token = http_api::test_support::sign_access_token(org.admin_user);
+    let team = org.team;
+
+    let (st, body) = send(
+        &app,
+        Method::POST,
+        &format!("/api/teams/{team}/projects"),
+        Some(&token),
+        Some(serde_json::json!({ "name": "cascade-project" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "建项目：{body}");
+    let pid = data(&body)["id"].as_str().unwrap_or_default().to_string();
+
+    let (st, body) = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/teams/{team}/projects/{pid}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "删除 200：{body}");
+    assert_eq!(
+        data(&body)["movedSessions"].as_i64(),
+        Some(0),
+        "无绑定会话计数 0：{body}"
+    );
+    // 回体 additive 字段：级联结果（夹具 outcome true/true/2）
+    let purge = &data(&body)["workspacePurge"];
+    assert_eq!(
+        purge["mainRepo"],
+        serde_json::json!(true),
+        "回体主仓位：{body}"
+    );
+    assert_eq!(
+        purge["worktreeLayer"],
+        serde_json::json!(true),
+        "回体会话层位：{body}"
+    );
+    assert_eq!(
+        purge["sessions"],
+        serde_json::json!(2),
+        "回体会话计数：{body}"
+    );
+    // 挂点收到的 pid = 被删项目
+    let captured = cleaner.captured();
+    assert_eq!(
+        captured,
+        vec![pid.parse::<Uuid>().unwrap_or_else(|e| panic!("pid: {e}"))],
+        "级联挂点应恰好收到被删项目 id：{captured:?}"
+    );
+
+    // 审计行：workspace.purge（路由内联 await 落库）+ projects.delete（中间件）
+    let mut purge_row = None;
+    let mut delete_row = false;
+    for _ in 0..50 {
+        for row in recorder.snapshot() {
+            if row.operation == "workspace.purge" {
+                purge_row = Some(row.clone());
+            }
+            // 团队作用域路径的中间件行 operation = teams.delete（域=首段——既有口径）
+            if row.operation == "teams.delete" {
+                delete_row = true;
+            }
+        }
+        if purge_row.is_some() && delete_row {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let row = purge_row.unwrap_or_else(|| panic!("workspace.purge 审计行应落库"));
+    assert_eq!(row.tenant_id, Some(org.tenant), "审计行租户");
+    assert_eq!(row.team_id, Some(org.team), "审计行团队（E 件 ②）");
+    assert_eq!(row.user_id, Some(org.admin_user), "审计行用户");
+    assert_eq!(
+        row.resource_id.map(|u| u.to_string()),
+        Some(pid.clone()),
+        "审计行资源 id"
+    );
+    assert_eq!(row.resource_type, "project");
+    let detail = row.detail.unwrap_or_else(|| panic!("detail 应在场"));
+    assert_eq!(detail["mainRepoRemoved"], serde_json::json!(true));
+    assert_eq!(detail["worktreeLayerRemoved"], serde_json::json!(true));
+    assert_eq!(detail["sessionWorktrees"], serde_json::json!(2));
+    assert!(delete_row, "audit_mw 的 teams.delete 行应在（既有模式）");
+}

@@ -1104,6 +1104,10 @@ pub(crate) fn assemble_http_state(
         // 子代理域运行时（Task 5 装配直填；None = enabled=false 或降级）
         subagents,
         static_dir: ds.static_dir.clone(),
+        // 项目工作区清理挂点（item229 P3 硬删级联）：worktree glue 同实例适配——
+        // 项目硬删路由同批删除 {data}/projects/{pid} 主仓 + {data}/worktrees/{pid}
+        // 会话层（防误删三闸在 glue 实现内；None 仅测试夹具形态）
+        project_workspace_cleaner: Some(ds.workspace_glue.workspace_cleaner()),
         // 返工对照（WSL 集成测试发现 #6 embedded 误判）：listen 前缀匹配把环回异 IP
         // 多节点形态（127.0.0.11:8100 等）误判为桌面 embedded → 环回白名单只认
         // 127.0.0.1/localhost/[::1] 字面量 Host → 该节点全部 /api 落 403/3001，

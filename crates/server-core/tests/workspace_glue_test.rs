@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use sea_orm::ActiveModelTrait;
 use sea_orm::EntityTrait;
+use sea_orm::IntoActiveModel;
 use sea_orm::Set;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -1126,4 +1127,97 @@ async fn confined_env_face_virtualized() {
         out.stdout
     );
     hook(&fx.glue).release(&sid_str);
+}
+
+// ── item229 P3 ② 项目硬删级联（D-2：目录同批删；防误删 + 防缓存复活） ──────
+
+/// 硬删级联全流程：双层目录同批删除 + 兄弟项目零误伤 + 会话移挂后的缓存失效
+/// （防旧 pid 缓存命中走 ensure_main_repo 复活已删主仓）。
+#[tokio::test]
+async fn project_hard_delete_purges_managed_layers_no_sibling_damage() {
+    let fx = fixture().await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    // 兄弟项目 + 其会话/worktree（误删对照面）
+    let sibling = Uuid::now_v7();
+    seed_project(&fx, sibling, "sibling-purge").await;
+    let s2 = Uuid::now_v7();
+    seed_session(&fx, s2, sibling).await;
+    acquire(&fx.glue, &sid.to_string()).await;
+    acquire(&fx.glue, &s2.to_string()).await;
+    hook(&fx.glue).release(&sid.to_string());
+    hook(&fx.glue).release(&s2.to_string());
+
+    let pid_str = fx.project.to_string();
+    let main1 = fx.glue.project_dir(&pid_str);
+    let wt1 = fx.glue.worktree_dir(&pid_str, &sid.to_string());
+    assert!(
+        main1.exists() && wt1.join(".git").exists(),
+        "前置：双层目录在位"
+    );
+
+    let cleaner = fx.glue.workspace_cleaner();
+    let outcome = cleaner
+        .purge_project(fx.project)
+        .await
+        .unwrap_or_else(|e| panic!("purge 失败: {e:?}"));
+    assert!(outcome.main_repo_removed, "主仓层应报删");
+    assert!(outcome.worktree_layer_removed, "会话层应报删");
+    assert_eq!(outcome.session_worktrees, 1, "会话 worktree 计数");
+    assert!(!main1.exists(), "主仓层应消失");
+    assert!(!wt1.exists(), "会话 worktree 应消失");
+
+    // 兄弟项目零误伤
+    assert!(
+        fx.glue.project_dir(&sibling.to_string()).exists(),
+        "兄弟主仓必须幸存"
+    );
+    assert!(
+        fx.glue
+            .worktree_dir(&sibling.to_string(), &s2.to_string())
+            .join(".git")
+            .exists(),
+        "兄弟 worktree 必须幸存"
+    );
+
+    // 防缓存复活：会话移挂兄弟项目（模拟硬删事务内的移挂）后再 acquire——
+    // pid 缓存已被 purge 失效，重解析落兄弟项目建新 worktree；旧 pid 主仓
+    // 不得被 ensure_main_repo 复活
+    let sess = db_entities::sessions::Entity::find_by_id(sid)
+        .one(fx.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查会话失败: {e}"))
+        .unwrap_or_else(|| panic!("会话行应存在"));
+    let mut am = sess.into_active_model();
+    am.project_id = Set(sibling);
+    am.update(fx.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("移挂失败: {e}"));
+    acquire(&fx.glue, &sid.to_string()).await;
+    hook(&fx.glue).release(&sid.to_string());
+    assert!(
+        !main1.exists(),
+        "已删主仓不得因旧 pid 缓存命中被复活（proj_cache purge 失效闸）"
+    );
+    assert!(
+        fx.glue
+            .worktree_dir(&sibling.to_string(), &sid.to_string())
+            .join(".git")
+            .exists(),
+        "移挂会话应落兄弟项目新建 worktree"
+    );
+
+    // 幂等复清：再 purge 同 pid = 双 false no-op
+    let outcome2 = cleaner
+        .purge_project(fx.project)
+        .await
+        .unwrap_or_else(|e| panic!("复清失败: {e:?}"));
+    assert!(
+        !outcome2.main_repo_removed && !outcome2.worktree_layer_removed,
+        "缺席幂等 no-op: {outcome2:?}"
+    );
+    assert!(
+        fx.glue.project_dir(&sibling.to_string()).exists(),
+        "复清仍零误伤"
+    );
 }

@@ -624,6 +624,15 @@ pub struct WorkspaceSection {
     pub reports_max_mb: u64,
     /// 共享区 `reports/` 保留期（天；0 = 不按期清理）。
     pub reports_retention_days: u64,
+    /// worktree git 对象库（主仓 `.git` 目录）配额（MB；0 = 关——默认关，与
+    /// reports 配额同款「配额默认关」惯例）。
+    /// 口径（item229 P3③，轻量实现）：超配额 → **收历史早触发**（该 project 的
+    /// squash+分支收压+gc 在维护锁内提前执行——gc 已是收敛机制的尽头）+ 收历史
+    /// 后仍超 → `warn` 升级告警（运维信号：超额多为活跃会话分支近期轨迹体积，
+    /// 随空闲淘汰/收压自然回落；**不做拒绝写入**——git 写面是 finish 系统侧与
+    /// 经审批的模型操作，配额拒绝会把用户成果拒在共享区外，告警+触发是正确语义）。
+    /// 配额开时维护 tick 加密到 min(收历史周期, 1h) 巡检密度。
+    pub worktree_git_quota_mb: u64,
 }
 
 impl Default for WorkspaceSection {
@@ -635,6 +644,7 @@ impl Default for WorkspaceSection {
             worktree_harvest_interval_hours: 24,
             reports_max_mb: 0,
             reports_retention_days: 0,
+            worktree_git_quota_mb: 0,
         }
     }
 }
@@ -671,6 +681,12 @@ impl WorkspaceSection {
     /// 不走 clamped（0 语义不同），只防 u64 溢出换算。
     pub fn reports_max_bytes(&self) -> u64 {
         self.reports_max_mb.saturating_mul(1024 * 1024)
+    }
+
+    /// git 对象库配额（字节；0=关）——同 reports_max_bytes 换算口径（纯上限，
+    /// 0 是合法「关」，不走 clamped）。
+    pub fn worktree_git_quota_bytes(&self) -> u64 {
+        self.worktree_git_quota_mb.saturating_mul(1024 * 1024)
     }
 
     pub fn reports_retention_secs(&self) -> u64 {
@@ -1037,6 +1053,8 @@ mod workspace_section_tests {
         // D9：reports 配额 v1 默认关
         assert_eq!(d.reports_max_bytes(), 0);
         assert_eq!(d.reports_retention_secs(), 0);
+        // P3③：git 对象库配额默认关
+        assert_eq!(d.worktree_git_quota_bytes(), 0);
 
         let mut c = d.clone();
         c.worktree_idle_evict_hours = 0;
@@ -1058,9 +1076,11 @@ mod workspace_section_tests {
         v.worktree_large_file_mb = 10;
         v.reports_max_mb = 512;
         v.reports_retention_days = 3;
+        v.worktree_git_quota_mb = 2048;
         assert_eq!(v.worktree_idle_evict_secs(), 6 * 3600);
         assert_eq!(v.worktree_large_file_bytes(), 10 * 1024 * 1024);
         assert_eq!(v.reports_max_bytes(), 512 * 1024 * 1024);
         assert_eq!(v.reports_retention_secs(), 3 * 86400);
+        assert_eq!(v.worktree_git_quota_bytes(), 2048 * 1024 * 1024);
     }
 }

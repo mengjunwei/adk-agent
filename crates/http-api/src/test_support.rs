@@ -74,6 +74,7 @@ fn clone_inner_for_node(
         embedded: base.embedded,
         allowed_origins: base.allowed_origins.clone(),
         native_kernel: None,
+        project_workspace_cleaner: base.project_workspace_cleaner.clone(),
     }
 }
 
@@ -336,6 +337,9 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
         static_dir: None,
         embedded: false,
         allowed_origins: Vec::new(),
+        // 项目工作区清理挂点（item229 P3 硬删级联）：夹具恒 None（级联跳过；
+        // 级联用例经 inject_workspace_cleaner 注入收集型实现）
+        project_workspace_cleaner: None,
     };
     // 审计记录挂 no-op（测试不落审计行；真实实现由 server-core 装配直填，ledger ⑤）
     inner.audit = Some(Arc::new(crate::audit::NoopRecorder));
@@ -393,6 +397,22 @@ impl crate::state::AppState {
         );
         if let Some(inner) = exclusive {
             inner.audit = Some(recorder);
+        }
+    }
+
+    /// 注入项目工作区清理实现（item229 P3 硬删级联用例）：须在 build_router 前
+    /// （同 Arc::get_mut 时序约束；生产由 server-core 装配直填 WorkspaceGlue）。
+    pub fn inject_workspace_cleaner(
+        &mut self,
+        cleaner: Arc<dyn crate::state::ProjectWorkspaceCleaner>,
+    ) {
+        let exclusive = Arc::get_mut(&mut self.inner);
+        debug_assert!(
+            exclusive.is_some(),
+            "inject_workspace_cleaner 需在 AppState 共享（clone/构建 router）前调用"
+        );
+        if let Some(inner) = exclusive {
+            inner.project_workspace_cleaner = Some(cleaner);
         }
     }
 
