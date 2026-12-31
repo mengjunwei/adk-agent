@@ -929,7 +929,7 @@ mod unix_exec {
     use tools::builtin::ShellOutput;
     use util::{AppError, AppResult};
 
-    use super::{ResolvedRoots, build_fs_policy, minimal_env};
+    use super::{ResolvedRoots, build_fs_policy, minimal_env, temp_env_overrides};
 
     /// shell 单引号转义：cd 前缀是本层拼接的受控值，cwd 已经 canonicalize 但仍可能
     /// 含单引号字符——单引号内的闭合序列 `'` 转义为 `'\''`，阻断经 cwd 注入第二段命令。
