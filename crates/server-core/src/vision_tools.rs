@@ -503,8 +503,8 @@ pub(crate) fn vision_describe_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
 }
 
 /// 编辑产物尾段：Edited.source（编辑后像素）→ PNG → 附件重入库 → 结果 JSON
-/// （fileId 供前端产物卡/后续视觉工具链式处理；归属=工具上下文三元组——
-/// owner 可经 /api/files/{fileId} 属主读取）。
+/// （fileId 供前端产物卡（浏览器经 /api/files/{fileId} 属主读取）与后续视觉工具
+/// 链式处理；沙盒内无用户凭证，note 明示勿请求 /api/files、勿重画产物图）。
 async fn store_edited(
     deps: &VisionToolDeps,
     ctx: &Arc<dyn ToolContext>,
@@ -551,7 +551,7 @@ async fn store_edited(
         "mime": ack.mime,
         "size": ack.size,
         "digest": format!("sha256:{digest_hex}"),
-        "note": "编辑产物已入库为新附件，可经 /api/files/{fileId} 读取或继续视觉工具处理",
+        "note": "编辑产物已入库并已在界面以产物卡自动展示给用户；沙盒内没有用户登录凭证，不要请求 /api/files（必为 401），也不要重画或按坐标重建产物图；可继续用返回的 fileId 或 digest 调用视觉工具链式处理",
     }))
 }
 
@@ -665,7 +665,11 @@ pub(crate) fn vision_crop_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
              UUID from the \"[附件 file …]\" marker, or the `sha256:` digest an \
              earlier vision tool returned; omitted = the session's \
              most recent image), bbox {x0,y0,x1,y1} (source pixels). Returns \
-             the new attachment's fileId and digest. \
+             the new attachment's fileId and digest. The result is shown to \
+             the user as an artifact card automatically — do not redraw or \
+             reconstruct the output image and do not fetch it via \
+             /api/files (the sandbox has no user credentials); chain on the \
+             returned fileId/digest for further edits. \
              Example: {\"fileId\": \"01921b2a-…\", \"bbox\": \
              {\"x0\": 0, \"y0\": 0, \"x1\": 200, \"y1\": 120}}.",
             move |ctx: Arc<dyn ToolContext>, args: Value| {
@@ -703,7 +707,11 @@ pub(crate) fn vision_redact_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
              from the \"[附件 file …]\" marker, or the `sha256:` digest an \
              earlier vision tool returned; omitted = the session's most \
              recent image), regions: array of {x0,y0,x1,y1} boxes in source \
-             pixels. Returns the new attachment's fileId and digest. \
+             pixels. Returns the new attachment's fileId and digest. The \
+             result is shown to the user as an artifact card automatically — \
+             do not redraw or reconstruct the output image and do not fetch \
+             it via /api/files (the sandbox has no user credentials); chain \
+             on the returned fileId/digest for further edits. \
              Example: {\"fileId\": \"01921b2a-…\", \"regions\": \
              [{\"x0\": 10, \"y0\": 10, \"x1\": 90, \"y1\": 40}]}.",
             move |ctx: Arc<dyn ToolContext>, args: Value| {
@@ -735,7 +743,11 @@ pub(crate) fn vision_annotate_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
              the \"[附件 file …]\" marker, or the `sha256:` digest an earlier \
              vision tool returned; omitted = the session's most recent \
              image), regions: array of {x0,y0,x1,y1} boxes in source \
-             pixels. Returns the new attachment's fileId and digest. \
+             pixels. Returns the new attachment's fileId and digest. The \
+             result is shown to the user as an artifact card automatically — \
+             do not redraw or reconstruct the output image and do not fetch \
+             it via /api/files (the sandbox has no user credentials); chain \
+             on the returned fileId/digest for further edits. \
              Example: {\"regions\": [{\"x0\": 10, \"y0\": 10, \
              \"x1\": 90, \"y1\": 40}]}.",
             move |ctx: Arc<dyn ToolContext>, args: Value| {
@@ -998,6 +1010,7 @@ mod tests {
         vision_edit_tools_accept_file_id_with_nested_args().await;
         vision_edit_tools_coerce_stringified_args().await;
         vision_edit_tool_defaults_when_file_id_omitted().await;
+        vision_edit_tools_descriptions_forbid_redraw_and_files_probe().await;
         vision_tools_declare_parameter_schemas().await;
     }
 
@@ -1076,6 +1089,54 @@ mod tests {
             .into_dimensions()
             .unwrap_or_else(|e| panic!("dims: {e}"));
         assert_eq!((w, h), (4, 6), "裁剪维度：{w}×{h}");
+        // B-0：note 校正（item 282）——明示产物卡已展示、勿请求 /api/files（沙盒无
+        // 凭证恒 401）、勿重画/按坐标重建产物图。
+        let note = out["note"].as_str().unwrap_or_default();
+        assert!(
+            note.contains("产物卡"),
+            "note 应明示产物已自动展示为产物卡: {note}"
+        );
+        assert!(
+            !note.contains("可经 /api/files"),
+            "note 不得诱导经 /api/files 读取: {note}"
+        );
+        assert!(
+            note.contains("不要请求 /api/files") && note.contains("401"),
+            "note 应明示沙盒无凭证、勿请求 /api/files: {note}"
+        );
+        assert!(
+            note.contains("不要重画") && note.contains("重建"),
+            "note 应明示勿重画/按坐标重建产物图: {note}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B-0：vision 三编辑工具 description 同步校正——明示结果自动以产物卡展示、
+    /// 禁止重画/重建、禁止请求 /api/files（防模型走 401→重画循环）。
+    async fn vision_edit_tools_descriptions_forbid_redraw_and_files_probe() {
+        let (deps, .., dir) = fixture().await;
+        for tool in [
+            vision_crop_tool(Arc::clone(&deps)),
+            vision_redact_tool(Arc::clone(&deps)),
+            vision_annotate_tool(Arc::clone(&deps)),
+        ] {
+            let desc = tool.description();
+            assert!(
+                desc.contains("artifact card"),
+                "{} 描述应明示产物卡自动展示: {desc}",
+                tool.name()
+            );
+            assert!(
+                desc.contains("do not redraw"),
+                "{} 描述应禁止重画产物图: {desc}",
+                tool.name()
+            );
+            assert!(
+                desc.contains("/api/files"),
+                "{} 描述应明示勿请求 /api/files: {desc}",
+                tool.name()
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
