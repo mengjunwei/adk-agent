@@ -1361,6 +1361,34 @@ impl NativeExecutor {
                 ));
             }
         };
+        // DF-4（QA P2-D R2）：attempt 起始直接消费 claim 记录上的 `cancel_requested`
+        // （DB 已落库的取消请求）。接管 attempt 的进程内取消令牌全新起步，泵流每
+        // ~150ms 才回读一次 DB——预落库取消在快速恢复 run（流 <150ms）必然漏检、
+        // 跑完落 Completed 并上传检查点（取消被反转为正常完成）。此处先于一切
+        // 副作用（会话准备/亲和回队/工作区租约/物化/恢复重放/模型调用）即走取消
+        // 收口：唯一 RunInterrupted 终态经 outbox → on_finish 落库/发帧，与泵流
+        // 取消分支同形；本轮未执行即无产出——不做 finish/检查点上传（零物化、
+        // 零检查点、零模型调用）。
+        if record.cancel_requested {
+            tracing::info!(
+                session_id = %session_id,
+                durable_run_id = %record.run_id,
+                attempt = record.attempt,
+                "attempt 起始即见 cancel_requested（接管/预落库取消），直接取消收口不执行"
+            );
+            self.queue_terminal_for_run(
+                &record.run_id,
+                epoch,
+                EventKind::RUN_INTERRUPTED,
+                &input.run_id,
+                wire::SseEvent::RunInterrupted {
+                    run_id: input.run_id.clone(),
+                    reason: "用户取消".to_string(),
+                },
+                Some("用户取消".to_string()),
+            );
+            return Ok(directive_value(json!({ "kind": "cancelled" })));
+        }
         let Some(track) = self.slice_runs.track_for(&record.run_id, epoch) else {
             return Ok(Self::fail_directive(
                 "attempt 租约跟踪缺失（fail-closed）".into(),
