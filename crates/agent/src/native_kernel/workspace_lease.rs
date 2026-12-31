@@ -78,6 +78,18 @@ pub(crate) struct WorkspaceLeaseGuard {
 }
 
 impl WorkspaceLeaseGuard {
+    /// 当前在握租约的 fencing 世代（P2-C1 终态检查点上传的围栏锚入参——指针
+    /// CAS 只进不退的比较键，workspace_hook.rs `upload_checkpoint` 契约）。
+    /// `None` = 租约已被清（释放竞态/心跳臂收敛）——调用方按 lost 同径收口。
+    pub fn lease_epoch(&self) -> Option<u64> {
+        self.slot
+            .lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|l| l.epoch)
+    }
+
     /// LeaseLost 判定（executor 主循环节拍消费）：slot 标记置位或租约已过期。
     /// 锚定本 guard 的 slot Arc——map 中 slot 被替换（本节点重取/并发首发）不影
     /// 响本 guard 对**自己那份租约**的 lost 判定（旧 slot 心跳被停、租约按 TTL

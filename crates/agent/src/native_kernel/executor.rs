@@ -1281,6 +1281,36 @@ impl NativeExecutor {
         }
     }
 
+    /// P2-C1 终态检查点上传（设计 §2.3⑦，冲突矩阵集成点 1/2/3——终态序：finish
+    /// 七步之后、终态事件写入之前）。zombie 最后一闸：工作区租约已 lost（被接管
+    /// 节点抢占）绝不发起上传——指针 CAS 也会拒（旧世代落后），省一次上传与
+    /// 废弃对象。返回 `Err(msg)` = 上传失败（调用方分路径：成功路径按 retryable
+    /// 重排；取消/终态失败路径降级 warn 不阻断——RPO 退化上一轮检查点）。无租约
+    /// 形态（solo/测试整域跳过）与实现方 no-op 直通 `Ok(())`。
+    async fn upload_terminal_checkpoint(
+        workspace: &std::sync::Arc<dyn crate::workspace_hook::RunWorkspace>,
+        lease_guard: Option<&workspace_lease::WorkspaceLeaseGuard>,
+        ws_sid: &str,
+        run_id: &str,
+    ) -> Result<(), String> {
+        let Some(guard) = lease_guard else {
+            return Ok(());
+        };
+        if guard.lost() {
+            tracing::warn!(
+                session_id = %ws_sid,
+                durable_run_id = %run_id,
+                "工作区租约已 lost（被接管），跳过终态检查点上传（RPO 退化上一轮检查点）"
+            );
+            return Ok(());
+        }
+        let lease_epoch = guard.lease_epoch().unwrap_or(0);
+        workspace
+            .upload_checkpoint(ws_sid, run_id, lease_epoch)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     async fn run_attempt(
         &self,
         record: &RunRecord,
@@ -1655,18 +1685,40 @@ impl NativeExecutor {
         // 根解析可达）；拒绝（同会话在飞且未全取消）=「上一轮尚未结束」不可重试
         // 收口。此前的装配失败退出（abort 面）不触 worktree——「run 未实际执行」
         // 不建副本（设计 §2.4 范围分界）。守卫承担退出释放（Drop——全路径覆盖）。
+        // P2-C2 接管物化挂在本调用体内（glue acquire 锁内，设计 §2.4③/冲突矩阵
+        // 集成点 4——非 on_claim hook 无失败上报语义）：物化失败（对象存储/git
+        // 瞬态错）= retryable 重排（下一 attempt 重试物化，设计 §2.4③ 口径）；
+        // 拒并（Conflict）/会话缺失（NotFound）/键非法（Invalid）维持不可重试
+        // 收口（既有语义——重试不改变判死结果）。
         let ws_sid = record.session_id.clone().unwrap_or_else(|| sid_str.clone());
         let _ws_guard = match self.deps.workspace.as_ref() {
             Some(ws) => {
                 if let Err(e) = ws.acquire(&ws_sid, cancel.clone()).await {
                     let msg = e.to_string();
-                    self.queue_early_error(
-                        &record.run_id,
-                        epoch,
-                        &input,
-                        &util::AppError::Conflict(msg.clone()),
+                    let retryable = matches!(
+                        &e,
+                        util::AppError::Database(_)
+                            | util::AppError::ObjectStore(_)
+                            | util::AppError::Internal(_)
                     );
-                    return Ok(Self::fail_directive(msg, false, None));
+                    let exhausted = record.attempt >= record.max_attempts;
+                    if !retryable || exhausted {
+                        self.queue_early_error(
+                            &record.run_id,
+                            epoch,
+                            &input,
+                            &util::AppError::Conflict(msg.clone()),
+                        );
+                    }
+                    let backoff = retryable.then(|| {
+                        adk_core::run_store::RetryBackoff::new(
+                            self.config.retry_initial,
+                            Duration::from_secs(600),
+                        )
+                        .delay(record.attempt, None)
+                        .as_millis() as u64
+                    });
+                    return Ok(Self::fail_directive(msg, retryable, backoff));
                 }
                 Some(WorkspaceReleaseGuard {
                     ws: ws.clone(),
@@ -1919,6 +1971,23 @@ impl NativeExecutor {
             // ——设计 §2.4 范围分界），先于终态事件写入
             if let Some(ws) = self.deps.workspace.as_ref() {
                 ws.finish(&ws_sid, &record.run_id).await;
+                // P2-C1 终态检查点（终态序：finish 后、终态事件写入前）。取消路径
+                // 失败降级 warn 不阻断——绝不重排已取消的 run（RPO 退化上一轮）。
+                if let Err(e) = Self::upload_terminal_checkpoint(
+                    ws,
+                    ws_lease_guard.as_ref(),
+                    &ws_sid,
+                    &record.run_id,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        durable_run_id = %record.run_id,
+                        error = %e,
+                        "取消路径终态检查点上传失败（降级 warn，RPO 退化上一轮）"
+                    );
+                }
             }
             self.queue_terminal_for_run(
                 &record.run_id,
@@ -1963,6 +2032,23 @@ impl NativeExecutor {
                 // 下次 attempt 复用接着干）
                 if let Some(ws) = self.deps.workspace.as_ref() {
                     ws.finish(&ws_sid, &record.run_id).await;
+                    // P2-C1 终态检查点（终态序同款）。终态失败路径失败降级 warn
+                    // 不阻断——不遮蔽既有终态错（RPO 退化上一轮）。
+                    if let Err(e) = Self::upload_terminal_checkpoint(
+                        ws,
+                        ws_lease_guard.as_ref(),
+                        &ws_sid,
+                        &record.run_id,
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            durable_run_id = %record.run_id,
+                            error = %e,
+                            "终态失败路径检查点上传失败（降级 warn，RPO 退化上一轮）"
+                        );
+                    }
                 }
                 self.queue_terminal_for_run(
                     &record.run_id,
@@ -1992,6 +2078,22 @@ impl NativeExecutor {
             // item229 P1：上游中断按停止语义完整收尾（同用户取消），先于终态写入
             if let Some(ws) = self.deps.workspace.as_ref() {
                 ws.finish(&ws_sid, &record.run_id).await;
+                // P2-C1 终态检查点（终态序同款）。中断路径失败降级 warn 不阻断。
+                if let Err(e) = Self::upload_terminal_checkpoint(
+                    ws,
+                    ws_lease_guard.as_ref(),
+                    &ws_sid,
+                    &record.run_id,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        durable_run_id = %record.run_id,
+                        error = %e,
+                        "中断路径终态检查点上传失败（降级 warn，RPO 退化上一轮）"
+                    );
+                }
             }
             self.queue_terminal_for_run(
                 &record.run_id,
@@ -2012,6 +2114,29 @@ impl NativeExecutor {
         // 捕获回写后的共享区（终态序规格，conflict-matrix 集成点 3）
         if let Some(ws) = self.deps.workspace.as_ref() {
             ws.finish(&ws_sid, &record.run_id).await;
+            // P2-C1 终态检查点（设计 §2.3⑦）：finish 后、终态事件写入前。成功
+            // 路径上传失败 = retryable 重排（上传重试由下一 attempt 承担——重跑
+            // 走 attempt_resume 幂等判据，worktree 复用现场不丢）；指针未写=
+            // 安全方向（冲突矩阵 D-1 时序③：attempt 重排与指针无矛盾）。
+            if let Err(e) = Self::upload_terminal_checkpoint(
+                ws,
+                ws_lease_guard.as_ref(),
+                &ws_sid,
+                &record.run_id,
+            )
+            .await
+            {
+                let backoff = adk_core::run_store::RetryBackoff::new(
+                    self.config.retry_initial,
+                    Duration::from_secs(600),
+                )
+                .delay(record.attempt, None);
+                return Ok(Self::fail_directive(
+                    format!("终态检查点上传失败：{e}"),
+                    true,
+                    Some(backoff.as_millis() as u64),
+                ));
+            }
         }
         self.queue_terminal_for_run(
             &record.run_id,
