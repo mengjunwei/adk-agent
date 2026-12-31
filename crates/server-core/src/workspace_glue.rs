@@ -1394,13 +1394,22 @@ impl tools::SessionRootResolver for WorkspaceGlue {
         // 授权面收窄（item229 D1 修复）：受限令牌 ACL grant 每 exec 写继承 ACE 且
         // 传播代价 ∝ 子树规模（SetNamedSecurityInfoW 无 identical-skip，实测大树
         // 30s+ / exec）——只读授权只下放到**消费子树**：主仓 `.git`（worktree git
-        // 读对象仓/refs 的唯一需要）与 legacy `.tool-results`（旧回执补读通道）；
+        // 读对象仓/refs 的唯一需要）、legacy `.tool-results`（旧回执补读通道）与
+        // legacy `.sbx-bin`（Linux 沙箱运行期必需消费子树，DF-3：bwrap 内
+        // `ProcessBackend` 以 `sh -c` 启动，execvp("sh") 按子进程 PATH 命中
+        // legacy_root/.sbx-bin 的静态 busybox applet；/usr/bin 不在沙箱挂载面
+        // ——D1 窄化漏此子树即 Linux 集群全部 shell `bwrap: execvp sh:
+        // No such file or directory`；小目录，DACL 传播代价可忽略）；
         // cwd 校验面仍是整仓集合（resolve_in_roots 可 cd 进主仓/legacy——子树外
         // 文件读=受限令牌 access denied 快速失败，非楔死）。
-        let read_grants = [main.join(".git"), self.legacy_root.join(".tool-results")]
-            .into_iter()
-            .filter(|p| p.exists())
-            .collect::<Vec<_>>();
+        let read_grants = [
+            main.join(".git"),
+            self.legacy_root.join(".tool-results"),
+            self.legacy_root.join(".sbx-bin"),
+        ]
+        .into_iter()
+        .filter(|p| p.exists())
+        .collect::<Vec<_>>();
         // 出口改写锚表（item229 P2 + QA item 254 F-A 全域补齐）：
         // - worktree→/workspace（会话执行区）
         // - 主仓→/workspace/.git（F-A：git rev-parse --absolute-git-dir/worktree

@@ -802,6 +802,70 @@ async fn read_grant_surface_is_narrowed_to_consumer_subtrees() {
     hook(&fx.glue).release(&sid_str);
 }
 
+/// DF-3 回归锁：Linux 沙箱 shell 运行期必需消费子树 `legacy/.sbx-bin` 必须进只读
+/// 授权面——bwrap 内 `ProcessBackend` 以 `sh -c` 启动，execvp("sh") 按子进程 PATH
+/// 命中 legacy_root/.sbx-bin 的静态 busybox applet（/usr/bin 不在沙箱挂载面）；
+/// D1 窄化漏此子树 = Linux 集群全部 shell `bwrap: execvp sh: No such file or
+/// directory`。存在时入面（且授权面不回退为 legacy 整仓）；缺席时不伪造条目。
+#[tokio::test]
+async fn read_grant_surface_includes_sbx_bin_consumer_subtree() {
+    let fx = fixture().await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    let sid_str = sid.to_string();
+    acquire(&fx.glue, &sid_str).await;
+
+    let exec = approval::sandbox::SandboxShellExecutor::with_workspace_root(
+        fx.glue.legacy_root().to_path_buf(),
+    )
+    .with_root_resolver(resolver(&fx.glue));
+    let has_layer = |roots: &[PathBuf], layer: &str| {
+        roots
+            .iter()
+            .any(|p| p.components().any(|c| c.as_os_str() == layer))
+    };
+    let legacy_canon = fx
+        .glue
+        .legacy_root()
+        .canonicalize()
+        .unwrap_or_else(|e| panic!("canonicalize legacy_root: {e}"));
+
+    // 缺席（Windows 节点/无 .sbx-bin 宿主）：存在性过滤，不伪造授权条目
+    let roots = exec
+        .resolved_roots_for(Some(&sid_str))
+        .unwrap_or_else(|e| panic!("resolved_roots_for: {e}"));
+    assert!(
+        !has_layer(&roots.read_grants, ".sbx-bin"),
+        ".sbx-bin 缺席时不得伪造授权条目: {:?}",
+        roots.read_grants
+    );
+
+    // 在场（Linux 节点部署形态）：进只读授权面
+    let sbx_bin = fx.glue.legacy_root().join(".sbx-bin");
+    std::fs::create_dir_all(&sbx_bin).unwrap_or_else(|e| panic!("mkdir .sbx-bin: {e}"));
+    let roots = exec
+        .resolved_roots_for(Some(&sid_str))
+        .unwrap_or_else(|e| panic!("resolved_roots_for: {e}"));
+    assert!(
+        has_layer(&roots.read_grants, ".sbx-bin"),
+        "DF-3 回归：read_grants 必须含 legacy .sbx-bin（Linux bwrap execvp sh 消费子树）: {:?}",
+        roots.read_grants
+    );
+    let sbx_bin_canon = legacy_canon.join(".sbx-bin");
+    assert!(
+        roots.read_grants.contains(&sbx_bin_canon),
+        "授权条目必须是 legacy_root/.sbx-bin 本目录: {:?}",
+        roots.read_grants
+    );
+    // 授权面仍不得回退为 legacy 整仓（D1 窄化不倒退）
+    assert!(
+        !roots.read_grants.contains(&legacy_canon),
+        "授权面不得回退为 legacy 整仓: {:?}",
+        roots.read_grants
+    );
+    hook(&fx.glue).release(&sid_str);
+}
+
 /// timeout_sec 语义尊重锁（D2 锁）：调用方小预算超时必须按预算收口——慢命令
 /// （ping 30s）+ 3s 预算 → timed_out 且总耗时 < 15s（修复前 grant 面在超时
 /// 信封外楔死 65s，预算形同虚设）。
