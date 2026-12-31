@@ -228,10 +228,11 @@ async fn projects_migration_down_up_roundtrip() {
     // 回滚四步（RBAC 派生后共 14 个迁移）：m16（rbac_derived，重建 tenant_members）
     // → m15（fk_drop，no-op down）→ m14_000002（provider_binding 摘列）→
     // m14_000001（projects，down 撤 projects 表）
-    // 迁移链 22 层后：down(12)=回滚 workspace_checkpoints(22)+project_workspace(21)
-    // +plugin_archive_link(20)+team_attribution(19)+hard_delete(18)+tenant_mgmt(17)
-    // +plugins(16)+display(15)+rbac(14)+fk_drop(13)+provider_binding(12)+projects(11)
-    Migrator::down(db.conn(), Some(12))
+    // 迁移链 23 层后：down(13)=回滚 board_target_text(23)+workspace_checkpoints(22)
+    // +project_workspace(21)+plugin_archive_link(20)+team_attribution(19)+hard_delete(18)
+    // +tenant_mgmt(17)+plugins(16)+display(15)+rbac(14)+fk_drop(13)+provider_binding(12)
+    // +projects(11)
+    Migrator::down(db.conn(), Some(13))
         .await
         .unwrap_or_else(|e| panic!("projects 迁移失败: {e:?}"));
     let projects_left = probe_count(
