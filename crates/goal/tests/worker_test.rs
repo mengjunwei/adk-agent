@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use adk_agent::LlmAgentBuilder;
 use adk_core::{
-    ActionLedger, ApprovalStore, Content, DurableRunStore, Enqueued, InMemoryActionLedger, Llm,
-    LlmResponse, NewRun, Part, PolicyDecision, RunCheckpointRef, RunState, Tool, ToolContext,
-    ToolPolicy, ToolPolicyRequest,
+    ActionLedger, ApprovalStore, Content, DurableRunStore, Enqueued, FinishReason,
+    InMemoryActionLedger, Llm, LlmResponse, NewRun, Part, PolicyDecision, RunCheckpointRef,
+    RunState, Tool, ToolContext, ToolPolicy, ToolPolicyRequest,
 };
 use adk_model::{ScriptedLlm, ScriptedResponse};
 use adk_runner::Runner;
@@ -470,6 +470,74 @@ async fn worker_runs_enqueued_run_to_completion() {
     let finished = rig.sink.snapshot_finished();
     match finished.first() {
         Some((rid, RunEnd::Completed(_))) if rid == &run_id => {}
+        other => panic!("on_finished 应记录 Completed，实际 {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 测试 1b（O-S1 转修）：SSE 流式增量帧 + 终态全量帧不得双计终答文本
+// ---------------------------------------------------------------------------
+
+/// O-S1（QA P2-D 补测观察，item 299）：框架 SSE 流契约下同一次模型调用先吐
+/// `partial=true` 增量帧（delta 求和 = 全文），再吐 `partial=false` 终态帧
+/// （content = accumulated_content 全文快照）；worker `collect_event` 曾对
+/// 逐帧 `Part::Text` 无条件累加 → `result.text` 双份（QA 实证
+/// 「集群稳态响应OK。集群稳态响应OK。」）。本用例按生产 openai_compatible
+/// 同形复现：两片 partial 增量 + 终态 turn_complete 空内容帧（框架以累积
+/// 全文覆写终态事件 content）。
+#[tokio::test]
+async fn streamed_partial_chunks_yield_single_final_text() {
+    let mut first = LlmResponse::new(Content::new("model").with_text("集群稳态"));
+    first.partial = true;
+    first.turn_complete = false;
+    first.finish_reason = None;
+    let mut second = LlmResponse::new(Content::new("model").with_text("响应OK。"));
+    second.partial = true;
+    second.turn_complete = false;
+    second.finish_reason = None;
+    let terminal = LlmResponse {
+        turn_complete: true,
+        finish_reason: Some(FinishReason::Stop),
+        ..Default::default()
+    };
+    let rig = Rig::new([ScriptedResponse::stream([first, second, terminal])]).await;
+    let session = format!("sess-{}", Uuid::now_v7().simple());
+    ensure_session(&rig, &session).await;
+    let run_id = enqueue_run(&rig, &session, "双计回归").await;
+
+    let worker = make_worker(&rig, fast_cfg("worker-stream"));
+    match worker
+        .claim_once(&tokio_util::sync::CancellationToken::new())
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => panic!("队列非空应 claim 到 run"),
+        Err(e) => panic!("claim_once 失败：{e}"),
+    }
+
+    let record = match rig.store.get(&run_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => panic!("run {run_id} 应存在"),
+        Err(e) => panic!("store.get 失败：{} {}", e.code, e.message),
+    };
+    let record = assert_state(Some(record), &run_id, RunState::Completed);
+    let text = record
+        .result
+        .as_ref()
+        .and_then(|v| v.get("text"))
+        .and_then(Value::as_str);
+    if text != Some("集群稳态响应OK。") {
+        panic!("终答应恰一份（partial 增量与终态全量不得叠加），实际 {text:?}");
+    }
+    // sink 回执同源口径（on_finished Completed 的 result 不得双计）
+    let finished = rig.sink.snapshot_finished();
+    match finished.first() {
+        Some((rid, RunEnd::Completed(result))) if rid == &run_id => {
+            let sink_text = result.get("text").and_then(Value::as_str);
+            if sink_text != Some("集群稳态响应OK。") {
+                panic!("on_finished 终答应恰一份，实际 {sink_text:?}");
+            }
+        }
         other => panic!("on_finished 应记录 Completed，实际 {other:?}"),
     }
 }

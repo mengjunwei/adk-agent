@@ -882,7 +882,7 @@ impl GoalWorker {
         // 推送 + 审批域等待表）。runner 自身仍按会话历史语义持久化 user/model
         // 事件到 session_events——transcript 回放两种形态下都完整。
         let mut pending_confirmation: Option<ToolConfirmationRequest> = None;
-        let mut final_text = String::new();
+        let mut final_text = FinalTextAccumulator::default();
         let mut made_progress = false;
         let mut usage_total: i64 = 0;
         let mut stream_error: Option<String> = None;
@@ -1061,7 +1061,7 @@ impl GoalWorker {
             .get("verify")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let result = json!({ "text": final_text, "verify": is_verify_round });
+        let result = json!({ "text": final_text.finish(), "verify": is_verify_round });
         self.store
             .finish(&run_id, epoch, RunOutcome::Completed(result.clone()))
             .await
@@ -1103,10 +1103,53 @@ impl GoalWorker {
     }
 }
 
+/// 终答文本累积器（O-S1 修复）：按框架 SSE 流契约 `(invocation_id, event.id)`
+/// 归并同一模型调用的文本——同一次调用先吐 `partial=true` 增量帧（delta 求和
+/// = 全文），再吐 `partial=false` 终态帧（content 为该调用 `accumulated_content`
+/// 全文快照；工具调用轮还可能连吐多个非 partial 快照帧，见 adk-agent
+/// `llm_agent.rs` 5430-5438 与 adk-runner `runner.rs:1924-1940`）。逐帧无差别
+/// 累加会把增量总和与终态全量叠加成双份（QA 实证
+/// 「集群稳态响应OK。集群稳态响应OK。」）；本结构按调用首次出现顺序建条目：
+/// partial 帧累入、非 partial 帧全量替换（终态快照权威），收尾按序拼接——与
+/// 框架 `EventTextDeltas`（adk-core `event_stream.rs`）同口径。
+#[derive(Default)]
+struct FinalTextAccumulator {
+    /// 按模型调用首次出现顺序排列的 `((invocation_id, event.id), 文本)`。
+    calls: Vec<((String, String), String)>,
+}
+
+impl FinalTextAccumulator {
+    /// 记录一帧事件贡献的文本（已剔除停靠占位句）：partial 帧累入当前调用
+    /// 缓冲；非 partial 帧以快照全文替换该调用缓冲（不叠加）。
+    fn observe(&mut self, event: &adk_core::Event, text: &str) {
+        let key = (event.invocation_id.clone(), event.id.clone());
+        if let Some((_, current)) = self
+            .calls
+            .iter_mut()
+            .find(|(known, _)| known.0 == key.0 && known.1 == key.1)
+        {
+            if event.llm_response.partial {
+                current.push_str(text);
+            } else {
+                current.clear();
+                current.push_str(text);
+            }
+        } else {
+            self.calls.push((key, text.to_string()));
+        }
+    }
+
+    /// 收尾拼接：各模型调用按首次出现顺序单份拼接（不插分隔符，与既有
+    /// 多轮 `push_str` 口径一致）。
+    fn finish(self) -> String {
+        self.calls.into_iter().map(|(_, text)| text).collect()
+    }
+}
+
 /// 从事件中收集：审批确认请求（hold 唯一信号）、最终文本与进展判定。
 fn collect_event(
     event: &adk_core::Event,
-    final_text: &mut String,
+    final_text: &mut FinalTextAccumulator,
     pending: &mut Option<ToolConfirmationRequest>,
     made_progress: &mut bool,
 ) {
@@ -1114,22 +1157,154 @@ fn collect_event(
     if let Some(request) = event.actions.tool_confirmation.clone() {
         *pending = Some(request);
     }
-    if let Some(content) = &event.llm_response.content {
-        for part in &content.parts {
-            match part {
-                // confirmation_event 也带提示文本，跳过不计进展与最终文本。
-                Part::Text { text } => {
-                    if !text.starts_with("Tool confirmation required") {
-                        final_text.push_str(text);
-                        *made_progress = true;
-                    }
-                }
-                // 工具调用/响应都算进展（连击计数以「零进展轮」为准）。
-                Part::FunctionCall { .. } | Part::FunctionResponse { .. } => {
+    let Some(content) = &event.llm_response.content else {
+        return;
+    };
+    let mut event_text = String::new();
+    let mut has_text = false;
+    for part in &content.parts {
+        match part {
+            // confirmation_event 也带提示文本，跳过不计进展与最终文本。
+            Part::Text { text } => {
+                if !text.starts_with("Tool confirmation required") {
+                    event_text.push_str(text);
+                    has_text = true;
                     *made_progress = true;
                 }
-                _ => {}
             }
+            // 工具调用/响应都算进展（连击计数以「零进展轮」为准）。
+            Part::FunctionCall { .. } | Part::FunctionResponse { .. } => {
+                *made_progress = true;
+            }
+            _ => {}
         }
+    }
+    // 有文本才建条目；非 partial 终态快照即使文本为空也走 observe——它是该次
+    // 模型调用文本的权威快照（如出站防线清空正文时须覆盖此前增量）。
+    if has_text || !event.llm_response.partial {
+        final_text.observe(event, &event_text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FinalTextAccumulator, collect_event};
+    use adk_core::{Content, Event, Part};
+    use serde_json::json;
+
+    /// 构造单帧模型事件（同一 event.id 的 partial/非 partial 帧即一次模型调用）。
+    fn model_event(id: &str, invocation: &str, partial: bool, parts: Vec<Part>) -> Event {
+        let mut event = Event::with_id(id, invocation);
+        event.author = "test_agent".to_string();
+        let mut content = Content::new("model");
+        content.parts = parts;
+        event.llm_response.content = Some(content);
+        event.llm_response.partial = partial;
+        event
+    }
+
+    fn text_part(text: &str) -> Part {
+        Part::Text {
+            text: text.to_string(),
+        }
+    }
+
+    /// 经 collect_event 喂入若干事件，返回收尾拼接后的终答文本。
+    fn drain(events: &[Event]) -> String {
+        let mut final_text = FinalTextAccumulator::default();
+        let mut pending = None;
+        let mut made_progress = false;
+        for event in events {
+            collect_event(event, &mut final_text, &mut pending, &mut made_progress);
+        }
+        final_text.finish()
+    }
+
+    /// O-S1 主形态：同一模型调用 partial 增量帧（delta 求和=全文）+ 非 partial
+    /// 终态快照帧（accumulated_content 全文）——只计一份，不得叠加成双份。
+    #[test]
+    fn partial_deltas_and_terminal_snapshot_count_once() {
+        let events = [
+            model_event("call-1", "inv-1", true, vec![text_part("集群稳态")]),
+            model_event("call-1", "inv-1", true, vec![text_part("响应OK。")]),
+            model_event(
+                "call-1",
+                "inv-1",
+                false,
+                vec![text_part("集群稳态响应OK。")],
+            ),
+        ];
+        assert_eq!(drain(&events), "集群稳态响应OK。");
+    }
+
+    /// 非流式形态（无 partial 前置，仅单个终态帧）：原样一份。
+    #[test]
+    fn single_terminal_event_without_stream_counts_once() {
+        let events = [model_event(
+            "call-1",
+            "inv-1",
+            false,
+            vec![text_part("首次回答")],
+        )];
+        assert_eq!(drain(&events), "首次回答");
+    }
+
+    /// 多轮工具调用：每轮模型调用各一份；工具调用轮同一次调用可连吐多个
+    /// 非 partial 快照帧（同一 accumulated_content）——按调用 id 替换而非叠加。
+    #[test]
+    fn multi_turn_tool_call_snapshots_each_count_once() {
+        let call_part = Part::FunctionCall {
+            name: "lookup".to_string(),
+            args: json!({ "q": "42" }),
+            id: Some("tc-1".to_string()),
+            thought_signature: None,
+        };
+        let events = [
+            // 第 1 次模型调用：增量 + 工具调用快照帧 ×2（同 id 同内容）
+            model_event("call-1", "inv-1", true, vec![text_part("我先")]),
+            model_event("call-1", "inv-1", true, vec![text_part("查下。")]),
+            model_event(
+                "call-1",
+                "inv-1",
+                false,
+                vec![text_part("我先查下。"), call_part.clone()],
+            ),
+            model_event(
+                "call-1",
+                "inv-1",
+                false,
+                vec![text_part("我先查下。"), call_part],
+            ),
+            // 第 2 次模型调用：增量 + 终态全量
+            model_event("call-2", "inv-1", true, vec![text_part("结果")]),
+            model_event("call-2", "inv-1", true, vec![text_part("是42")]),
+            model_event("call-2", "inv-1", false, vec![text_part("结果是42")]),
+        ];
+        assert_eq!(drain(&events), "我先查下。结果是42");
+    }
+
+    /// 停靠占位句不计终答文本也不计进展；同帧正常文本照常计入。
+    #[test]
+    fn confirmation_placeholder_is_excluded_from_final_text() {
+        let placeholder = model_event(
+            "call-hold",
+            "inv-1",
+            false,
+            vec![text_part("Tool confirmation required for 'slow_tool'.")],
+        );
+        let mut final_text = FinalTextAccumulator::default();
+        let mut pending = None;
+        let mut made_progress = false;
+        collect_event(
+            &placeholder,
+            &mut final_text,
+            &mut pending,
+            &mut made_progress,
+        );
+        assert!(!made_progress);
+        assert_eq!(final_text.finish(), "");
+
+        let normal = model_event("call-2", "inv-1", false, vec![text_part("正常终答")]);
+        assert_eq!(drain(&[normal]), "正常终答");
     }
 }
