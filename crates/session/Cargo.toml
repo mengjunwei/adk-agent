@@ -34,6 +34,7 @@ adk-core.workspace = true           # codec：Event/Part/FinishReason 等框架�
 adk-session.workspace = true        # DbSessionService 实现 adk_session::SessionService trait + 内存视图
 async-trait.workspace = true        # store service 的 async_trait impl
 serde.workspace = true              # store codec RowMeta derive
+base64.workspace = true             # codec RowMeta inline_data.data base64 落库编码（item 282 C-3）
 
 [dev-dependencies]
 db-entities = { workspace = true, features = ["test-support"] } # 集成测试夹具（db_entities::fixtures）

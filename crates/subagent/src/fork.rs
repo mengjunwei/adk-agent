@@ -194,18 +194,13 @@ fn unclosed_tail_start(candidates: &[&SessionEvent]) -> Option<usize> {
 }
 
 /// 行内非文本 parts（meta["parts"] 数组逐元素按锁定源码 Part untagged 形态
-/// 反序列化；畸形元素跳过——不阻断整条复制）。
+/// 反序列化；畸形元素跳过——不阻断整条复制）。经 `codec::parts_from_meta_json`
+/// 双读兼容（item 282 C-3：新行 inline_data.data 为 base64 字符串、存量行数字数组）。
 fn row_parts(row: &SessionEvent) -> Vec<Part> {
     row.meta
         .as_ref()
         .and_then(|meta| meta.get("parts"))
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| serde_json::from_value::<Part>(item.clone()).ok())
-                .collect()
-        })
+        .map(session::store::codec::parts_from_meta_json)
         .unwrap_or_default()
 }
 
