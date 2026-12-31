@@ -2,6 +2,9 @@
 //! 20MB 上限、归属校验代理读（§4.1 上传行、§6.1 mime sniff + 大小限制）、
 //! 行+对象硬删（用户面 [`ArtifactService::delete_checked`] 门控删除——删除语义
 //! 见方法文档：被会话引用的附件允许删，会话侧历史卡面静默降级）。
+use std::future::Future;
+use std::pin::Pin;
+
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use sha2::{Digest, Sha256};
 use util::{AppError, AppResult};
@@ -19,6 +22,33 @@ fn now_utc() -> sea_orm::prelude::DateTimeUtc {
 
 fn db_err(e: sea_orm::DbErr) -> AppError {
     AppError::Database(e.to_string())
+}
+
+/// 会话可读判定回调（item 282 G6 协作者读）：入参 = 附件归属会话 id，返回该
+/// 请求者是否可读该会话。由 http-api 注入既有会话读权限单源（`context::
+/// load_session_ctx(...).can_read()`）——attachments 域不复制会话权限规则（域间
+/// 依赖只能向下，授权判定必须单一事实源）。BoxFuture 形态使本域无需依赖
+/// `futures` crate 且可跨 dyn 传递。
+pub type SessionReadCheck =
+    dyn Fn(Uuid) -> Pin<Box<dyn Future<Output = AppResult<bool>> + Send>> + Send + Sync;
+
+/// session_events codec 行 meta 是否带该附件的可信锚（executor 期B B2 注锚形态：
+/// USER MESSAGE 行 `meta.parts[]` 里 InlineData 的 `annotations.fileId`）——
+/// 只认带 `mime_type`+`data` 的 InlineData 形态且 fileId 精确全等（非子串）；
+/// 缺锚/畸形 JSON 一律 false。
+fn meta_anchors_attachment(meta: &serde_json::Value, id_str: &str) -> bool {
+    meta.get("parts")
+        .and_then(|v| v.as_array())
+        .is_some_and(|parts| {
+            parts.iter().any(|p| {
+                p.get("mime_type").is_some()
+                    && p.get("data").is_some()
+                    && p.get("annotations")
+                        .and_then(|a| a.get("fileId"))
+                        .and_then(|v| v.as_str())
+                        == Some(id_str)
+            })
+        })
 }
 
 pub struct ArtifactService {
@@ -187,6 +217,55 @@ impl ArtifactService {
         if m.owner_user_id != requester && !is_platform_admin {
             return Err(AppError::Forbidden);
         }
+        self.read_bytes_with_filename(&m).await
+    }
+
+    /// 协作者可读代理读（item 282 G6：HTTP `GET /api/files/{id}` 授权扩展）：
+    /// 属主/平台管理员直读（零额外判定，与 [`Self::read_with_filename`] 同路）；
+    /// 其余请求者仅当其为「该附件所属会话的可读者」时放行。
+    ///
+    /// 授权语义（安全边界）：**只**扩到附件归属会话的可读者——归属会话集由
+    /// [`Self::session_ids_of_row`] 按既有 schema 解析（session_id 直取 ∨
+    /// session_events codec 行可信锚反查），每个候选会话的可读判定由调用方注入
+    /// 的 [`SessionReadCheck`] 完成（单源 = http-api `context::load_session_ctx`
+    /// 的 `SessionCtx::can_read`——与会话读端点完全同权，本层不复制任何会话权限
+    /// 规则，也不弱化为「同团队成员」等近似判定）。无归属会话的孤儿附件（如未
+    /// 被任何会话消费过的 HTTP 上传）归属会话集为空 → 维持属主/管理员 403。
+    /// 删除/管理面（[`Self::delete_checked`] / [`Self::delete`]）**不**受此扩展
+    /// 影响——这是消费读权，不是所有权。
+    pub async fn read_with_filename_for_session_reader(
+        &self,
+        requester: Uuid,
+        is_platform_admin: bool,
+        attachment_id: Uuid,
+        is_session_readable: &SessionReadCheck,
+    ) -> AppResult<(Vec<u8>, String, String)> {
+        let m = db_entities::attachments::Entity::find_by_id(attachment_id)
+            .one(self.db.conn())
+            .await
+            .map_err(db_err)?
+            .ok_or(AppError::NotFound)?;
+        if m.owner_user_id != requester && !is_platform_admin {
+            let mut authorized = false;
+            for sid in self.session_ids_of_row(&m).await? {
+                if is_session_readable(sid).await? {
+                    authorized = true;
+                    break;
+                }
+            }
+            if !authorized {
+                return Err(AppError::Forbidden);
+            }
+        }
+        self.read_bytes_with_filename(&m).await
+    }
+
+    /// 读字节 + digest 校验 + 展示名（`read` 家族共用的无授权门控内层——
+    /// 调用方必须已完成归属/会话可读判定）。
+    async fn read_bytes_with_filename(
+        &self,
+        m: &db_entities::attachments::Model,
+    ) -> AppResult<(Vec<u8>, String, String)> {
         let bytes = self.storage.get(&m.object_key).await?.to_vec(); // ObjectStorage::get 返回 Bytes
         if Sha256::digest(&bytes)[..] != m.digest[..] {
             return Err(AppError::ObjectStore("对象摘要不一致（9102 路径）".into()));
@@ -198,7 +277,55 @@ impl ArtifactService {
             .filter(|s| !s.is_empty())
             .unwrap_or("file")
             .to_string();
-        Ok((bytes, m.mime, filename))
+        Ok((bytes, m.mime.clone(), filename))
+    }
+
+    /// 附件→归属会话集（G6 协作者读授权关系面单源）：按既有 schema 两级取。
+    ///
+    /// 1. `attachments.session_id` 非空 → 直取：工具产物（`store_edited`）与
+    ///    工作区产物抄送（`capture_workspace_file`）及框架适配桥会话作用域保存
+    ///    均落运行会话；
+    /// 2. NULL → HTTP 上传行（uploads 路由 `store(…, None, …)`：上传先于会话
+    ///    语境、行落库后无回填）。按 session_events 的 **codec 行可信锚** 反查：
+    ///    USER MESSAGE 行 `meta.parts[]` 中 InlineData 的 `annotations.fileId`
+    ///    == 附件 id 的会话（agent executor 期B B2 注锚——后端在 run 装配 user
+    ///    turn 时写入，用户输入不可伪造）。**不**以 text 列的 `[附件 file {id}:
+    ///    mime]` 标记行作放行判据：标记行与用户正文共处 text 列，用户可自写同形
+    ///    文本伪造引用（若据以放行即成「伪造 id 换读权」的越权面）；text 仅作
+    ///    候选行预筛（含附件 UUID 的 USER MESSAGE 行），放行判据恒为 meta 锚
+    ///    精确命中（InlineData 形态 + fileId 全等）。
+    ///
+    /// 已知边界（维持 403，安全方向不放大）：① 锚只覆盖 `image/*` 附件（executor
+    /// 注锚条件）——非图上传行无锚，协作者读仍属主/管理员；② 文本超
+    /// transcript::INLINE_LIMIT（64KB）外置行 text 清空入 content_ref，不在预筛
+    /// 命中内。同附件被多会话引用时返回全部归属会话（任一可读即放行——文件已被
+    /// 该会话上下文化）。
+    async fn session_ids_of_row(
+        &self,
+        m: &db_entities::attachments::Model,
+    ) -> AppResult<Vec<Uuid>> {
+        if let Some(sid) = m.session_id {
+            return Ok(vec![sid]);
+        }
+        let id_str = m.id.to_string();
+        let rows = db_entities::session_events::Entity::find()
+            .filter(db_entities::session_events::Column::TenantId.eq(m.tenant_id))
+            .filter(db_entities::session_events::Column::Kind.eq(transcript::EventKind::MESSAGE))
+            .filter(db_entities::session_events::Column::Role.eq(transcript::EventRole::USER))
+            .filter(db_entities::session_events::Column::Text.contains(&id_str))
+            .all(self.db.read_conn())
+            .await
+            .map_err(db_err)?;
+        let mut out: Vec<Uuid> = Vec::new();
+        for row in rows {
+            if let Some(meta) = row.meta.as_ref()
+                && meta_anchors_attachment(meta, &id_str)
+                && !out.contains(&row.session_id)
+            {
+                out.push(row.session_id);
+            }
+        }
+        Ok(out)
     }
 
     /// 会话代操作读（item 186 期B D5 处置——**选择修复**，理由见下）：协作者对

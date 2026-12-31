@@ -600,3 +600,358 @@ async fn read_in_session_allows_collaborator_with_write_access() {
         "附件属主≠会话属主≠请求者不放行"
     );
 }
+
+// ---------------------------------------------------------------------------
+// item 282 G6 协作者读（read_with_filename_for_session_reader）：附件归属会话
+// 可读者放行 / 孤儿与伪造文本拒绝——会话可读判定由调用方注入（单源=http-api
+// load_session_ctx().can_read），本域只负责归属会话解析（session_id 直取 ∨
+// session_events codec 行可信锚反查）与读路。
+// ---------------------------------------------------------------------------
+
+type CheckFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = util::AppResult<bool>> + Send>>;
+
+/// 夹具：为 owner 建一条会话（projects / llm_providers / sessions 三行 FK 链）。
+async fn seed_session(db: &db_core::Database, tenant: Uuid, owner: Uuid, team: Uuid) -> Uuid {
+    use sea_orm::ActiveModelTrait;
+    let project_id = Uuid::now_v7();
+    let now = chrono::Utc::now();
+    db_entities::projects::ActiveModel {
+        id: sea_orm::Set(project_id),
+        tenant_id: sea_orm::Set(tenant),
+        team_id: sea_orm::Set(team),
+        name: sea_orm::Set(format!("g6 项目-{}", Uuid::now_v7().simple())),
+        description: sea_orm::Set(None),
+        created_by: sea_orm::Set(owner),
+        created_at: sea_orm::Set(now),
+        updated_at: sea_orm::Set(now),
+        workspace: sea_orm::Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 projects 行失败: {e}"));
+    let provider_id = Uuid::now_v7();
+    db_entities::llm_providers::ActiveModel {
+        id: sea_orm::Set(provider_id),
+        tenant_id: sea_orm::Set(tenant),
+        team_id: sea_orm::Set(team),
+        name: sea_orm::Set(format!("g6-provider-{}", Uuid::now_v7().simple())),
+        protocol: sea_orm::Set(1),
+        base_url: sea_orm::Set("https://example.invalid/v1".into()),
+        api_key_enc: sea_orm::Set(None),
+        key_suffix: sea_orm::Set(None),
+        enabled: sea_orm::Set(true),
+        owner_user_id: sea_orm::Set(owner),
+        visibility: sea_orm::Set(db_entities::sessions::VISIBILITY_TEAM),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 llm_providers 行失败: {e}"));
+    let session_id = Uuid::now_v7();
+    db_entities::sessions::ActiveModel {
+        id: sea_orm::Set(session_id),
+        tenant_id: sea_orm::Set(tenant),
+        owner_user_id: sea_orm::Set(owner),
+        team_id: sea_orm::Set(team),
+        visibility: sea_orm::Set(2),
+        project_id: sea_orm::Set(project_id),
+        provider_id: sea_orm::Set(provider_id),
+        title: sea_orm::Set(Some("g6 会话".into())),
+        model_id: sea_orm::Set(None),
+        settings: sea_orm::Set(None),
+        source: sea_orm::Set(1),
+        fork_session_id: sea_orm::Set(None),
+        fork_ordinal: sea_orm::Set(None),
+        last_active_at: sea_orm::Set(chrono::Utc::now()),
+        created_at: sea_orm::Set(chrono::Utc::now()),
+        updated_at: sea_orm::Set(chrono::Utc::now()),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("夹具插入 sessions 失败: {e}"));
+    session_id
+}
+
+/// 夹具：插一行 USER MESSAGE codec 行（text + meta 可空——meta=None 模拟伪造
+/// 文本行；meta=锚形态模拟 executor 注锚的真实落库行）。
+async fn seed_user_message_row(
+    db: &db_core::Database,
+    tenant: Uuid,
+    session_id: Uuid,
+    ordinal: i64,
+    text: &str,
+    meta: Option<serde_json::Value>,
+) {
+    use sea_orm::ActiveModelTrait;
+    db_entities::session_events::ActiveModel {
+        session_id: sea_orm::Set(session_id),
+        tenant_id: sea_orm::Set(tenant),
+        ordinal: sea_orm::Set(ordinal),
+        kind: sea_orm::Set(transcript::EventKind::MESSAGE),
+        role: sea_orm::Set(Some(transcript::EventRole::USER)),
+        agent_path: sea_orm::Set(String::new()),
+        text: sea_orm::Set(Some(text.to_string())),
+        content_ref: sea_orm::Set(None),
+        content_digest: sea_orm::Set(None),
+        meta: sea_orm::Set(meta),
+        input_tokens: sea_orm::Set(None),
+        output_tokens: sea_orm::Set(None),
+        created_at: sea_orm::Set(chrono::Utc::now()),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 session_events 行失败: {e}"));
+}
+
+/// executor 期B B2 注锚形态（USER MESSAGE codec 行 meta.parts InlineData）。
+fn anchor_meta(id: Uuid) -> serde_json::Value {
+    serde_json::json!({
+        "parts": [{
+            "mime_type": "image/png",
+            "data": [],
+            "uri": format!("adk-attachment://{id}"),
+            "annotations": { "fileId": id.to_string(), "mime": "image/png", "size": 1 }
+        }]
+    })
+}
+
+#[tokio::test]
+async fn session_reader_read_allows_session_bound_collaborator() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (svc, tenant, owner, db, team) = setup_full().await;
+    let collab = seed_second_user(&db, tenant).await;
+    let session_id = seed_session(&db, tenant, owner, team).await;
+    let png = b"\x89PNG\r\n\x1a\ng6-bound".to_vec();
+    // 会话绑定行（工具产物 store_edited / 工作区抄送形态）：session_id 非空直取归属
+    let ack = svc
+        .store(
+            tenant,
+            owner,
+            Some(session_id),
+            "vision-crop.png",
+            png.clone(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("上传失败: {e}"));
+    let id = Uuid::parse_str(&ack.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
+    // 可读者（归属会话命中）→ 放行，字节/mime/文件名完整
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_check = calls.clone();
+    let allow = move |sid: Uuid| -> CheckFuture {
+        let calls = calls_for_check.clone();
+        Box::pin(async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(sid == session_id)
+        })
+    };
+    let (bytes, mime, filename) = svc
+        .read_with_filename_for_session_reader(collab, false, id, &allow)
+        .await
+        .unwrap_or_else(|e| panic!("归属会话可读者应放行: {e}"));
+    assert_eq!(bytes, png);
+    assert_eq!(mime, "image/png");
+    assert_eq!(filename, "vision-crop.png");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "归属会话恰判定一次");
+    // 不可读者（回调 false）→ 403
+    let deny = |_sid: Uuid| -> CheckFuture { Box::pin(async { Ok(false) }) };
+    let err = svc
+        .read_with_filename_for_session_reader(collab, false, id, &deny)
+        .await;
+    assert!(
+        matches!(&err, Err(util::AppError::Forbidden)),
+        "会话不可读应 403：{err:?}"
+    );
+    // 属主 / 平台管理员直读：不触会话判定回调（与 read 同路零额外判定）
+    let owner_calls = Arc::new(AtomicUsize::new(0));
+    let owner_calls_for_check = owner_calls.clone();
+    let should_not_run = move |_sid: Uuid| -> CheckFuture {
+        let calls = owner_calls_for_check.clone();
+        Box::pin(async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(false)
+        })
+    };
+    let (bytes, _, _) = svc
+        .read_with_filename_for_session_reader(owner, false, id, &should_not_run)
+        .await
+        .unwrap_or_else(|e| panic!("属主直读应放行: {e}"));
+    assert_eq!(bytes, png);
+    let (bytes, _, _) = svc
+        .read_with_filename_for_session_reader(collab, true, id, &should_not_run)
+        .await
+        .unwrap_or_else(|e| panic!("平台管理员直读应放行: {e}"));
+    assert_eq!(bytes, png);
+    assert_eq!(
+        owner_calls.load(Ordering::SeqCst),
+        0,
+        "属主/管理员直读不触会话判定"
+    );
+}
+
+#[tokio::test]
+async fn session_reader_reverse_lookup_anchors_and_rejects_spoofed_text() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (svc, tenant, owner, db, team) = setup_full().await;
+    let collab = seed_second_user(&db, tenant).await;
+    let bound_session = seed_session(&db, tenant, owner, team).await;
+    let other_session = seed_session(&db, tenant, owner, team).await;
+    let png = b"\x89PNG\r\n\x1a\ng6-upload".to_vec();
+    // HTTP 上传形态：session_id = NULL（uploads 路由 store(…, None, …)）
+    let ack = svc
+        .store(tenant, owner, None, "shot.png", png.clone())
+        .await
+        .unwrap_or_else(|e| panic!("上传失败: {e}"));
+    let id = Uuid::parse_str(&ack.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
+    let note = format!("[附件 file {id}: image/png]");
+
+    // ① 孤儿（无任何会话引用）→ 归属会话集空 → 403，不触回调
+    let orphan_calls = Arc::new(AtomicUsize::new(0));
+    let orphan_calls_for_check = orphan_calls.clone();
+    let always_true = move |_sid: Uuid| -> CheckFuture {
+        let calls = orphan_calls_for_check.clone();
+        Box::pin(async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        })
+    };
+    let err = svc
+        .read_with_filename_for_session_reader(collab, false, id, &always_true)
+        .await;
+    assert!(
+        matches!(&err, Err(util::AppError::Forbidden)),
+        "孤儿附件维持 403：{err:?}"
+    );
+    assert_eq!(
+        orphan_calls.load(Ordering::SeqCst),
+        0,
+        "孤儿无候选会话，不触判定"
+    );
+
+    // ② 伪造文本行：用户可自写同形 `[附件 file …]` 标记（无 meta 可信锚）→ 不构成归属
+    seed_user_message_row(
+        &db,
+        tenant,
+        other_session,
+        1,
+        &note,
+        Some(serde_json::json!({ "parts": [] })),
+    )
+    .await;
+    // 同形文本但 meta 锚指向其它 fileId → 亦不命中
+    let other_id = Uuid::now_v7();
+    seed_user_message_row(
+        &db,
+        tenant,
+        other_session,
+        2,
+        &note,
+        Some(anchor_meta(other_id)),
+    )
+    .await;
+    let err = svc
+        .read_with_filename_for_session_reader(collab, false, id, &always_true)
+        .await;
+    assert!(
+        matches!(&err, Err(util::AppError::Forbidden)),
+        "伪造文本/错锚不构成归属：{err:?}"
+    );
+    assert_eq!(orphan_calls.load(Ordering::SeqCst), 0, "伪造行不进候选会话");
+
+    // ③ 正常注锚行（executor 形态：text 含标记 + meta InlineData 锚）→ 归属命中
+    seed_user_message_row(&db, tenant, bound_session, 1, &note, Some(anchor_meta(id))).await;
+    let candidate_calls = Arc::new(AtomicUsize::new(0));
+    let candidate_calls_for_check = candidate_calls.clone();
+    let allow_bound = move |sid: Uuid| -> CheckFuture {
+        let calls = candidate_calls_for_check.clone();
+        Box::pin(async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(sid == bound_session)
+        })
+    };
+    let (bytes, mime, filename) = svc
+        .read_with_filename_for_session_reader(collab, false, id, &allow_bound)
+        .await
+        .unwrap_or_else(|e| panic!("可信锚归属会话可读者应放行: {e}"));
+    assert_eq!(bytes, png);
+    assert_eq!(mime, "image/png");
+    assert_eq!(filename, "shot.png");
+    assert_eq!(
+        candidate_calls.load(Ordering::SeqCst),
+        1,
+        "仅可信锚命中的会话进候选（other_session 伪造行被过滤）"
+    );
+}
+
+#[tokio::test]
+async fn session_reader_read_ignores_non_user_and_non_message_rows() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (svc, tenant, owner, db, team) = setup_full().await;
+    let collab = seed_second_user(&db, tenant).await;
+    let session_id = seed_session(&db, tenant, owner, team).await;
+    let png = b"\x89PNG\r\n\x1a\ng6-kind".to_vec();
+    let ack = svc
+        .store(tenant, owner, None, "shot.png", png)
+        .await
+        .unwrap_or_else(|e| panic!("上传失败: {e}"));
+    let id = Uuid::parse_str(&ack.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
+    let note = format!("[附件 file {id}: image/png]");
+    // 锚只认 USER MESSAGE 行：ASSISTANT 行/非 MESSAGE kind 上的同形 meta 不构成归属
+    {
+        use sea_orm::ActiveModelTrait;
+        for (ordinal, kind, role) in [
+            (
+                1_i64,
+                transcript::EventKind::MESSAGE,
+                transcript::EventRole::ASSISTANT,
+            ),
+            (
+                2,
+                transcript::EventKind::TOOL_RESULT,
+                transcript::EventRole::TOOL,
+            ),
+        ] {
+            db_entities::session_events::ActiveModel {
+                session_id: sea_orm::Set(session_id),
+                tenant_id: sea_orm::Set(tenant),
+                ordinal: sea_orm::Set(ordinal),
+                kind: sea_orm::Set(kind),
+                role: sea_orm::Set(Some(role)),
+                agent_path: sea_orm::Set(String::new()),
+                text: sea_orm::Set(Some(note.clone())),
+                content_ref: sea_orm::Set(None),
+                content_digest: sea_orm::Set(None),
+                meta: sea_orm::Set(Some(anchor_meta(id))),
+                input_tokens: sea_orm::Set(None),
+                output_tokens: sea_orm::Set(None),
+                created_at: sea_orm::Set(chrono::Utc::now()),
+            }
+            .insert(db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("插 session_events 行失败: {e}"));
+        }
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_check = calls.clone();
+    let allow = move |_sid: Uuid| -> CheckFuture {
+        let calls = calls_for_check.clone();
+        Box::pin(async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        })
+    };
+    let err = svc
+        .read_with_filename_for_session_reader(collab, false, id, &allow)
+        .await;
+    assert!(
+        matches!(&err, Err(util::AppError::Forbidden)),
+        "非 USER MESSAGE 行锚不构成归属：{err:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "非 USER MESSAGE 行不进候选"
+    );
+}

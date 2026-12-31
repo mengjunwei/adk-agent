@@ -10,6 +10,11 @@ use crate::envelope::ok_json;
 use crate::error_map::{error_response, new_trace_id, upload_error_response};
 use crate::state::{AppState, Auth};
 
+/// 会话可读判定 Future（G6 协作者读）：`load_session_ctx(...).can_read()` 单源
+/// 判定的返回形态（类型别名避免闭包返回类型展开）。
+type SessionReadFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = util::AppResult<bool>> + Send>>;
+
 /// 上传（组织基座 Task 4.4：路由 /api/teams/{team_id}/uploads）——归属租户自
 /// 路径团队反查；门控 `session:create`（附件属会话流程）。
 pub async fn upload(State(state): State<AppState>, ctx: TeamCtx, mut mp: Multipart) -> Response {
@@ -55,8 +60,33 @@ pub async fn get_file(
             "本节点未装配 attachments 能力".into(),
         ));
     };
+    // item 282 G6 协作者读：属主/平台管理员直读（内部零额外判定）；其余请求者
+    // 仅当其为「附件归属会话的可读者」放行——归属会话解析在 attachments 域
+    //（session_id 直取 ∨ session_events codec 行可信锚反查），可读判定走既有
+    // 会话读权限单源 load_session_ctx(...).can_read()（与会话读端点同权，不在
+    // 本路由复制/弱化任何权限规则）。
+    let check_state = state.clone();
+    let check_p = p.clone();
+    let session_read_check = move |sid: Uuid| -> SessionReadFuture {
+        let state = check_state.clone();
+        let principal = check_p.clone();
+        Box::pin(async move {
+            match crate::context::load_session_ctx(&state, &principal, sid).await {
+                Ok(sctx) => Ok(sctx.can_read()),
+                // 归属会话行已删/租户终态/团队不可达：按不可读处理（外层统一
+                // 403 收口，不借归属解析泄露会话存在性）。
+                Err(util::AppError::NotFound) => Ok(false),
+                Err(e) => Err(e),
+            }
+        })
+    };
     match artifacts
-        .read_with_filename(p.user_id, p.is_platform_admin, id)
+        .read_with_filename_for_session_reader(
+            p.user_id,
+            p.is_platform_admin,
+            id,
+            &session_read_check,
+        )
         .await
     {
         Ok((bytes, mime, filename)) => {
