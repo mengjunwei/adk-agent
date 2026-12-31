@@ -1,11 +1,10 @@
 //! 初始迁移：设计 §2.2 全部 23 张表 + 索引 + FK + CHECK + 分区（规范 1-13 逐条落）。
-//! 分区（规范 10，仅 cluster 后端）：
-//! - MySQL：普通表建好后 ALTER ... PARTITION BY（session_events KEY(session_id) ×16；
-//!   audit_logs RANGE COLUMNS(created_at) p_init/p_max，月度滚动由 singleton 维护任务
-//!   REORGANIZE PARTITION 扩展）
+//! 分区（规范 10，仅 cluster 后端 PG）：
 //! - PG：分区表无法 ALTER 生成——session_events/audit_logs 用原生 DDL 建
 //!   PARTITION BY HASH(session_id) ×16 与 PARTITION BY RANGE(created_at) + DEFAULT 分区
 //! - SQLite：普通表（单机无分区诉求）
+//!
+//! MySQL 支持已下线：仅 SQLite/PostgreSQL 两方言（见 `crate::mysql_unsupported`）。
 use sea_orm::DatabaseBackend;
 use sea_orm_migration::prelude::*;
 
@@ -32,7 +31,7 @@ impl MigrationTrait for Migration {
         manager.exec_stmt(create_llm_providers()).await?;
         manager.exec_stmt(create_llm_models()).await?;
         manager.exec_stmt(create_mcp_servers()).await?;
-        manager.exec_stmt(create_approval_rules(backend)).await?;
+        manager.exec_stmt(create_approval_rules()).await?;
         manager.exec_stmt(create_shell_rules()).await?;
         manager.exec_stmt(create_nodes()).await?;
         manager.exec_stmt(create_session_assignments()).await?;
@@ -46,14 +45,11 @@ impl MigrationTrait for Migration {
                 create_session_events_postgres(manager).await?;
                 create_audit_logs_postgres(manager).await?;
             }
-            backend => {
+            DatabaseBackend::Sqlite => {
                 manager.exec_stmt(create_session_events()).await?;
                 manager.exec_stmt(create_audit_logs()).await?;
-                if backend == DatabaseBackend::MySql {
-                    partition_session_events_mysql(manager).await?;
-                    partition_audit_logs_mysql(manager).await?;
-                }
             }
+            _ => crate::mysql_unsupported(),
         }
         // 索引
         for idx in build_indexes() {
@@ -76,7 +72,7 @@ impl MigrationTrait for Migration {
         drop_table![
             AuditLogs::Table,
             SessionEvents::Table,
-            // attachments 引用 sessions（FK），必须先删子表再删父表（MySQL 否则 ERROR 1217/3730）
+            // attachments 引用 sessions（FK），必须先删子表再删父表
             Attachments::Table,
             Sessions::Table,
             Leases::Table,
@@ -844,16 +840,11 @@ fn create_mcp_servers() -> TableCreateStatement {
         .to_owned()
 }
 
-fn create_approval_rules(backend: DatabaseBackend) -> TableCreateStatement {
+fn create_approval_rules() -> TableCreateStatement {
     // 规范 12：哨兵值而非 NULL（NULL 免检会令唯一约束对 scope=0 整体失效）。
-    // 哨兵默认值按后端分支：sea_query 将 .uuid() 渲染为 MySQL binary(16)，
-    // 36 字符字符串字面量会被严格模式拒绝/静默截断为 ASCII 前缀（≠ sqlx 写入的 16 字节零 UUID），
-    // 故 MySQL 用 16 字节零值的表达式默认值 DEFAULT (X'00…00')（MySQL ≥ 8.0.13 方支持
-    // 括号表达式默认值，低于该版本的 MySQL 不在支持矩阵内）；PG uuid/SQLite uuid_text 保留字符串字面量。
-    let session_id_default: Expr = match backend {
-        DatabaseBackend::MySql => Expr::cust("X'00000000000000000000000000000000'"),
-        _ => Expr::val("00000000-0000-0000-0000-000000000000"),
-    };
+    // 哨兵默认值 PG uuid / SQLite uuid_text 均用 36 字符零 UUID 字符串字面量
+    // （MySQL 支持已下线，原 MySQL binary(16) 的表达式默认值分支已剥离）。
+    let session_id_default: Expr = Expr::val("00000000-0000-0000-0000-000000000000");
     Table::create()
         .table(ApprovalRules::Table)
         .if_not_exists()
@@ -1150,7 +1141,7 @@ fn create_sessions() -> TableCreateStatement {
 }
 
 fn create_session_events() -> TableCreateStatement {
-    // SQLite/MySQL 共用形态（MySQL 建后再 ALTER 分区）；PG 走原生 DDL 分支
+    // SQLite 形态；PG 走原生 DDL 分支（分区表无法 ALTER 生成）
     Table::create()
         .table(SessionEvents::Table)
         .if_not_exists()
@@ -1198,7 +1189,7 @@ fn create_session_events() -> TableCreateStatement {
 }
 
 fn create_audit_logs() -> TableCreateStatement {
-    // SQLite/MySQL 共用形态；PG 走原生 DDL 分支。主键 (created_at, id)——规范 10
+    // SQLite 形态；PG 走原生 DDL 分支。主键 (created_at, id)——规范 10
     Table::create()
         .table(AuditLogs::Table)
         .if_not_exists()
@@ -1228,33 +1219,6 @@ fn create_audit_logs() -> TableCreateStatement {
 }
 
 // ---------- 分区分支（规范 10） ----------
-
-async fn partition_session_events_mysql(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
-    // MySQL：PARTITION BY KEY 自动按内建 hash 分 16 区，分区键须含于主键 ✓
-    manager
-        .get_connection()
-        .execute_unprepared(
-            "ALTER TABLE session_events PARTITION BY KEY(session_id) PARTITIONS 16;",
-        )
-        .await?;
-    Ok(())
-}
-
-async fn partition_audit_logs_mysql(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
-    // MySQL：RANGE COLUMNS 不允许 TIMESTAMP 列（ERROR 1659），故用 RANGE (UNIX_TIMESTAMP(created_at))
-    // ——UNIX_TIMESTAMP 是 MySQL 对 TIMESTAMP 列特批的分区函数；p_init 吞历史、p_max 兜底未来；
-    // 月度滚动由 singleton 维护任务 REORGANIZE PARTITION p_max 扩展（设计 §2.1 规范 10）。
-    // 分区表达式唯一性约束：created_at 已在主键 (created_at, id) 前导，满足 MySQL 分区键规则。
-    manager
-        .get_connection()
-        .execute_unprepared(
-            "ALTER TABLE audit_logs PARTITION BY RANGE (UNIX_TIMESTAMP(created_at)) (\
-             PARTITION p_init VALUES LESS THAN (UNIX_TIMESTAMP('2026-12-01 00:00:00')),\
-             PARTITION p_max VALUES LESS THAN (MAXVALUE));",
-        )
-        .await?;
-    Ok(())
-}
 
 async fn create_session_events_postgres(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
     // PG：HASH 分区 + 16 槽（MODULUS 16）；分区表索引建在主表自动传播全部分区。
@@ -1365,7 +1329,7 @@ fn build_indexes() -> Vec<IndexCreateStatement> {
             .col(Attachments::OwnerUserId)
             .col(Attachments::CreatedAt)
             .to_owned(),
-        // audit_logs 三组覆盖索引（MySQL/SQLite 形态；PG 已在原生 DDL 内建，
+        // audit_logs 三组覆盖索引（SQLite 形态；PG 已在原生 DDL 内建，
         // 重复创建由 PG 分支 IF NOT EXISTS 与 Index::create().if_not_exists() 幂等吸收）
         Index::create()
             .name("idx_audit_logs_tenant")

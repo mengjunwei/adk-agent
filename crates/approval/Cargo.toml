@@ -13,7 +13,6 @@ workspace = true
 # 后端门控透传（audit/artifact 同款惯例：db-core.connect 按编译期 feature 选择后端）
 default = ["sqlite"]
 sqlite = ["db-core/sqlite", "db-entities/sqlite"]
-mysql = ["db-core/mysql", "db-entities/mysql"]
 postgres = ["db-core/postgres", "db-entities/postgres"]
 # sandbox 模块（原 sandbox crate，item 160 期 4 并入）门控：默认关——adk-sandbox
 # 执行层随 feature 编译；server-core 同名 feature 透传开启（sandbox-linux/windows/

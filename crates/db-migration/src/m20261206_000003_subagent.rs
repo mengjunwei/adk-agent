@@ -8,8 +8,8 @@
 //!   计划 DDL 无明细列与契约冲突的最小 diff 对齐，登记 deviations）
 //! - 不建 FK：子会话 `subagent-{id}` 落 adk_runs（run store 域），业务库仅登记；
 //!   孤儿残条由 sweeper 按 created_at 窗口清理（Task 5），不走引用级联
-//! - 三库单一生成器通吃（同 goals 迁移形态）：uuid/timestamp_with_time_zone 列
-//!   由 sea_query 按后端渲染（MySQL binary(16)/timestamp、PG uuid/timestamptz、SQLite text）
+//! - 两方言单一生成器通吃（同 goals 迁移形态；MySQL 支持已下线）：
+//!   uuid/timestamp_with_time_zone 列由 sea_query 按后端渲染（PG uuid/timestamptz、SQLite text）
 use sea_orm_migration::prelude::*;
 
 #[derive(DeriveMigrationName)]
@@ -60,7 +60,7 @@ fn create_launches() -> TableCreateStatement {
     Table::create()
         .table(SubagentLaunches::Table)
         .if_not_exists()
-        // VARCHAR(255) PK：brief 写 TEXT——MySQL TEXT 列落不了主键，取三库可行上限
+        // VARCHAR(255) PK：brief 写 TEXT——原 MySQL TEXT 列不能作主键，取跨方言可行上限
         // （id 内容为 util-id UUID string，36 字符，255 足够；登记 deviations）
         .col(
             ColumnDef::new(SubagentLaunches::Id)

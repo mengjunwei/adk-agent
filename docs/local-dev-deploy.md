@@ -48,8 +48,8 @@ cargo run -p admin-cli -- migrate
 | 变量 / config.toml 键 | 默认值 | 说明 |
 |---|---|---|
 | `ADK_SERVER__LISTEN`（`[server] listen`） | `127.0.0.1:0` | REST + SSE 监听地址；`0` = 随机端口（桌面内嵌用），**本地开发显式设固定端口**（如 `127.0.0.1:8080`，与前端代理默认目标对齐） |
-| `ADK_DATABASE__BACKEND`（`[database] backend`） | `sqlite` | `sqlite` / `mysql` / `postgres` |
-| `ADK_DATABASE__DSN`（`[database] dsn`） | 空 → `sqlite://adk-agent.db?mode=rwc`（当前工作目录落 `adk-agent.db`，WAL） | SQLite 文件路径；mysql/postgres 必须显式非空 DSN |
+| `ADK_DATABASE__BACKEND`（`[database] backend`） | `sqlite` | `sqlite` / `postgres`（MySQL 支持已下线，配 `mysql` 启动即报「已下线」） |
+| `ADK_DATABASE__DSN`（`[database] dsn`） | 空 → `sqlite://adk-agent.db?mode=rwc`（当前工作目录落 `adk-agent.db`，WAL） | SQLite 文件路径；postgres 必须显式非空 DSN |
 | `ADK_TELEMETRY__LOG_LEVEL`（`[telemetry] log_level`） | `info` | 日志级别 |
 | `ADK_TELEMETRY__OTLP_ENDPOINT` | 空（不外发） | OTLP 端点，本地留空 |
 | `ADK_STORAGE__*`（`[storage] backend/endpoint/bucket`） | `local` + 空 | 对象存储；solo 默认本地盘 |
@@ -97,7 +97,7 @@ export ADK_DATABASE__DSN="sqlite://data/dev-adk.db?mode=rwc"
 export ADK_TELEMETRY__LOG_LEVEL=info
 ```
 
-## 3. 数据库三后端选型与迁移执行
+## 3. 数据库两后端选型与迁移执行
 
 ### 选型
 
@@ -105,7 +105,8 @@ export ADK_TELEMETRY__LOG_LEVEL=info
 |---|---|---|
 | `sqlite`（默认档） | 本地开发 / 单机 | `sqlite://<文件路径>?mode=rwc`（写池 max=4、读池独立、WAL、busy_timeout、foreign_keys=ON 由连接层自动施加） |
 | `postgres` | 联调 / 集群 | 标准连接串（须显式非空） |
-| `mysql` | 联调 / 集群 | 标准连接串（须显式非空） |
+
+> MySQL 支持已下线（owner 2026-12-31 裁定）：`[database] backend = "mysql"` 在配置校验即被显式拒绝（仅保留 SQLite/PostgreSQL 两方言）。
 
 ### 迁移执行方式：**两条路径并存**
 
@@ -186,7 +187,8 @@ cd apps/web && pnpm dev               # 5173，/api 代理 → 8080
 | `环境变量 ADK_MASTER_KEY 未设置` / `不是合法 hex` / `需要 32 字节` | 主密钥缺失或格式错 | 按 §2 设置 64 位 hex（32 字节）；同库数据此前用别的密钥加密过 provider api_key 的话须保持一致（换钥走 `admin-cli key-rotate`） |
 | SQLite 报 `database is locked` | 另一进程（别的 server 实例 / admin-cli 长事务）持有同一 `adk-agent.db` 写锁 | 确认只有一个 server 实例；不同用途用不同 DSN 文件；连接层已带 busy_timeout + WAL，偶发锁等待通常自愈 |
 | 启动日志 `配置加载失败：配置文件不存在：...` | `--config` 指向的文件不存在 | 核对路径；不带 `--config` 时仅尝试当前目录 `config.toml`（无则纯默认 + env） |
-| `mysql/postgres 后端必须配置非空 dsn` | 切了 backend 但没给 DSN | 补 `[database] dsn`；SQLite 无此要求（空 dsn 落当前目录 `adk-agent.db`） |
+| `postgres 后端必须配置非空 dsn` | 切了 backend 但没给 DSN | 补 `[database] dsn`；SQLite 无此要求（空 dsn 落当前目录 `adk-agent.db`） |
+| `数据库后端 mysql 已下线（仅支持 sqlite/postgres）...` | 存量配置仍写 `[database] backend = "mysql"` | 改 `postgres` 并补 `[database] dsn`（MySQL 支持已下线） |
 | capabilities 里缺 `mcp`/`skill` 等 | 对应域 kill switch 默认关 | 在 config.toml 开 `[skill] enabled = true` 等相应段（属于功能开关，非故障） |
 | 前端 5173 打不开 / 接口 404 | vite 未启动或代理目标不对 | 确认 `pnpm dev` 在跑；`ADK_DEV_API_TARGET` 指向后端实际端口 |
 

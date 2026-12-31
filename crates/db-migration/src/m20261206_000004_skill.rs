@@ -13,9 +13,8 @@
 //! - perm_items 种子：`skill:manage` 权限码登记于本迁移（设计 §4.1/§5.3——权限码
 //!   维护只经迁移；新库迁移即播、既有库升级同批生效；幂等播种与 admin-cli
 //!   bootstrap 全量播种双面共存）
-//! - 三库单一生成器通吃（同 goals 迁移形态）：uuid/timestamp_with_time_zone 列
-//!   由 sea_query 按后端渲染（MySQL binary(16)/timestamp、PG uuid/timestamptz、
-//!   SQLite text）
+//! - 两方言单一生成器通吃（同 goals 迁移形态；MySQL 支持已下线）：uuid/timestamp_with_time_zone 列
+//!   由 sea_query 按后端渲染（PG uuid/timestamptz、SQLite text）
 use sea_orm::DatabaseBackend;
 use sea_orm_migration::prelude::*;
 
@@ -157,14 +156,14 @@ fn build_indexes() -> IndexCreateStatement {
 /// 种子行固定 id（确定性字面量——业务键是 perm_items.code 唯一约束 `uq_perm_items_code`，
 /// id 非寻址键；固定值避开 UuidV7 应用层生成形态，与 bootstrap 动态生成行天然不撞 id）。
 /// SQLite uuid 列实为 BLOB(16)（sea-orm Uuid 二进制编解码——36 字符串字面量会让
-/// 实体读取解码失败），故三方言分别用 blob 字面量/uuid 字面量/UNHEX 形态。
+/// 实体读取解码失败），故两方言分别用 blob 字面量/uuid 字面量形态。
 const SEED_PERM_ID_HEX: &str = "a5e1f0b2c3d44e5f8a9b0c1d2e3f4a5b";
 const SEED_PERM_ID: &str = "a5e1f0b2-c3d4-4e5f-8a9b-0c1d2e3f4a5b";
 const SEED_PERM_CODE: &str = "skill:manage";
 
-/// `skill:manage` 种子 SQL（三方言幂等）：与 admin-cli bootstrap 全量播种/test
-/// 夹具播种双面共存——唯一键冲突静默跳过（SQLite OR IGNORE / PG ON CONFLICT DO
-/// NOTHING / MySQL INSERT IGNORE）。新库迁移即播；既有库升级本迁移批次同批生效。
+/// `skill:manage` 种子 SQL（两方言幂等；MySQL 支持已下线）：与 admin-cli bootstrap
+/// 全量播种/test 夹具播种双面共存——唯一键冲突静默跳过（SQLite OR IGNORE /
+/// PG ON CONFLICT DO NOTHING）。新库迁移即播；既有库升级本迁移批次同批生效。
 fn seed_skill_manage_perm(backend: DatabaseBackend) -> String {
     match backend {
         DatabaseBackend::Sqlite => format!(
@@ -174,15 +173,6 @@ fn seed_skill_manage_perm(backend: DatabaseBackend) -> String {
             "INSERT INTO perm_items (id, code) VALUES ('{SEED_PERM_ID}', '{SEED_PERM_CODE}') \
              ON CONFLICT (code) DO NOTHING"
         ),
-        DatabaseBackend::MySql => format!(
-            "INSERT IGNORE INTO perm_items (id, code) \
-             VALUES (UNHEX('{SEED_PERM_ID_HEX}'), '{SEED_PERM_CODE}')"
-        ),
-        // sea-orm 2.x TiDB 变体：MySQL 语法族同源（INSERT IGNORE 兼容；board 迁移
-        // 方言函数 `_` 兜底先例同款）
-        _ => format!(
-            "INSERT IGNORE INTO perm_items (id, code) \
-             VALUES (UNHEX('{SEED_PERM_ID_HEX}'), '{SEED_PERM_CODE}')"
-        ),
+        _ => crate::mysql_unsupported(),
     }
 }

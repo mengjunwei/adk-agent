@@ -1,4 +1,5 @@
-//! db-core 连接工厂测试（SQLite 后端本地全量；MySQL/PG 矩阵在 db-migration 的 CI 门控测试覆盖）。
+//! db-core 连接工厂测试（SQLite 后端本地全量；PG 矩阵在 db-migration 的 CI 门控测试覆盖；
+//! MySQL 支持已下线，由下方显式拒绝回归锁覆盖）。
 use db_core::Database;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
@@ -129,4 +130,26 @@ async fn uncompiled_backend_is_rejected() {
         panic!("非法后端名必须拒绝连接");
     };
     assert!(matches!(err, util::AppError::Invalid(_)));
+}
+
+#[tokio::test]
+async fn retired_mysql_backend_is_rejected_with_clear_message() {
+    // MySQL 支持已下线（owner 2026-12-31 裁定）：连接工厂入口显式 Invalid 拒绝，
+    // 文案必须明确「已下线」并指明可用后端（不落成 feature 未编译的模糊报错）。
+    let cfg = config::DatabaseSection {
+        backend: "mysql".into(),
+        dsn: "mysql://u:p@h/db".into(),
+    };
+    let Err(err) = Database::connect(&cfg).await else {
+        panic!("mysql 后端必须拒绝连接");
+    };
+    let msg = err.to_string();
+    assert!(
+        matches!(err, util::AppError::Invalid(_)),
+        "下线的 mysql 后端必须报 AppError::Invalid，实际 {err:?}"
+    );
+    assert!(
+        msg.contains("mysql") && msg.contains("已下线"),
+        "报错文案必须明确 mysql 已下线：{msg}"
+    );
 }

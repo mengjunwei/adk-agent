@@ -15,7 +15,6 @@ workspace = true
 # s3 = object_store/aws（原 storage/s3；cluster 链经 server-core/storage→transcript 透传）
 default = ["sqlite", "local"]
 sqlite = ["db-core/sqlite", "db-entities/sqlite"]
-mysql = ["db-core/mysql", "db-entities/mysql"]
 postgres = ["db-core/postgres", "db-entities/postgres"]
 local = ["dep:object_store"]
 s3 = ["dep:object_store", "object_store/aws"]

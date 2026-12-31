@@ -149,9 +149,8 @@ impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         let backend = manager.get_database_backend();
         let d = Dialect(backend);
-        let sqlite = backend == DbBackend::Sqlite;
 
-        // ① roles / perm_items 加列（带常量默认值，三方言同一生成器）
+        // ① roles / perm_items 加列（带常量默认值，两方言同一生成器）
         for stmt in alter_roles(backend) {
             manager.exec_stmt(stmt).await?;
         }
@@ -168,19 +167,21 @@ impl MigrationTrait for Migration {
         // ④ 默认团队：每个有用户的租户一个（团队需要 created_by；无用户的租户也没有资源）
         exec(manager, seed_default_teams(&d)).await?;
 
-        // ⑤ 资源表挂团队：SQLite 关外键重建（新列在搬数据时回填），PG / MySQL 先加可空列
-        if sqlite {
-            rebuild_resource_tables_sqlite(manager).await?;
-        } else {
-            for stmt in add_team_columns() {
-                manager.exec_stmt(stmt).await?;
+        // ⑤ 资源表挂团队：SQLite 关外键重建（新列在搬数据时回填），PG 先加可空列
+        match backend {
+            DbBackend::Sqlite => rebuild_resource_tables_sqlite(manager).await?,
+            DbBackend::Postgres => {
+                for stmt in add_team_columns() {
+                    manager.exec_stmt(stmt).await?;
+                }
             }
+            _ => crate::mysql_unsupported(),
         }
 
-        // ⑥ 回填：PG / MySQL 的 team_id / owner；三方言的内置角色、成员关系、授权关系改名
-        exec(manager, backfill(&d, sqlite)).await?;
+        // ⑥ 回填：PG 的 team_id / owner；两方言的内置角色、成员关系、授权关系改名
+        exec(manager, backfill(&d, backend)).await?;
 
-        // ⑦ PG / MySQL：收紧 NOT NULL + 外键；唯一键换到团队；列表索引改以 team_id 前导
+        // ⑦ PG：收紧 NOT NULL + 外键；唯一键换到团队；列表索引改以 team_id 前导
         for stmt in tighten_not_null(backend) {
             manager.exec_stmt(stmt).await?;
         }
@@ -245,7 +246,7 @@ impl MigrationTrait for Migration {
 
 // ---------- users 全局化（组织基座 Task 4.1） ----------
 
-/// users 表全局化三方言脚本：唯一键 `uq_users_tenant_username` →
+/// users 表全局化两方言脚本：唯一键 `uq_users_tenant_username` →
 /// `uq_users_username`（username 可空——软删置 NULL 的 nullable-unique 语义
 /// 不变，仅去租户前导）；`tenant_id` 列删除（SQLite 3.35+ DROP COLUMN）；
 /// `is_admin` 改名 `is_platform_admin`（值语义平移）；新增 `disabled_at`
@@ -279,29 +280,22 @@ fn globalize_users(backend: DbBackend) -> String {
             "ALTER TABLE users ADD COLUMN disabled_at timestamptz",
         ]
         .join(";"),
-        _ => [
-            "ALTER TABLE users DROP INDEX uq_users_tenant_username",
-            "ALTER TABLE users ADD UNIQUE INDEX uq_users_username (username)",
-            "ALTER TABLE users DROP COLUMN tenant_id",
-            "ALTER TABLE users RENAME COLUMN is_admin TO is_platform_admin",
-            "ALTER TABLE users ADD COLUMN disabled_at TIMESTAMP NULL",
-        ]
-        .join(";"),
+        _ => crate::mysql_unsupported(),
     }
 }
 
 // ---------- 方言差异 ----------
 
-/// 三方言的少量差异收口：主键生成、当前时间。
+/// 两方言的少量差异收口：主键生成、当前时间。
 struct Dialect(DbBackend);
 
 impl Dialect {
-    /// 行级唯一主键：SQLite 取 16 字节随机 blob（实体按二进制解码），其余取 UUID。
+    /// 行级唯一主键：SQLite 取 16 字节随机 blob（实体按二进制解码），PG 取 UUID。
     fn new_id(&self) -> &'static str {
         match self.0 {
             DbBackend::Sqlite => "randomblob(16)",
             DbBackend::Postgres => "gen_random_uuid()",
-            _ => "UUID_TO_BIN(UUID())",
+            _ => crate::mysql_unsupported(),
         }
     }
 
@@ -309,7 +303,7 @@ impl Dialect {
         match self.0 {
             DbBackend::Sqlite => "strftime('%Y-%m-%dT%H:%M:%fZ','now')",
             DbBackend::Postgres => "now()",
-            _ => "UTC_TIMESTAMP()",
+            _ => crate::mysql_unsupported(),
         }
     }
 }
@@ -366,10 +360,11 @@ fn unique_on(table: &str, name: &str) -> IndexCreateStatement {
 // ---------- ① roles / perm_items 加列 ----------
 
 fn alter_roles(backend: DbBackend) -> Vec<TableAlterStatement> {
-    // SQLite 的 ADD COLUMN 默认值必须是常量；其余方言取当前时间
+    // SQLite 的 ADD COLUMN 默认值必须是常量；PG 取当前时间
     let created_at_default = match backend {
         DbBackend::Sqlite => Expr::val("2026-12-12T00:00:00Z"),
-        _ => Expr::cust("CURRENT_TIMESTAMP"),
+        DbBackend::Postgres => Expr::cust("CURRENT_TIMESTAMP"),
+        _ => crate::mysql_unsupported(),
     };
     let table = Alias::new("roles");
     vec![
@@ -534,7 +529,7 @@ fn create_team_members() -> TableCreateStatement {
 fn seed_perm_items(d: &Dialect) -> String {
     let mut sql = String::new();
     // 既有行按码前缀回填 kind；`org:manage` 已拆成三个码，连同角色绑定一并移除。
-    // 三方言幂等：NOT EXISTS 守卫。
+    // 两方言幂等：NOT EXISTS 守卫。
     sql.push_str("UPDATE perm_items SET kind = 1 WHERE code LIKE 'menu:%';");
     sql.push_str("DELETE FROM role_permissions WHERE perm_code = 'org:manage';");
     sql.push_str("DELETE FROM perm_items WHERE code = 'org:manage';");
@@ -587,7 +582,7 @@ const TEAM_OF_ROW: &str =
 /// 租户的属主候选人（`t` 是资源表别名）：原来的管理员优先，否则任取一个用户。
 const OWNER_OF_TENANT: &str = "(SELECT u.id FROM users u WHERE u.tenant_id = t.tenant_id ORDER BY u.is_admin DESC, u.created_at LIMIT 1)";
 
-/// PG / MySQL：先加可空的 `team_id`、带默认值的 `visibility`、可空的 `owner_user_id`。
+/// PG：先加可空的 `team_id`、带默认值的 `visibility`、可空的 `owner_user_id`。
 fn add_team_columns() -> Vec<TableAlterStatement> {
     let mut out = Vec::new();
     for &(table, with_owner) in RESOURCE_TABLES {
@@ -712,22 +707,26 @@ fn role_by_admin(admin_role: &str, member_role: &str) -> String {
     )
 }
 
-fn backfill(d: &Dialect, sqlite: bool) -> String {
+fn backfill(d: &Dialect, backend: DbBackend) -> String {
     let mut sql = String::new();
-    // PG / MySQL：team_id 与 owner 回填（SQLite 已在重建语句的搬数据里完成）
-    if !sqlite {
-        for &(table, with_owner) in RESOURCE_TABLES {
-            sql.push_str(&format!(
-                "UPDATE {table} t SET team_id = {team} WHERE t.team_id IS NULL;",
-                team = TEAM_OF_ROW,
-            ));
-            if with_owner {
+    // PG：team_id 与 owner 回填（SQLite 已在重建语句的搬数据里完成）
+    match backend {
+        DbBackend::Postgres => {
+            for &(table, with_owner) in RESOURCE_TABLES {
                 sql.push_str(&format!(
-                    "UPDATE {table} t SET owner_user_id = {owner} WHERE t.owner_user_id IS NULL;",
-                    owner = OWNER_OF_TENANT,
+                    "UPDATE {table} t SET team_id = {team} WHERE t.team_id IS NULL;",
+                    team = TEAM_OF_ROW,
                 ));
+                if with_owner {
+                    sql.push_str(&format!(
+                        "UPDATE {table} t SET owner_user_id = {owner} WHERE t.owner_user_id IS NULL;",
+                        owner = OWNER_OF_TENANT,
+                    ));
+                }
             }
         }
+        DbBackend::Sqlite => {}
+        _ => crate::mysql_unsupported(),
     }
     // 既有角色的显示名；旧 superadmin 角色连同绑定删除（role_permissions / user_roles 级联）
     sql.push_str("UPDATE roles SET name = code WHERE name = '';");
@@ -772,11 +771,13 @@ fn backfill(d: &Dialect, sqlite: bool) -> String {
 
 // ---------- ⑦ 收紧与索引 ----------
 
-/// PG / MySQL：`team_id`（及 `owner_user_id`）收紧 NOT NULL。SQLite 的新表 DDL 已带 NOT NULL。
+/// PG：`team_id`（及 `owner_user_id`）收紧 NOT NULL。SQLite 的新表 DDL 已带 NOT NULL。
 fn tighten_not_null(backend: DbBackend) -> Vec<TableAlterStatement> {
     let mut out = Vec::new();
-    if backend == DbBackend::Sqlite {
-        return out;
+    match backend {
+        DbBackend::Sqlite => return out,
+        DbBackend::Postgres => {}
+        _ => crate::mysql_unsupported(),
     }
     for &(table, with_owner) in RESOURCE_TABLES {
         out.push(
@@ -797,11 +798,13 @@ fn tighten_not_null(backend: DbBackend) -> Vec<TableAlterStatement> {
     out
 }
 
-/// PG / MySQL：到 `teams` / `users` 的外键。SQLite 的外键已内联在重建的新表 DDL 里。
+/// PG：到 `teams` / `users` 的外键。SQLite 的外键已内联在重建的新表 DDL 里。
 fn team_foreign_keys(backend: DbBackend) -> Vec<ForeignKeyCreateStatement> {
     let mut out = Vec::new();
-    if backend == DbBackend::Sqlite {
-        return out;
+    match backend {
+        DbBackend::Sqlite => return out,
+        DbBackend::Postgres => {}
+        _ => crate::mysql_unsupported(),
     }
     for &(table, with_owner) in RESOURCE_TABLES {
         out.push(fk(
@@ -824,12 +827,12 @@ fn team_foreign_keys(backend: DbBackend) -> Vec<ForeignKeyCreateStatement> {
     out
 }
 
-/// PG / MySQL：移除旧的租户前导唯一键。SQLite 上旧键随旧表消失。
+/// PG：移除旧的租户前导唯一键。SQLite 上旧键随旧表消失。
 ///
 /// 返工对照（WSL 集成测试发现 #4 迁移链 PG 缺陷）：init 的表内 `.unique()` 索引在
 /// PG 落为 **UNIQUE CONSTRAINT**（附带同名索引，被约束依赖）——`DROP INDEX` 被
 /// PG 拒绝（cannot drop index because other objects depend on it）。PG 分支改走
-/// `ALTER TABLE ... DROP CONSTRAINT IF EXISTS`；MySQL 唯一键即索引，保持 DROP INDEX。
+/// `ALTER TABLE ... DROP CONSTRAINT IF EXISTS`。
 fn drop_old_unique_keys(backend: DbBackend) -> Vec<String> {
     match backend {
         DbBackend::Postgres => vec![
@@ -838,17 +841,16 @@ fn drop_old_unique_keys(backend: DbBackend) -> Vec<String> {
         ],
         // SQLite：旧键随资源表关外键重建消失（步骤⑤ rebuild），无 DROP 面
         DbBackend::Sqlite => Vec::new(),
-        _ => vec![
-            "ALTER TABLE mcp_servers DROP INDEX uq_mcp_servers_tenant_slug".into(),
-            "ALTER TABLE skills DROP INDEX uq_skills_tenant_slug".into(),
-        ],
+        _ => crate::mysql_unsupported(),
     }
 }
 
-/// PG / MySQL：团队前导唯一键 `(team_id, slug)`。SQLite 上已内联在重建的新表 DDL 里。
+/// PG：团队前导唯一键 `(team_id, slug)`。SQLite 上已内联在重建的新表 DDL 里。
 fn create_team_unique_keys(backend: DbBackend) -> Vec<IndexCreateStatement> {
-    if backend == DbBackend::Sqlite {
-        return Vec::new();
+    match backend {
+        DbBackend::Sqlite => return Vec::new(),
+        DbBackend::Postgres => {}
+        _ => crate::mysql_unsupported(),
     }
     vec![
         unique_on("mcp_servers", "uq_mcp_servers_team_slug"),
@@ -872,7 +874,7 @@ fn drop_old_list_indexes() -> Vec<IndexDropStatement> {
     ]
 }
 
-/// 团队前导列表索引（三方言）。
+/// 团队前导列表索引（两方言）。
 fn create_team_list_indexes() -> Vec<IndexCreateStatement> {
     vec![
         Index::create()

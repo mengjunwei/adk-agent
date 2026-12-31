@@ -62,7 +62,7 @@ cargo run -p wire --bin export_ts   # 直写 apps/web/src/api/types/（前端唯
 - **crates/http-api**（axum 唯一入口）：`build_router` 组装全部路由（routes/ 一域一文件）与中间件链（CORS → Origin 白名单 → audit_mw 审计）。响应统一信封 `{code,message,data}`；错误码分段唯一出口在 `util::ErrorCode`（0 成功 / 1000 参数 / 2000 认证 / 3000 权限 / 4000 业务——子段含 4301 模型、4701-4705 组织保护规则 / 5000 数据库 / 6000 上游 / 9000 内部）——新增错误码先在分段表登记。
 - **组织权限层（authn/authz/tenant_team）**：权限码 `域:动作` 分菜单类/资源类，三作用域（平台/租户/团队），字面源 `auth::authz::perms::CATALOG`；判定经 GrantsBook（用户+作用域 30s 缓存、epoch 即时失效；实例级 grants viewer/editor 不缓存，撤销即时生效）。**成员行是权限唯一入口，平台管理员对租户/团队资源无隐式旁路**。组织写面在 `auth::authz::tenant_team::TenantTeamService`（默认租户/团队/项目播种、保护规则 4701-4705）。db-core TenantScope 统一注入 tenant_id 与软删过滤——查询勿绕过它手写租户条件。
 - **GLOBALVIEW 聚合列表口径**（QA-DEF-P3-GLOBALVIEW）：providers/mcp_servers/skills/projects 等资源域的跨团队聚合列表 = 用户所在团队集 × 行级可见性（TEAM ∨ own ∨ 团队 manage ∨ grant），行内带 teamId 供前端 join；新增聚合端点照此口径实现（范例 `routes/providers.rs`）。
-- **SeaORM + 迁移链**：`crates/db-migration` 单向追加式编号迁移（mYYYYMMDD_NNNNNN_*，当前 17 层）；server 启动自动迁移，admin-cli migrate 显式执行。迁移测试一律临时库；MySQL/PG 方言由 CI db-matrix 容器矩阵覆盖。
+- **SeaORM + 迁移链**：`crates/db-migration` 单向追加式编号迁移（mYYYYMMDD_NNNNNN_*，当前 22 层）；server 启动自动迁移，admin-cli migrate 显式执行。迁移测试一律临时库；PG 方言由 CI db-matrix 容器矩阵覆盖（MySQL 支持已下线：仅 SQLite/PostgreSQL 两方言）。
 - **wire 协议**：前后端唯一类型源——REST DTO + SSE 事件枚举（tag snake_case、字段 camelCase）+ `PROTOCOL_VERSION`（SSE 加变体须 bump，当前 v8；纯 REST 域变更不 bump，由反向断言锁定）。契约改动流程：改 wire → 再生两处 TS 产物 → 前端 `api/client.ts` 增方法 → 产物随批提交。
 - **feature 门控**：能力域（cluster/skill/board/goal…）走 Cargo feature + 配置 kill switch；未装配域零上报 capabilities，且迁移恒建全表（schema 不随 feature 裁剪）。
 

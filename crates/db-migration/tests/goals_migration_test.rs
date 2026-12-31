@@ -1,5 +1,5 @@
 //! goals 五态表迁移测试（建表+默认值 / 单会话单 goal 唯一键 / CHECK 约束）。
-//! SQLite 本地必跑段；MySQL/PG 侧 DDL 由 matrix_test 迁移 roundtrip 覆盖。
+//! SQLite 本地必跑段；PG 侧 DDL 由 matrix_test 迁移 roundtrip 覆盖（MySQL 支持已下线）。
 //! 断言形态照 migration_test.rs：panic! 断言，禁 unwrap/expect。
 use sea_orm::{ConnectionTrait, DatabaseConnection, QueryResult, Statement};
 

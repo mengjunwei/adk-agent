@@ -25,24 +25,16 @@ impl MigrationTrait for Migration {
         let backend = manager.get_database_backend();
         // 一句话语义：空表 ADD COLUMN NOT NULL + FK Restrict（零存量——无回填/无删行）
         let col_type = match backend {
-            DbBackend::MySql => "CHAR(36)",
             DbBackend::Sqlite => "uuid_text",
             DbBackend::Postgres => "uuid",
-            _ => return Err(DbErr::Custom("unsupported backend".into())),
+            _ => crate::mysql_unsupported(),
         };
         exec(
             manager,
-            match backend {
-                DbBackend::MySql => format!(
-                    "ALTER TABLE sessions ADD COLUMN provider_id {col_type} NOT NULL, \
-                     ADD CONSTRAINT fk_sessions_provider FOREIGN KEY (provider_id) \
-                     REFERENCES llm_providers(id) ON DELETE Restrict;"
-                ),
-                _ => format!(
-                    "ALTER TABLE sessions ADD COLUMN provider_id {col_type} NOT NULL \
-                     REFERENCES llm_providers(id) ON DELETE Restrict;"
-                ),
-            },
+            format!(
+                "ALTER TABLE sessions ADD COLUMN provider_id {col_type} NOT NULL \
+                 REFERENCES llm_providers(id) ON DELETE Restrict;"
+            ),
         )
         .await?;
         manager
@@ -69,21 +61,15 @@ impl MigrationTrait for Migration {
             )
             .await?;
         let backend = manager.get_database_backend();
-        if backend == DbBackend::MySql {
-            exec(
-                manager,
-                String::from(
-                    "ALTER TABLE sessions DROP FOREIGN KEY fk_sessions_provider, \
-                     DROP COLUMN provider_id;",
-                ),
-            )
-            .await?;
-        } else {
-            exec(
-                manager,
-                String::from("ALTER TABLE sessions DROP COLUMN provider_id;"),
-            )
-            .await?;
+        match backend {
+            DbBackend::Sqlite | DbBackend::Postgres => {
+                exec(
+                    manager,
+                    String::from("ALTER TABLE sessions DROP COLUMN provider_id;"),
+                )
+                .await?;
+            }
+            _ => crate::mysql_unsupported(),
         }
         Ok(())
     }

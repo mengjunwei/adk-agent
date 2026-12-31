@@ -63,7 +63,7 @@ pub async fn serve_cluster(
     shutdown: CancellationToken,
 ) -> AppResult<ServerHandle> {
     // 0) config 校验（spec 装配顺序第 0 步，与 serve_solo 同源；§5.5 profile × 段
-    //    交叉校验——cluster 必须 mysql/postgres + s3 + redis。缺此步 cluster 节点可用
+    //    交叉校验——cluster 必须 postgres + s3 + redis。缺此步 cluster 节点可用
     //    sqlite backend 静默启动，运行期才在共享协调面上暴露不一致，故必须在入口拒绝）
     cfg.validate()?;
     // 1) 节点身份：数据目录隔离号（ADK_NODE_ID）+ 节点 UUID（ADK_NODE_UUID 或

@@ -6925,15 +6925,16 @@ mod tests {
         assert!(store.is_some(), "enabled 时必须产出 store 挂点");
     }
 
-    /// M3 修复回归锁（cluster 面）：scheduler.enabled + mysql 业务库 → 装配点防御
-    /// 性拒绝（仅 postgres；config::validate 已在加载期拦，此处锁装配点不静默）。
+    /// 装配点防御回归锁（cluster 面）：scheduler.enabled + 非 postgres 业务库（此处
+    /// 取 sqlite）→ 装配点显式拒绝并指明 postgres（config::validate 已在加载期拦；
+    /// 此处锁装配点不静默。MySQL 支持已下线，原 mysql 示例由 validate 先拒）。
     #[tokio::test]
-    async fn schedule_store_cluster_mysql_rejected() {
+    async fn schedule_store_cluster_non_postgres_rejected() {
         let cfg = config::AppConfig {
             profile: config::Profile::Cluster,
             database: Some(config::DatabaseSection {
-                backend: "mysql".into(),
-                dsn: "mysql://u:p@127.0.0.1:1/adk".into(),
+                backend: "sqlite".into(),
+                dsn: "sqlite://adk.db".into(),
             }),
             scheduler: config::SchedulerSection {
                 enabled: true,
@@ -6946,11 +6947,11 @@ mod tests {
             Err(util::AppError::Invalid(msg)) => {
                 assert!(
                     msg.contains("postgres"),
-                    "cluster+mysql+scheduler 必须显式拒绝且指明 postgres：{msg}"
+                    "cluster+scheduler+非 postgres 必须显式拒绝且指明 postgres：{msg}"
                 );
             }
             other => panic!(
-                "cluster+mysql+scheduler 必须归 Invalid（实际：{}）",
+                "cluster+scheduler+非 postgres 必须归 Invalid（实际：{}）",
                 other
                     .err()
                     .map(|e| e.to_string())

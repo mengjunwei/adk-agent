@@ -13,7 +13,6 @@ workspace = true
 # 后端门控透传（与 mcp-admin/db-core 惯例一致：db-core.connect 按编译期 feature 选择后端）
 default = ["sqlite"]
 sqlite = ["db-core/sqlite", "db-entities/sqlite"]
-mysql = ["db-core/mysql", "db-entities/mysql"]
 postgres = ["db-core/postgres", "db-entities/postgres"]
 
 [dependencies]

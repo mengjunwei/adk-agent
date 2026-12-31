@@ -12,7 +12,6 @@ workspace = true
 [features]
 default = ["sqlite"]
 sqlite = ["sea-orm-migration/sqlx-sqlite", "db-core/sqlite"]
-mysql = ["sea-orm-migration/sqlx-mysql", "db-core/mysql"]
 postgres = ["sea-orm-migration/sqlx-postgres", "db-core/postgres", "dep:sqlx"]
 test-support = []
 

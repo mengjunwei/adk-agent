@@ -32,7 +32,7 @@ impl Default for ServerSection {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, rename_all = "lowercase")]
 pub struct DatabaseSection {
-    pub backend: String, // "sqlite" | "mysql" | "postgres"
+    pub backend: String, // "sqlite" | "postgres"（mysql 已下线，见 AppConfig::validate）
     #[serde(default)]
     pub dsn: String,
 }
@@ -1010,6 +1010,16 @@ impl AppConfig {
         self.retry_reflect.validate()?;
         // ha 段：TTL 下限保护（接管窗口失真防护）
         self.ha.validate()?;
+        // MySQL 支持已下线（owner 2026-12-31 裁定）：任何 profile 下显式拒绝并给出
+        // 明确文案（不落入 profile 通用白名单报错，便于存量配置排障）
+        if let Some(db) = &self.database
+            && db.backend == "mysql"
+        {
+            return Err(AppError::Invalid(
+                "数据库后端 mysql 已下线（仅支持 sqlite/postgres），请将 [database] backend 改为 postgres"
+                    .into(),
+            ));
+        }
         match self.profile {
             Profile::Solo => {
                 if let Some(db) = &self.database
@@ -1028,22 +1038,16 @@ impl AppConfig {
                         "profile=cluster 必须配置 [database]".into(),
                     ));
                 };
-                if !matches!(db.backend.as_str(), "mysql" | "postgres") {
+                if db.backend != "postgres" {
                     return Err(AppError::Invalid(format!(
-                        "profile=cluster 数据库后端必须是 mysql/postgres，实际 {}",
+                        "profile=cluster 数据库后端必须是 postgres，实际 {}",
                         db.backend
                     )));
                 }
                 // scheduler 触发层（集群审查 M3 修复 + §⑤ 模式推广②）：cluster 态
                 // schedule store 落共享库（[database] dsn），框架 schedule store 仅
-                // postgres 后端——mysql 业务库 + scheduler.enabled 的组合在装配层
-                // 无法成立，加载期显式拒绝（不静默不生效）
-                if self.scheduler.enabled && db.backend != "postgres" {
-                    return Err(AppError::Invalid(format!(
-                        "profile=cluster 的 scheduler 落共享库且仅支持 postgres（[database] backend），实际 {}",
-                        db.backend
-                    )));
-                }
+                // postgres 后端——cluster 后端白名单已收窄为仅 postgres，此处由上方
+                // 校验兜住（原 mysql+cluster 组合已随 MySQL 下线不复存在）。
                 if self.storage.as_ref().map(|s| s.backend.as_str()) != Some("s3") {
                     return Err(AppError::Invalid(
                         "profile=cluster 存储后端必须是 s3".into(),

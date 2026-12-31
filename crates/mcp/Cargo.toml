@@ -12,13 +12,12 @@ workspace = true
 [features]
 # admin 模块（原 mcp-admin crate，item 160 期 4 并入）门控：默认关——管理面
 # （mcp_servers CRUD/加密/失效广播）随消费方 feature 显式开启（server-core 的
-# mcp feature、admin-cli/plugin 显式 features）。db 后端经 sqlite/mysql/postgres
+# mcp feature、admin-cli/plugin 显式 features）。db 后端经 sqlite/postgres
 # 转发（原 mcp-admin default=["sqlite"] 由消费方与 admin 一并显式开）。
 default = []
 admin = ["dep:db-core", "dep:db-entities", "dep:sea-orm", "dep:bus", "dep:wire",
     "dep:uuid", "dep:chrono", "util/crypto"]
 sqlite = ["db-core/sqlite", "db-entities/sqlite"]
-mysql = ["db-core/mysql", "db-entities/mysql"]
 postgres = ["db-core/postgres", "db-entities/postgres"]
 test-support = []
 

@@ -76,12 +76,25 @@ impl MigratorTrait for Migrator {
     }
 }
 
+/// 迁移体分支兜底：MySQL 支持已下线（owner 2026-12-31 裁定），迁移链仅支持
+/// SQLite/PostgreSQL 两方言。
+///
+/// 选型说明（复读而非静默）：`sea_orm::DatabaseBackend` 为 `#[non_exhaustive]`
+/// 外部枚举，`MySql` 变体编译期恒在、无法用 feature 从类型上排除；而 config
+/// 加载校验（`config::AppConfig::validate`）与连接工厂（`db_core::Database::connect`）
+/// 已在入口显式拒绝 mysql 后端。迁移体各 match 的 `_` 臂统一落本函数——正常
+/// 路径不可达，一旦有装配回归（绕过入口校验直接构造 MySql 连接）立即 fail-fast
+/// panic，而不是静默落入 SQLite/PostgreSQL 的 SQL 分支产生错方言 DDL。
+pub(crate) fn mysql_unsupported() -> ! {
+    unreachable!("MySQL 支持已下线（仅支持 sqlite/postgres）：迁移链不应收到 MySql 后端")
+}
+
 /// 迁移入口（server-core 启动第 3 步：db(迁移校验)，设计 §5.1）。
 ///
 /// 并发首启（全新空库多进程同时起）串行化：PG 后端先在同一池上取会话级
 /// `pg_advisory_lock` 再跑 `Migrator::up`，迁移体无论成败都显式解锁（`Drop` 兜底
 /// 关物理连接释放会话锁）——QA P1 A1 已 CONFIRMED 的 `seaql_migrations` 建表竞态
-/// 修法。SQLite/MySQL 后端零改动（SQLite 单写者 + busy_timeout 已覆盖）。
+/// 修法。SQLite 后端零改动（SQLite 单写者 + busy_timeout 已覆盖）。
 pub async fn migrate(db: &db_core::Database) -> AppResult<()> {
     migrate_with(db, lock::PgMigrationLock::new(db)).await
 }
@@ -118,18 +131,14 @@ pub async fn verify_partitioned_tables(db: &db_core::Database) -> AppResult<()> 
     use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
     let backend = db.backend();
     let sql = match backend {
-        DatabaseBackend::MySql => {
-            "SELECT COUNT(DISTINCT table_name) FROM information_schema.partitions \
-             WHERE table_schema = DATABASE() \
-             AND table_name IN ('session_events','audit_logs') AND partition_name IS NOT NULL;"
-        }
         DatabaseBackend::Postgres => {
             "SELECT COUNT(*) FROM pg_partitioned_table pt \
              JOIN pg_class c ON c.oid = pt.partrelid \
              WHERE c.relname IN ('session_events','audit_logs');"
         }
-        // SQLite（及未来后端）：无分区诉求，直接通过
-        _ => return Ok(()),
+        // SQLite：无分区诉求，直接通过
+        DatabaseBackend::Sqlite => return Ok(()),
+        _ => mysql_unsupported(),
     };
     let n: i64 = db
         .conn()

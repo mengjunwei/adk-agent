@@ -1,6 +1,6 @@
-//! MySQL/PG 迁移矩阵（设计 §2.1 规范 11：CI 三库矩阵；DDL 先 MySQL 实测）。
-//! 本地：ADK_TEST_MYSQL_DSN / ADK_TEST_PG_DSN 未设置时跳过。
-//! CI：Task 12 的 services 容器注入 DSN（CI job 使用固定测试库 adk_test，由 job 一次性创建）。
+//! PG 迁移矩阵（设计 §2.1 规范 11；MySQL 支持已下线，原三库矩阵收窄为 PG 容器段 +
+//! 本地 SQLite 段）。本地：ADK_TEST_PG_DSN 未设置时跳过。
+//! CI：db-matrix job 的 postgres 容器注入 DSN（固定测试库 adk_test，由 job 一次性创建）。
 //!
 //! DF-2 回归面（QA P2-D F15，PG/SQLite 面；MySQL 支持已按 owner 2026-12-31 裁定
 //! 下线，DF-2 不留 MySQL 断言）：board 订阅 target 列文本型——PG 新装路径列型
@@ -218,7 +218,7 @@ async fn roundtrip(cfg: config::DatabaseSection) {
     let Ok(()) = migrate(&db).await else {
         panic!("矩阵库迁移失败")
     };
-    // 抽查分区表存在（MySQL：information_schema.partitions；PG：pg_partitioned_table）
+    // 抽查分区表存在（PG：pg_partitioned_table）
     let ok = db_migration::verify_partitioned_tables(&db).await.is_ok();
     assert!(
         ok,
@@ -234,17 +234,6 @@ async fn roundtrip(cfg: config::DatabaseSection) {
     // DF-2：存量表 ALTER 路径断言（PG 面；down 后手工复刻旧 schema）
     if is_pg {
         assert_target_text_legacy_upgrade(&db).await;
-    }
-}
-
-#[tokio::test]
-async fn mysql_migration_roundtrip() {
-    if let Some(dsn) = dsn("ADK_TEST_MYSQL_DSN") {
-        roundtrip(config::DatabaseSection {
-            backend: "mysql".into(),
-            dsn,
-        })
-        .await;
     }
 }
 

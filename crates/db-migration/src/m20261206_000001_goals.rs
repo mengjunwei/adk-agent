@@ -53,9 +53,9 @@ enum Sessions {
 }
 
 fn create_goals() -> TableCreateStatement {
-    // 三库单一生成器通吃（同 init 的 sessions 表）：无分区诉求、无 nullable-unique、
-    // 无哨兵默认值——uuid/timestamp_with_time_zone 列由 sea_query 按后端渲染
-    // （MySQL binary(16)/timestamp、PG uuid/timestamptz、SQLite text）
+    // 两方言单一生成器通吃（同 init 的 sessions 表；MySQL 支持已下线）：无分区诉求、
+    // 无 nullable-unique、无哨兵默认值——uuid/timestamp_with_time_zone 列由
+    // sea_query 按后端渲染（PG uuid/timestamptz、SQLite text）
     Table::create()
         .table(Goals::Table)
         .if_not_exists()

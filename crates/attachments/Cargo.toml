@@ -19,7 +19,6 @@ artifact = ["dep:db-core", "dep:db-entities", "dep:sea-orm", "dep:transcript",
     "dep:wire", "dep:adk-artifact", "dep:sha2", "dep:hex", "dep:chrono", "dep:tokio",
     "dep:tracing", "sqlite"]
 sqlite = ["db-core/sqlite", "db-entities/sqlite"]
-mysql = ["db-core/mysql", "db-entities/mysql"]
 postgres = ["db-core/postgres", "db-entities/postgres"]
 test-support = []
 
