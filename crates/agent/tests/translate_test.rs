@@ -40,9 +40,10 @@ fn partial_text_becomes_delta_without_row() {
 }
 
 #[test]
-fn final_text_supplements_delta_and_keeps_full_row() {
+fn final_text_supplements_delta_without_duplicate_row() {
     // 非流式模型形态：终态前无 partial 前置 → push 原样返回全文 → 补发 TextDelta 全文
-    //（审查 I1："终态不重发"的前提——增量已发过全文——对非流式不成立）
+    //（审查 I1："终态不重发"的前提——增量已发过全文——对非流式不成立）。
+    // DF-5：终态正文由 Runner codec 行独占持久化，翻译层不再产重复业务 MESSAGE 行。
     let ev = event(
         Content::new("model").with_text("完整回答"),
         EventActions::default(),
@@ -50,24 +51,11 @@ fn final_text_supplements_delta_and_keeps_full_row() {
     let mut deltas = EventTextDeltas::default();
     let outs = plan(&ev, "run-1", &mut deltas, 128_000, None);
     assert!(
-        outs.iter().any(|o| o
-            .row
-            .as_ref()
-            .map(|r| r.kind == transcript::EventKind::MESSAGE)
-            .unwrap_or(false)),
-        "终态文本落 MESSAGE 行"
+        outs.iter().all(|o| o.row.is_none()),
+        "终态正文不产业务行（Runner codec 行独占持久化）：{:?}",
+        outs.iter().filter(|o| o.row.is_some()).count()
     );
-    // 落库行应为完整正文（会话历史），而非增量后缀
-    let row = outs
-        .iter()
-        .find_map(|o| {
-            o.row
-                .as_ref()
-                .filter(|r| r.kind == transcript::EventKind::MESSAGE)
-        })
-        .unwrap_or_else(|| panic!("MESSAGE 行必产"));
-    assert_eq!(row.text.as_deref(), Some("完整回答"));
-    // SSE 补发全文：客户端拼接 == 落库全文
+    // SSE 补发全文：客户端拼接 == 落库全文（codec 行 text 列同源）
     let joined: String = outs
         .iter()
         .filter_map(|o| match o.sse.as_ref() {
@@ -106,18 +94,9 @@ fn streamed_final_supplements_only_suffix() {
         })
         .collect();
     assert_eq!(joined, "你好，我是助手", "客户端拼接 == 全文");
-    let row = outs
-        .iter()
-        .find_map(|o| {
-            o.row
-                .as_ref()
-                .filter(|r| r.kind == transcript::EventKind::MESSAGE)
-        })
-        .unwrap_or_else(|| panic!("终态必落 MESSAGE 行"));
-    assert_eq!(
-        row.text.as_deref(),
-        Some("你好，我是助手"),
-        "MESSAGE 行存原始全文"
+    assert!(
+        outs.iter().all(|o| o.row.is_none()),
+        "流式终态同样不产业务 MESSAGE 行（codec 行独占落库）"
     );
 }
 
@@ -150,17 +129,13 @@ fn final_delta_empty_when_suffix_fully_emitted() {
         .count();
     assert_eq!(final_deltas, 0, "后缀已发完时终态不补发");
     assert!(
-        outs.iter().any(|o| o
-            .row
-            .as_ref()
-            .map(|r| r.kind == transcript::EventKind::MESSAGE)
-            .unwrap_or(false)),
-        "MESSAGE 行仍落全文"
+        outs.iter().all(|o| o.row.is_none()),
+        "后缀已发完时终态仍不产业务行（正文由 codec 行落库）"
     );
 }
 
 #[test]
-fn thinking_delta_and_final_thinking_row() {
+fn thinking_delta_and_final_thinking_without_duplicate_row() {
     // partial thinking → ThinkingDelta，不落库
     let mut resp = LlmResponse::new(Content {
         role: "model".into(),
@@ -182,7 +157,8 @@ fn thinking_delta_and_final_thinking_row() {
     );
     assert!(outs.iter().all(|o| o.row.is_none()));
 
-    // 终态 thinking → THINKING 行全文 + 补发 ThinkingDelta（非流式形态 effective 即全文）
+    // 终态 thinking → 补发 ThinkingDelta（非流式形态 effective 即全文）；不产 THINKING
+    // 业务行（同一事件由 Runner codec 行独占落库——meta.parts 承载 Thinking）
     let ev_final = event(
         Content {
             role: "model".into(),
@@ -195,22 +171,9 @@ fn thinking_delta_and_final_thinking_row() {
     );
     let outs = plan(&ev_final, "run-1", &mut deltas, 128_000, None);
     assert!(
-        outs.iter().any(|o| o
-            .row
-            .as_ref()
-            .map(|r| r.kind == transcript::EventKind::THINKING)
-            .unwrap_or(false)),
-        "终态 thinking 落 THINKING 行"
+        outs.iter().all(|o| o.row.is_none()),
+        "终态 thinking 不产业务 THINKING 行（codec 行独占落库）"
     );
-    let think_row = outs
-        .iter()
-        .find_map(|o| {
-            o.row
-                .as_ref()
-                .filter(|r| r.kind == transcript::EventKind::THINKING)
-        })
-        .unwrap_or_else(|| panic!("THINKING 行必产"));
-    assert_eq!(think_row.text.as_deref(), Some("完整推理"));
     let joined: String = outs
         .iter()
         .filter_map(|o| match o.sse.as_ref() {
@@ -225,7 +188,7 @@ fn thinking_delta_and_final_thinking_row() {
 }
 
 #[test]
-fn tool_call_maps_to_started_and_row() {
+fn tool_call_maps_to_started_without_duplicate_row() {
     let ev = Event {
         llm_response: LlmResponse::new(Content {
             role: "model".into(),
@@ -245,12 +208,10 @@ fn tool_call_maps_to_started_and_row() {
         _ => false,
     });
     assert!(started, "工具调用下发 ToolCallStarted");
-    assert!(outs.iter().any(|o| {
-        o.row
-            .as_ref()
-            .map(|r| r.kind == transcript::EventKind::TOOL_CALL)
-            .unwrap_or(false)
-    }));
+    assert!(
+        outs.iter().all(|o| o.row.is_none()),
+        "工具调用不产重复业务 TOOL_CALL 行（Runner codec 行 meta.parts 承载 FunctionCall）"
+    );
 }
 
 #[test]
@@ -286,12 +247,10 @@ fn tool_result_maps_to_finished_with_error_flag() {
         _ => false,
     });
     assert!(response_hit, "ToolCallFinished 必须携带 response 原值");
-    assert!(outs.iter().any(|o| {
-        o.row
-            .as_ref()
-            .map(|r| r.kind == transcript::EventKind::TOOL_RESULT)
-            .unwrap_or(false)
-    }));
+    assert!(
+        outs.iter().all(|o| o.row.is_none()),
+        "工具结果不产重复业务 TOOL_RESULT 行（Runner codec 行 meta.parts 承载 FunctionResponse）"
+    );
 }
 
 #[test]
@@ -548,7 +507,8 @@ fn lifecycle_row_carries_run_id_meta() {
 #[test]
 fn outbound_option_semantics_hold() {
     // Outbound 的 Option 组合语义：partial 只产 SSE 不落库（row 全 None）；
-    // 终态产 row 落库（sse/row 双 Option 各司其职）
+    // 模型终态实测同样仅产 SSE（codec 行独占持久化，DF-5）——row Option 只服务
+    // USAGE/审批/压缩/steer 业务语义行
     let mut resp = LlmResponse::new(Content::new("model").with_text("增量"));
     resp.partial = true;
     resp.turn_complete = false;

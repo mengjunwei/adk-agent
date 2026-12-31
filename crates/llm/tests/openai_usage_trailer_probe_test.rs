@@ -1,8 +1,12 @@
 //! P2-A3 复现探针（集群批次 2 设计 §A-3「复现探针」步）：provider 流尾 usage
 //! 尾帧（`choices: []`）是否在 adk-model 3.1.0 `OpenAICompatible::generate_content`
-//! 流式路径产生**第二条**非 partial 终态 LlmResponse——QA 合并回归轮 transcript
-//! 双行（同 digest 同 S3 对象）的上游嫌疑位点钉死（我方 translate.rs:22-26 契约
-//! 「终态正文只产行」经 executor 逐终态事件落行，双行 ⇒ 流里出现两个终态事件）。
+//! 流式路径产生**第二条**非 partial 终态 LlmResponse。
+//!
+//! 后续定位结论（DF-5 收口）：transcript 双行与 usage 尾帧无关——是 Runner codec 行
+//! （`session-store::store::codec::event_to_row`）与 translate 泵业务行对**同一**终态
+//! 事件的二次落库（任何终态模型输出均双行；P1 无尾帧 mock 证据已见双行）。本探针
+//! 继续锁定上游单终态 + `with_terminal_usage` 吸收闸语义；translate 侧已停止为模型
+//! 输出事件产重复业务行（`crates/agent/src/translate.rs` 头注）。
 //!
 //! 回放序列 = WSL `p1_mock_llm.py` P5 起 mock usage 尾帧补丁的精确形态（与
 //! `.bak-p5qa` diff 实证）：文本增量 → finish 帧（`usage:null`）→

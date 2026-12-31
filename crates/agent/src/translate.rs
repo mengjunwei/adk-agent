@@ -2,9 +2,19 @@
 //!
 //! 增量语义：`EventTextDeltas::push(&event) -> Cow<Event>`（adk-core 3.0.0 event_stream.rs）
 //! ——partial 事件的 parts 即增量，终态事件返回"仅新增后缀"的副本；此前无 partial 前置
-//! （非流式模型）时终态原样返回全文。终态文本落库存**原始全文**（会话历史完整性），
-//! SSE 侧把 push 换算出的 effective 非空部分**补发** TextDelta/ThinkingDelta（后缀或
-//! 全文）——"终态不重发"的前提（增量已发过全文）对非流式模型不成立（审查 I1）。
+//! （非流式模型）时终态原样返回全文。SSE 侧把 push 换算出的 effective 非空部分**补发**
+//! TextDelta/ThinkingDelta（后缀或全文）——"终态不重发"的前提（增量已发过全文）对
+//! 非流式模型不成立（审查 I1）。
+//!
+//! 落库所有权（DF-5 收口）：模型输出事件（终态 MESSAGE/THINKING/TOOL_CALL/TOOL_RESULT）
+//! 由 adk-runner 在 yield 前经 SessionService 持久化为 codec 行（`session-store`
+//! `codec::event_to_row`，meta=RowMeta 含 invocation_id/actions/parts/usage）——会话历史
+//! 重建（`row_to_event`）与回放 UI（前端双形态解析）均消费该行。本层**不再**为这些
+//! 事件产业务行：此前 executor 泵流对同一事件二次落库，导致每 run 2 条逐字节相同的
+//! assistant MESSAGE 行（>64KB 时两行同 digest 同 content_ref）与工具行双写——与
+//! provider usage 尾帧无关，是双写者并存所致（QA DF-5）。本层仅保留 UI/审计所需的
+//! 非模型输出业务语义行：USAGE（含 window 快照）、APPROVAL_REQUESTED（审批卡业务
+//! 形态，回放侧跳过 codec 审批行）、COMPACTED、STEER。
 use std::sync::OnceLock;
 
 use adk_core::{Event, EventTextDeltas};
@@ -19,11 +29,12 @@ fn preview_governor() -> &'static tools::OutputGovernor {
     GOVERNOR.get_or_init(|| tools::OutputGovernor::new(500, util::redact::Redactor::new()))
 }
 
-/// 一条翻译产出：可选 SSE 事件 + 可选落库行（partial 只产 SSE、终态正文只产行）。
+/// 一条翻译产出：可选 SSE 事件 + 可选落库行（partial 只产 SSE；终态正文/思考/工具
+/// 事件由 Runner codec 行落库，本层只产 SSE；USAGE/审批/压缩/steer 仍产业务行）。
 pub struct Outbound {
     /// None = 本次产出仅落库、无 SSE 下发（终态全文不重发）。
     pub sse: Option<SseEvent>,
-    /// None = partial 增量不落库。
+    /// None = partial 增量不落库，或模型输出事件由 Runner codec 行独占持久化。
     pub row: Option<NewSessionEvent>,
 }
 
@@ -66,23 +77,23 @@ pub fn plan(
     let mut out = Vec::new();
     let is_partial = event.llm_response.partial;
 
-    // ① 文本/思考（partial 走增量 SSE；终态落库原始全文 + 补发 effective 增量 SSE）。
+    // ① 文本/思考（partial 走增量 SSE；终态补发 effective 增量 SSE；两份均不产业务行）。
     // 仅处理模型输出：user 事件（steering 注入的 user turn）文本经 Runner codec 行
-    // 持久化，混入此处会以 TextDelta 下发并落 MESSAGE 行（role=ASSISTANT）污染正文流
+    // 持久化，混入此处会以 TextDelta 下发污染正文流
     // push 同时维护适配器状态（终态"替换式"文本的后缀剥离仍由其负责）
     let pushed = deltas.push(event);
     let effective: &Event = &pushed;
     let is_model_output = event.author != "user";
     // 停靠占位事件文本抑制（真机 UI 测试实证）：tool_confirmation 事件的 text 是
     // 框架生成的停靠占位句（"Tool confirmation required..."——goal worker 同款
-    // 前缀过滤的结构化形态），经 TextDelta/MESSAGE 行下发会以助手消息气泡呈现
+    // 前缀过滤的结构化形态），经 TextDelta 下发会以助手消息气泡呈现
     // （审批卡下方出现占位句）。审批卡面已由 SSE approval_requested 帧承担——
-    // 该事件文本整体抑制（delta 不发、正文行不落）
+    // 该事件文本整体抑制（delta 不发）
     let is_hold_placeholder = event.actions.tool_confirmation.is_some();
-    let mut text_chunks: Vec<String> = Vec::new();
-    let mut think_chunks: Vec<String> = Vec::new();
     if is_partial && is_model_output && !is_hold_placeholder {
         // partial 事件 push 返回 Borrowed 自身，parts 即增量
+        let mut text_chunks: Vec<String> = Vec::new();
+        let mut think_chunks: Vec<String> = Vec::new();
         collect_text(effective, &mut text_chunks, &mut think_chunks);
         for t in text_chunks {
             out.push(Outbound {
@@ -97,9 +108,12 @@ pub fn plan(
             });
         }
     } else if is_model_output && !is_hold_placeholder {
-        // 终态：正文用原始事件全文落库（历史完整性）；SSE 用 push 换算出的 effective
-        // 补发——非流式模型（无 partial 前置）effective 即全文，流式为未发后缀，后缀
-        // 已发完（空）则不补发（审查 I1：客户端拼接正文 == 落库全文）
+        // 终态：SSE 用 push 换算出的 effective 补发——非流式模型（无 partial 前置）
+        // effective 即全文，流式为未发后缀，后缀已发完（空）则不补发（审查 I1：客户端
+        // 拼接正文 == 落库全文）。正文/思考**不再产业务 MESSAGE/THINKING 行**：同一
+        // 非 partial 事件已被 Runner 在 yield 前保存为 codec 行（RowMeta，全文进 text
+        // 列、Thinking 进 meta.parts）——再落业务行即 DF-5 双行（同文本两次落库/
+        // >64KB 两行同 digest 同 content_ref）。
         let mut sse_text: Vec<String> = Vec::new();
         let mut sse_think: Vec<String> = Vec::new();
         collect_text(effective, &mut sse_text, &mut sse_think);
@@ -115,50 +129,25 @@ pub fn plan(
                 row: None,
             });
         }
-        collect_text(event, &mut text_chunks, &mut think_chunks);
-        // 落库正文按 parts 原序拼接、不加分隔（流式累积事件的 parts=[已发前缀, 未发后缀]，
-        // 加换行会破坏"客户端 SSE 拼接 == 落库全文"的收敛关系，审查 I1）
-        if !text_chunks.is_empty() {
-            out.push(Outbound {
-                sse: None,
-                row: Some(row_text(
-                    EventKind::MESSAGE,
-                    &text_chunks.concat(),
-                    Some(EventRole::ASSISTANT),
-                )),
-            });
-        }
-        if !think_chunks.is_empty() {
-            out.push(Outbound {
-                sse: None,
-                row: Some(row_text(
-                    EventKind::THINKING,
-                    &think_chunks.concat(),
-                    Some(EventRole::ASSISTANT),
-                )),
-            });
-        }
     }
 
-    // ② 工具调用/结果
+    // ② 工具调用/结果（SSE 仍下发；落库由 Runner codec 行独占——codec 行 meta.parts
+    // 的 FunctionCall/FunctionResponse 承载工具名/参数/响应，回放 UI 按双形态解析消费
+    // codec 行，再落业务 TOOL_CALL/TOOL_RESULT 行即同事件双写）
     for call in effective.tool_calls() {
         // 3.0.0 的 call_id 为 Option（Gemini 类无 id），回退工具名做关联
         let call_id = call.call_id.unwrap_or(call.name).to_string();
         out.push(Outbound {
             sse: Some(SseEvent::ToolCallStarted {
-                call_id: call_id.clone(),
+                call_id,
                 tool: call.name.to_string(),
             }),
-            row: Some(row_json(
-                EventKind::TOOL_CALL,
-                call.name,
-                serde_json::json!({ "callId": call_id, "args": call.args }),
-            )),
+            row: None,
         });
     }
     // 工具结果图像视图（item 186 期B B1）：FunctionResponse.inline_data 的首图
-    // → (mime, base64)——回填进 SSE/落库副本的 `base64` 字段供前端工具卡渲染
-    //（screenshotImageOf 数据源，O6 数据源不变）。**模型可见面不经过此回填**：
+    // → (mime, base64)——回填进 SSE 帧的 `base64` 字段供前端实时工具卡渲染
+    //（screenshotImageOf 数据源，O6 数据源不变；回放面消费 Runner codec 行）。**模型可见面不经过此回填**：
     // 框架 Content 里的 FunctionResponse part 保持轻量 response + inline_data，
     // provider convert 原生承载图像（Anthropic ToolResult Image 块 / OpenAI
     // with_images 展开），base64 文本永不进模型上下文（B4 消除的核心）。
@@ -198,7 +187,7 @@ pub fn plan(
             .map(|v| !v.is_null())
             .unwrap_or(false)
             && !adk_core::is_confirmation_pending(res.response);
-        // 前端可见面回填（SSE 帧与落库 meta.response 同源同形）：screenshot 等多模态
+        // 前端可见面回填（SSE 帧工具卡结构化渲染）：screenshot 等多模态
         // 工具的轻量 JSON + base64 视图——工具卡图片渲染数据源不变（模型可见面分离，
         // 见上方 tool_images 注释）。无图结果原值透传零改动。
         let ui_response = match tool_images
@@ -218,19 +207,15 @@ pub fn plan(
         };
         out.push(Outbound {
             sse: Some(SseEvent::ToolCallFinished {
-                call_id: result_id.clone(),
+                call_id: result_id,
                 tool: res.name.to_string(),
                 is_error,
                 summary: summarize(res.response),
                 // response 原值随事件下发（实时态工具卡结构化渲染——diff 视图/
-                // exit 码/screenshot；与落库 meta.response 同源原值）
-                response: ui_response.clone(),
+                // exit 码/screenshot）；落库由 Runner codec 行独占（同 ② 头注）
+                response: ui_response,
             }),
-            row: Some(row_json(
-                EventKind::TOOL_RESULT,
-                res.name,
-                serde_json::json!({ "callId": result_id, "response": ui_response, "isError": is_error }),
-            )),
+            row: None,
         });
     }
 
