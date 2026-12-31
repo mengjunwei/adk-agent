@@ -41,6 +41,9 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 struct Fixture {
     _dir: tempfile::TempDir,
+    /// 夹具根（临时目录绝对路径）：P2-C 接管物化测试的「第二节点」数据目录与
+    /// 共享对象存储 endpoint 都从这里派生（同根=同节点组共享存储形态）。
+    root: PathBuf,
     db: Arc<db_core::Database>,
     glue: Arc<WorkspaceGlue>,
     tenant: Uuid,
@@ -88,15 +91,27 @@ async fn fixture_with_inner(
         .unwrap_or_else(|e| panic!("迁移失败: {e:?}"));
     let mut sec = config::WorkspaceSection::default();
     mutate(&mut sec);
+    // 检查点对象存储（P2-C1）：local 后端落夹具内 `objects/` 根——同根多句柄=
+    // 多节点共享存储形态（接管物化测试的双节点同桶语义）。
+    let storage_cfg = config::StorageSection {
+        backend: "local".into(),
+        endpoint: dir.path().join("objects").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let storage = transcript::storage::ObjectStorage::new(&storage_cfg)
+        .unwrap_or_else(|e| panic!("ObjectStorage 失败: {e}"));
     let glue = WorkspaceGlue::new(
         sec,
         dir.path().to_path_buf(),
         db.as_ref().clone(),
         node_identity,
+        storage,
     )
     .unwrap_or_else(|e| panic!("glue 构造失败: {e}"));
+    let dir_keep = dir.path().to_path_buf();
     let fx = Fixture {
         _dir: dir,
+        root: dir_keep,
         db,
         glue,
         tenant: Uuid::now_v7(),
@@ -1396,5 +1411,320 @@ async fn affinity_remote_host_and_unregistered_faces() {
     assert!(
         meta.get("host_node").is_none(),
         "solo 形态不得写 host_node（零行为直通）：{meta}"
+    );
+}
+
+// ── P2-C 检查点面（集群批次 2 设计 §2.3/§2.4，冲突矩阵集成点 1/2/4/7）────────
+
+/// local 后端对象存储句柄（P2-C 检查点落点——同根多句柄=多节点共享存储形态）。
+fn local_storage(root: &Path) -> transcript::storage::ObjectStorage {
+    transcript::storage::ObjectStorage::new(&config::StorageSection {
+        backend: "local".into(),
+        endpoint: root.join("objects").to_string_lossy().into_owned(),
+        ..Default::default()
+    })
+    .unwrap_or_else(|e| panic!("ObjectStorage 失败: {e}"))
+}
+
+/// 「第二节点」glue：独立数据目录 + 共享 db/storage + 独立节点身份
+///（接管物化测试的跨节点形态）。
+fn node_glue(fx: &Fixture, node: &str, data_dir: PathBuf) -> Arc<WorkspaceGlue> {
+    WorkspaceGlue::new(
+        config::WorkspaceSection::default(),
+        data_dir,
+        fx.db.as_ref().clone(),
+        Some(node.to_string()),
+        local_storage(&fx.root),
+    )
+    .unwrap_or_else(|e| panic!("node glue 构造失败: {e}"))
+}
+
+async fn pointer_row(fx: &Fixture, pid: Uuid) -> db_entities::workspace_checkpoints::Model {
+    db_entities::workspace_checkpoints::Entity::find_by_id(pid)
+        .one(fx.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("读指针行失败: {e}"))
+        .unwrap_or_else(|| panic!("指针行缺失"))
+}
+
+fn marker_of(glue: &WorkspaceGlue, pid: Uuid) -> Option<(i64, i64)> {
+    let raw = std::fs::read_to_string(
+        glue.project_dir(&pid.to_string())
+            .join(".git")
+            .join("adk-checkpoint.json"),
+    )
+    .ok()?;
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("标记解析失败: {e}"));
+    Some((
+        v.get("epoch")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_else(|| panic!("标记缺 epoch")),
+        v.get("generation")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_else(|| panic!("标记缺 generation")),
+    ))
+}
+
+/// 主线：A 上传 → 指针+对象落位 → B（全新节点）acquire 物化接管——worktree 自
+/// 物化后的主线 tip 分叉、恢复内容逐字节可见、本地标记对齐指针（设计 §2.4③
+/// 接管物化链；【权威设计】§9.3⑨ 时序的离线形态）。
+#[tokio::test]
+async fn checkpoint_upload_then_takeover_materializes_on_fresh_node() {
+    let node_a = Uuid::now_v7().to_string();
+    let fx = fixture_with_identity(Some(node_a.as_str())).await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    let sid_str = sid.to_string();
+    // A：acquire（建新）→ 模拟收尾回写后的主仓共享态 → 终态上传（租约世代 5）。
+    acquire(&fx.glue, &sid_str).await;
+    let main_a = fx.glue.project_dir(&fx.project.to_string());
+    std::fs::create_dir_all(main_a.join("src")).unwrap_or_else(|e| panic!("mkdir: {e}"));
+    std::fs::write(main_a.join("src/state.txt"), b"epoch5-content")
+        .unwrap_or_else(|e| panic!("write: {e}"));
+    hook(&fx.glue)
+        .upload_checkpoint(&sid_str, "run-a", 5)
+        .await
+        .unwrap_or_else(|e| panic!("A 上传失败: {e:?}"));
+    let pointer = pointer_row(&fx, fx.project).await;
+    assert_eq!(pointer.epoch, 5, "指针 epoch=租约世代");
+    assert_eq!(pointer.generation, 1, "首传 generation=1");
+    assert_eq!(pointer.run_id, "run-a");
+    assert_eq!(pointer.host_node_uuid, node_a, "上传节点身份");
+    assert!(
+        pointer.object_key.starts_with("workspace-checkpoints/"),
+        "对象键前缀：{}",
+        pointer.object_key
+    );
+    // 对象在位且 digest 可复现校验。
+    let storage_b = local_storage(&fx.root);
+    let bytes = storage_b
+        .get(&pointer.object_key)
+        .await
+        .unwrap_or_else(|e| panic!("对象读取失败: {e}"));
+    assert_eq!(
+        workspace::tar_digest_hex(&bytes),
+        pointer.manifest_digest,
+        "对象 sha256 与指针 manifest_digest 一致"
+    );
+    // B：全新数据目录 + 同一共享 db/storage → acquire 触发接管物化。
+    let node_b = Uuid::now_v7().to_string();
+    let glue_b = node_glue(&fx, &node_b, fx.root.join("node-b"));
+    acquire(&glue_b, &sid_str).await;
+    let wt_b = glue_b.worktree_dir(&fx.project.to_string(), &sid_str);
+    assert!(wt_b.join(".git").exists(), "B 侧 worktree 已建");
+    let content = std::fs::read_to_string(wt_b.join("src/state.txt"))
+        .unwrap_or_else(|e| panic!("B worktree 读回失败: {e}"));
+    assert_eq!(
+        content, "epoch5-content",
+        "恢复内容逐字节可见（worktree 自物化后的主线 tip 分叉）"
+    );
+    assert_eq!(
+        marker_of(&glue_b, fx.project),
+        Some((5, 1)),
+        "B 侧本地标记对齐指针（零重复物化锚）"
+    );
+    // A 复跑 acquire：marker==pointer → 零物化直通（同节点常规路径零开销）。
+    hook(&fx.glue).release(&sid_str);
+    acquire(&fx.glue, &sid_str).await;
+}
+
+/// zombie 旧世代晚到恒拒（冲突矩阵 D-2 时序①——指针 CAS 只进不退的核心锚）：
+/// epoch 4 上传在 epoch 5 之后到达 → Err 且指针零回退。
+#[tokio::test]
+async fn checkpoint_pointer_cas_rejects_stale_epoch_zombie_write() {
+    let node_a = Uuid::now_v7().to_string();
+    let fx = fixture_with_identity(Some(node_a.as_str())).await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    let sid_str = sid.to_string();
+    acquire(&fx.glue, &sid_str).await;
+    hook(&fx.glue)
+        .upload_checkpoint(&sid_str, "run-new", 5)
+        .await
+        .unwrap_or_else(|e| panic!("上传失败: {e:?}"));
+    // zombie：分区恢复后旧世代（epoch 4）上传晚到——必须被 CAS 拒（Conflict）。
+    let rejected = matches!(
+        hook(&fx.glue)
+            .upload_checkpoint(&sid_str, "run-zombie", 4)
+            .await,
+        Err(util::AppError::Conflict(ref msg)) if msg.contains("CAS 拒绝")
+    );
+    assert!(
+        rejected,
+        "旧世代上传必须 Err(Conflict)（拒绝语义显式，zombie 围栏）"
+    );
+    let pointer = pointer_row(&fx, fx.project).await;
+    assert_eq!(
+        (pointer.epoch, pointer.generation, pointer.run_id.as_str()),
+        (5, 1, "run-new"),
+        "指针零回退（物化面永不回退到 stale 态）"
+    );
+}
+
+/// 代次单调：epoch 主导 + 同 epoch generation 严格递增（同节点 slot 复用形态
+/// 的次序锚）——连续上传恒只进不退。
+#[tokio::test]
+async fn checkpoint_pointer_only_moves_forward_epoch_then_generation() {
+    let node_a = Uuid::now_v7().to_string();
+    let fx = fixture_with_identity(Some(node_a.as_str())).await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    let sid_str = sid.to_string();
+    acquire(&fx.glue, &sid_str).await;
+    hook(&fx.glue)
+        .upload_checkpoint(&sid_str, "run-1", 2)
+        .await
+        .unwrap_or_else(|e| panic!("上传 1: {e:?}"));
+    assert_eq!(
+        {
+            let p = pointer_row(&fx, fx.project).await;
+            (p.epoch, p.generation)
+        },
+        (2, 1),
+        "首传 (2,1)"
+    );
+    // epoch 主导：3 > 2 → 认赢。
+    hook(&fx.glue)
+        .upload_checkpoint(&sid_str, "run-2", 3)
+        .await
+        .unwrap_or_else(|e| panic!("上传 2: {e:?}"));
+    assert_eq!(
+        {
+            let p = pointer_row(&fx, fx.project).await;
+            (p.epoch, p.generation)
+        },
+        (3, 2),
+        "epoch 主导推进 (3,2)"
+    );
+    // 同 epoch：generation 严格递增 (3,2)→(3,3)（同节点 slot 复用次序锚）。
+    hook(&fx.glue)
+        .upload_checkpoint(&sid_str, "run-3", 3)
+        .await
+        .unwrap_or_else(|e| panic!("上传 3: {e:?}"));
+    let pointer = pointer_row(&fx, fx.project).await;
+    assert_eq!(
+        (pointer.epoch, pointer.generation, pointer.run_id.as_str()),
+        (3, 3, "run-3"),
+        "同 epoch 下 generation 只进不退"
+    );
+}
+
+/// 复用分支物化（跨节点 A→B→A 漂移回归的收敛路径）：B 在 A 的副本之外完成
+/// 轮次并上传后，A 复跑 acquire（worktree 在=复用分支）必须先把主仓对齐指针
+/// ——否则 A 本轮 finish 的检查点会把共享态回退。
+#[tokio::test]
+async fn checkpoint_materializes_in_reuse_branch_when_pointer_leads_local() {
+    let node_a = Uuid::now_v7().to_string();
+    let fx = fixture_with_identity(Some(node_a.as_str())).await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    let sid_str = sid.to_string();
+    acquire(&fx.glue, &sid_str).await;
+    hook(&fx.glue)
+        .upload_checkpoint(&sid_str, "run-a1", 1)
+        .await
+        .unwrap_or_else(|e| panic!("A 上传: {e:?}"));
+    assert_eq!(marker_of(&fx.glue, fx.project), Some((1, 1)));
+    // B 接管：物化 → 本地推进 → 上传（gen 2 领先 A 的标记 (1,1)）。
+    let glue_b = node_glue(&fx, "node-b", fx.root.join("node-b"));
+    acquire(&glue_b, &sid_str).await;
+    let main_b = glue_b.project_dir(&fx.project.to_string());
+    std::fs::write(main_b.join("from-b.txt"), b"b-round").unwrap_or_else(|e| panic!("write: {e}"));
+    hook(&glue_b)
+        .upload_checkpoint(&sid_str, "run-b1", 2)
+        .await
+        .unwrap_or_else(|e| panic!("B 上传: {e:?}"));
+    // A 复跑：复用分支（worktree 在）内物化——主仓对齐指针（含 B 的成果）。
+    hook(&fx.glue).release(&sid_str);
+    acquire(&fx.glue, &sid_str).await;
+    let main_a = fx.glue.project_dir(&fx.project.to_string());
+    let content = std::fs::read_to_string(main_a.join("from-b.txt"))
+        .unwrap_or_else(|e| panic!("A 主仓读回失败: {e}"));
+    assert_eq!(
+        content, "b-round",
+        "复用分支物化：A 主仓对齐指针（共享态防回退）"
+    );
+    assert_eq!(
+        marker_of(&fx.glue, fx.project),
+        Some((2, 2)),
+        "A 标记对齐最新指针"
+    );
+}
+
+/// GC（设计 §2.3⑥，指针引用+安全窗两条件）：被替换的旧对象入候选回收，指针
+/// 引用对象恒保留；重复 sweep 幂等（零候选零删）。
+#[tokio::test]
+async fn checkpoint_gc_sweep_purges_unreferenced_keeps_pointer_target() {
+    let node_a = Uuid::now_v7().to_string();
+    let fx = fixture_with_identity(Some(node_a.as_str())).await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    let sid_str = sid.to_string();
+    acquire(&fx.glue, &sid_str).await;
+    let main = fx.glue.project_dir(&fx.project.to_string());
+    std::fs::write(main.join("v1.txt"), b"v1").unwrap_or_else(|e| panic!("write: {e}"));
+    hook(&fx.glue)
+        .upload_checkpoint(&sid_str, "run-1", 1)
+        .await
+        .unwrap_or_else(|e| panic!("上传 1: {e:?}"));
+    let old_key = pointer_row(&fx, fx.project).await.object_key;
+    std::fs::write(main.join("v2.txt"), b"v2").unwrap_or_else(|e| panic!("write: {e}"));
+    hook(&fx.glue)
+        .upload_checkpoint(&sid_str, "run-2", 2)
+        .await
+        .unwrap_or_else(|e| panic!("上传 2: {e:?}"));
+    let new_key = pointer_row(&fx, fx.project).await.object_key;
+    assert_ne!(old_key, new_key, "滚动覆盖：两代对象键不同");
+    // 零安全窗 sweep：旧代（无指针引用）回收，指针引用代保留。
+    let purged = fx
+        .glue
+        .checkpoint_gc_sweep_with(Duration::ZERO)
+        .await
+        .unwrap_or_else(|e| panic!("gc: {e}"));
+    assert!(purged >= 1, "被替换旧对象必须入候选回收：{purged}");
+    let storage = local_storage(&fx.root);
+    assert!(
+        storage.get(&new_key).await.is_ok(),
+        "指针引用对象恒保留（两条件之引用条件）"
+    );
+    assert!(storage.get(&old_key).await.is_err(), "无引用旧对象已被回收");
+    // 幂等：重复 sweep 零候选（指针引用代不再回收）。
+    let purged2 = fx
+        .glue
+        .checkpoint_gc_sweep_with(Duration::ZERO)
+        .await
+        .unwrap_or_else(|e| panic!("gc2: {e}"));
+    assert_eq!(purged2, 0, "重复 sweep 幂等（引用对象恒保留）");
+}
+
+/// 本地标记当前 → 零物化（对象即使缺席也不触存储——同节点常规路径零开销与
+/// 「物化只认指针领先」判定面）。
+#[tokio::test]
+async fn checkpoint_materialize_skipped_when_marker_matches_pointer() {
+    let node_a = Uuid::now_v7().to_string();
+    let fx = fixture_with_identity(Some(node_a.as_str())).await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    let sid_str = sid.to_string();
+    acquire(&fx.glue, &sid_str).await;
+    hook(&fx.glue)
+        .upload_checkpoint(&sid_str, "run-1", 3)
+        .await
+        .unwrap_or_else(|e| panic!("上传: {e:?}"));
+    let key = pointer_row(&fx, fx.project).await.object_key;
+    // 模拟对象丢失：标记=指针 → 判定跳过物化 → acquire 不触对象存储。
+    local_storage(&fx.root)
+        .delete(&key)
+        .await
+        .unwrap_or_else(|e| panic!("delete: {e}"));
+    hook(&fx.glue).release(&sid_str);
+    acquire(&fx.glue, &sid_str).await;
+    assert!(
+        fx.glue
+            .worktree_dir(&fx.project.to_string(), &sid_str)
+            .join(".git")
+            .exists(),
+        "标记当前形态下 acquire 直通（零物化）"
     );
 }

@@ -25,6 +25,7 @@ use std::time::Duration;
 use sea_orm::ActiveModelTrait;
 use sea_orm::ColumnTrait;
 use sea_orm::EntityTrait;
+use sea_orm::PaginatorTrait;
 use sea_orm::QueryFilter;
 use tokio_util::sync::CancellationToken;
 use util::AppError;
@@ -37,6 +38,54 @@ use workspace::WorktreeManager;
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// 等待轮询步长。
 const SETTLE_POLL: Duration = Duration::from_millis(100);
+
+/// P2-C1 检查点对象键前缀（设计 §2.3①：`workspace-checkpoints/{pid}/{epoch}-
+/// {generation}.tar`；storage::normalize_key 小写归一——前缀小写字面同源）。
+const CHECKPOINT_KEY_PREFIX: &str = "workspace-checkpoints/";
+/// 检查点 GC 安全窗（设计 §2.3⑥「指针行引用+安全窗两条件」的安全窗条件；滚动
+/// 覆盖后被替换对象在此窗内不被回收——在途物化读者的宽限裕量）。
+const CHECKPOINT_GC_SAFE_WINDOW: Duration = Duration::from_secs(24 * 3600);
+/// 指针 CAS 并发竞争重试上限（同节点同项目并发 finish 的代次分配竞态面；
+/// legit 并发极罕见，zombie 恒被 stale 判定拒绝不走重试）。
+const CHECKPOINT_CAS_RETRIES: usize = 4;
+
+/// 指针 CAS 结果（P2-C1 写序规格 §2.3③）。
+enum PointerCas {
+    /// 认赢（指针行已落/已推进）。
+    Won,
+    /// 严格落后被拒（现指针 ≥ 来件——zombie 旧世代写恒拒，check_fence 同构）。
+    StaleRejected,
+    /// 竞态重试（行在 read→write 窗内被并发方创建/推进——重读再分配代次）。
+    RaceRetry,
+}
+
+/// 指针 CAS 单轮来件载荷（§2.3③ 写序的指针面字段束）。
+struct PointerUpdate<'a> {
+    run_id: &'a str,
+    epoch: i64,
+    generation: i64,
+    object_key: &'a str,
+    digest: &'a str,
+    base_event_count: i64,
+}
+
+/// 唯一键冲突识别（指针 CAS INSERT 竞态→RaceRetry 的三库方言面：
+/// SQLite/PG/MySQL 的约束冲突报错字样并集，大小写不敏感）。
+fn is_unique_violation(e: &sea_orm::DbErr) -> bool {
+    let msg = e.to_string().to_ascii_lowercase();
+    msg.contains("unique") || msg.contains("duplicate")
+}
+
+/// 会话事件行数（P2-C1 manifest 一致性锚的拍摄/核对两侧同源口径——恢复时
+/// 「manifest 锚 vs DB 行数」对不齐=检查点陈旧告警，fence.rs base_event_count
+/// 判据先例同构）。
+async fn session_event_count(db: &db_core::Database, sid: Uuid) -> AppResult<u64> {
+    db_entities::session_events::Entity::find()
+        .filter(db_entities::session_events::Column::SessionId.eq(sid))
+        .count(db.conn())
+        .await
+        .map_err(|e| AppError::Database(format!("会话事件计数失败: {e}")))
+}
 
 /// per-project 状态（acquire 串行锁 + 会话在飞计数）。
 struct ProjectEntry {
@@ -83,17 +132,23 @@ pub struct WorkspaceGlue {
     /// P2-B1/B2 集群节点身份（cluster 装配注入节点 UUID 字符串；solo/测试 None
     /// ——host_node 写面与亲和读面随之静默跳过，零行为直通）。
     node_identity: Option<String>,
+    /// P2-C1 检查点对象存储句柄（与 transcript/附件同一 bucket——cluster 装配
+    /// 段注入；检查点对象键前缀 `workspace-checkpoints/`）。检查点行为双门控：
+    /// `node_identity`（cluster 形态）+ 本句柄；solo「仅集群」语义零行为。
+    storage: transcript::storage::ObjectStorage,
 }
 
 impl WorkspaceGlue {
     /// 由配置构造（serve 装配段；测试直接传临时目录）。`node_identity` = cluster
     /// 装配注入的节点 UUID 字符串（None = solo/测试——host_node 写面与 P2-B1
-    /// 亲和读面静默跳过）。
+    /// 亲和读面静默跳过）。`storage` = 对象存储句柄（P2-C1 检查点落点；与
+    /// transcript/附件同 bucket，`workspace-checkpoints/` 前缀）。
     pub fn new(
         cfg: config::WorkspaceSection,
         data_dir: PathBuf,
         db: db_core::Database,
         node_identity: Option<String>,
+        storage: transcript::storage::ObjectStorage,
     ) -> AppResult<Arc<Self>> {
         // 绝对化（WorktreeManager 要求绝对根；canonicalize 需目录在——先行实体化）。
         // **刻意不 canonicalize**：Windows 下 canonicalize 产出 verbatim 形态
@@ -120,6 +175,7 @@ impl WorkspaceGlue {
             state: std::sync::Mutex::new(HashMap::new()),
             last_harvest: std::sync::Mutex::new(HashMap::new()),
             node_identity,
+            storage,
         }))
     }
 
@@ -245,6 +301,431 @@ impl WorkspaceGlue {
         }
     }
 
+    // ── P2-C1/P2-C2 检查点面（集群批次 2 设计 §2.3/§2.4，冲突矩阵集成点 1/2/4/7）──
+
+    /// 检查点上传（`RunWorkspace::upload_checkpoint` 实现，终态序挂点在 executor
+    /// 收尾段——finish 七步之后、终态事件写入之前，设计 §2.3⑦）。
+    ///
+    /// 写序规格（§2.3③，防半截快照）：**先对象存储 put 后指针 CAS**——`epoch`
+    /// 为工作区租约世代（fencing 锚），`generation` = 现指针+1（项目内序号；
+    /// 同 epoch 并发写的严格次序锚）。CAS 只进不退（`(epoch,generation)` 字典序
+    /// 严格更大才认赢）——zombie 旧世代晚到恒拒（机制模型=框架 check_fence
+    /// durable_transitions.rs:100-105 同构，冲突矩阵 D-2 时序①）。崩溃窗=对象
+    /// 已传指针未写 → 指针 stale=安全方向（冲突矩阵 D-1 时序②）。
+    ///
+    /// manifest 一致性锚（集成点 7）：`base_event_count` = 拍摄时会话事件行数，
+    /// 恢复时与 DB 行数核对（对不齐=检查点陈旧告警）。solo 形态（node_identity
+    /// 缺席）整域直通——检查点「仅集群」语义（权威设计 §1.2）。
+    async fn upload_checkpoint_impl(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        lease_epoch: u64,
+    ) -> AppResult<()> {
+        if self.node_identity.is_none() {
+            return Ok(());
+        }
+        let sid = Self::normalize_sid(session_id).ok_or_else(|| {
+            AppError::Invalid(format!(
+                "检查点上传会话键非法（UUID 或 subagent-{{uuid}}）：{session_id}"
+            ))
+        })?;
+        let pid = self.resolve_project(sid).await?;
+        let base_event_count = session_event_count(&self.db, sid).await? as i64;
+        let main_dir = self.project_dir(&pid.to_string());
+        // 代次分配 + 打包 + put + CAS（并发竞争重试；zombie 旧世代恒被
+        // StaleRejected 拒绝不走重试——每轮落一个竞态废弃对象由 GC 安全窗回收，
+        // §2.3⑥）。**generation 先分配后打包**：manifest 内嵌 generation 必须与
+        // 指针行逐字段一致（物化身份链比对——占位值会让恢复端恒拒）。
+        for _ in 0..CHECKPOINT_CAS_RETRIES {
+            let current = db_entities::workspace_checkpoints::Entity::find_by_id(pid)
+                .one(self.db.conn())
+                .await
+                .map_err(|e| AppError::Database(format!("检查点指针读取失败: {e}")))?
+                .map(|row| row.generation);
+            let generation = current.unwrap_or(0) + 1;
+            let object_key = format!("{CHECKPOINT_KEY_PREFIX}{pid}/{lease_epoch}-{generation}.tar");
+            let manifest = workspace::CheckpointManifest {
+                version: workspace::MANIFEST_VERSION,
+                run_id: run_id.to_string(),
+                epoch: lease_epoch,
+                generation: generation as u64,
+                project_id: pid.to_string(),
+                session_id: sid.to_string(),
+                base_event_count: base_event_count as u64,
+                file_count: 0,
+                source_node: self.node_identity.clone().unwrap_or_default(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+            };
+            // 打包（同步 IO 面——spawn_blocking；主仓树 skip .git/构建目录/框架
+            // 文件；重试轮按新代次重打包——manifest 内嵌代次须与对象键同源）
+            let main = main_dir.clone();
+            let bytes = tokio::task::spawn_blocking(move || {
+                workspace::pack_main_repo_to_tar(&main, &manifest)
+            })
+            .await
+            .map_err(|e| AppError::Internal(format!("检查点打包任务 join 失败: {e}")))??;
+            let digest = workspace::tar_digest_hex(&bytes);
+            // ① 先对象存储 put（对象内容与代次绑定；同 key 重复 put 覆盖幂等）
+            self.storage.put(&object_key, &bytes).await.map_err(|e| {
+                AppError::ObjectStore(format!("检查点对象写入失败 {object_key}：{e}"))
+            })?;
+            // ② 后指针 CAS（只进不退——认赢才写本地标记）
+            let update = PointerUpdate {
+                run_id,
+                epoch: lease_epoch as i64,
+                generation,
+                object_key: &object_key,
+                digest: &digest,
+                base_event_count,
+            };
+            match self.checkpoint_pointer_cas(pid, &update).await? {
+                PointerCas::Won => {
+                    self.write_checkpoint_marker(&main_dir, lease_epoch as i64, generation)
+                        .await;
+                    tracing::info!(
+                        project = %pid,
+                        session = %sid,
+                        durable_run_id = %run_id,
+                        epoch = lease_epoch,
+                        generation,
+                        bytes = bytes.len(),
+                        "P2-C1 终态检查点已落盘（先 S3 后指针 CAS 认赢）"
+                    );
+                    return Ok(());
+                }
+                PointerCas::StaleRejected => {
+                    return Err(AppError::Conflict(format!(
+                        "检查点指针 CAS 拒绝（来件 epoch={lease_epoch}/generation={generation} \
+                         落后现指针——zombie 旧世代写被拒，指针不回退）"
+                    )));
+                }
+                PointerCas::RaceRetry => continue,
+            }
+        }
+        Err(AppError::Internal(format!(
+            "检查点指针 CAS 并发竞争重试耗尽（{CHECKPOINT_CAS_RETRIES} 轮）project={pid}"
+        )))
+    }
+
+    /// 指针 CAS 单轮（`UPDATE … WHERE project_id=? AND (epoch < ? OR (epoch = ?
+    /// AND generation < ?))`——`(epoch,generation)` 字典序只进不退）。行缺席走
+    /// INSERT（首写；唯一键竞态=RaceRetry 重读再分配）。指针行只被上传路径推进
+    /// 与 purge 路径级联清——绝无其他删除方。
+    async fn checkpoint_pointer_cas(
+        &self,
+        pid: Uuid,
+        upd: &PointerUpdate<'_>,
+    ) -> AppResult<PointerCas> {
+        let (epoch, generation) = (upd.epoch, upd.generation);
+        let existing = db_entities::workspace_checkpoints::Entity::find_by_id(pid)
+            .one(self.db.conn())
+            .await
+            .map_err(|e| AppError::Database(format!("检查点指针读取失败: {e}")))?;
+        // 只进判定：行缺席=来件恒新（INSERT）；行在场时来件须严格更新
+        //（`(epoch,generation)` 字典序）——现指针 ≥ 来件 = stale 拒（zombie 旧
+        // 世代晚到恒拒，不重试）。
+        let incoming_newer = existing.as_ref().is_none_or(|row| {
+            row.epoch < epoch || (row.epoch == epoch && row.generation < generation)
+        });
+        if existing.is_some() && !incoming_newer {
+            // 现指针 ≥ 来件：stale 拒（zombie 旧世代晚到恒拒——不重试，指针不回退）。
+            return Ok(PointerCas::StaleRejected);
+        }
+        if existing.is_none() {
+            // 行缺席：INSERT（首写）
+            let row = db_entities::workspace_checkpoints::ActiveModel {
+                project_id: sea_orm::Set(pid),
+                run_id: sea_orm::Set(upd.run_id.to_string()),
+                epoch: sea_orm::Set(epoch),
+                generation: sea_orm::Set(generation),
+                object_key: sea_orm::Set(upd.object_key.to_string()),
+                manifest_digest: sea_orm::Set(upd.digest.to_string()),
+                host_node_uuid: sea_orm::Set(self.node_identity.clone().unwrap_or_default()),
+                base_event_count: sea_orm::Set(upd.base_event_count),
+                written_at: sea_orm::Set(chrono::Utc::now()),
+            };
+            return match row.insert(self.db.conn()).await {
+                Ok(_) => Ok(PointerCas::Won),
+                // 唯一键竞态（read→write 窗内他节点/并发方 INSERT）：RaceRetry
+                //（重读再分配代次）——SQLite UNIQUE constraint / PG duplicate key
+                // / MySQL Duplicate entry 字样 + RecordNotInserted 四态通吃。
+                Err(sea_orm::DbErr::RecordNotInserted) => Ok(PointerCas::RaceRetry),
+                Err(e) if is_unique_violation(&e) => Ok(PointerCas::RaceRetry),
+                Err(e) => Err(AppError::Database(format!("检查点指针写入失败: {e}"))),
+            };
+        }
+        // 行在场且来件更新：条件 UPDATE（WHERE 含同款只进条件——read→write 窗被
+        // 并发方推进时 0 行受影响=RaceRetry 重读再分配）。
+        let res = db_entities::workspace_checkpoints::Entity::update_many()
+            .col_expr(
+                db_entities::workspace_checkpoints::Column::RunId,
+                sea_orm::sea_query::Expr::value(upd.run_id),
+            )
+            .col_expr(
+                db_entities::workspace_checkpoints::Column::Epoch,
+                sea_orm::sea_query::Expr::value(epoch),
+            )
+            .col_expr(
+                db_entities::workspace_checkpoints::Column::Generation,
+                sea_orm::sea_query::Expr::value(generation),
+            )
+            .col_expr(
+                db_entities::workspace_checkpoints::Column::ObjectKey,
+                sea_orm::sea_query::Expr::value(upd.object_key),
+            )
+            .col_expr(
+                db_entities::workspace_checkpoints::Column::ManifestDigest,
+                sea_orm::sea_query::Expr::value(upd.digest),
+            )
+            .col_expr(
+                db_entities::workspace_checkpoints::Column::HostNodeUuid,
+                sea_orm::sea_query::Expr::value(self.node_identity.clone().unwrap_or_default()),
+            )
+            .col_expr(
+                db_entities::workspace_checkpoints::Column::BaseEventCount,
+                sea_orm::sea_query::Expr::value(upd.base_event_count),
+            )
+            .col_expr(
+                db_entities::workspace_checkpoints::Column::WrittenAt,
+                sea_orm::sea_query::Expr::value(chrono::Utc::now()),
+            )
+            .filter(
+                sea_orm::Condition::all()
+                    .add(db_entities::workspace_checkpoints::Column::ProjectId.eq(pid))
+                    .add(
+                        sea_orm::Condition::any()
+                            .add(db_entities::workspace_checkpoints::Column::Epoch.lt(epoch))
+                            .add(
+                                sea_orm::Condition::all()
+                                    .add(
+                                        db_entities::workspace_checkpoints::Column::Epoch.eq(epoch),
+                                    )
+                                    .add(
+                                        db_entities::workspace_checkpoints::Column::Generation
+                                            .lt(generation),
+                                    ),
+                            ),
+                    ),
+            )
+            .exec(self.db.conn())
+            .await
+            .map_err(|e| AppError::Database(format!("检查点指针 CAS 失败: {e}")))?;
+        if res.rows_affected == 1 {
+            Ok(PointerCas::Won)
+        } else {
+            Ok(PointerCas::RaceRetry)
+        }
+    }
+
+    /// 本地检查点标记（`{main}/.git/adk-checkpoint.json`——节点本地 `.git` 内，
+    /// 不进 git 不进检查点包）：上次上传/物化的 (epoch, generation)。物化判定
+    /// 的本地态锚——指针 ≤ 本地标记 = 零物化（同节点常规路径零物化开销）。
+    fn checkpoint_marker_path(main_dir: &std::path::Path) -> std::path::PathBuf {
+        main_dir.join(".git").join("adk-checkpoint.json")
+    }
+
+    /// 写本地标记（失败仅留痕——标记缺失=下轮保守物化，安全方向）。
+    async fn write_checkpoint_marker(
+        &self,
+        main_dir: &std::path::Path,
+        epoch: i64,
+        generation: i64,
+    ) {
+        let path = Self::checkpoint_marker_path(main_dir);
+        let json = serde_json::json!({ "epoch": epoch, "generation": generation }).to_string();
+        let wrote = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, json)
+        })
+        .await;
+        if let Ok(Err(e)) = wrote {
+            tracing::warn!("检查点本地标记写入失败（下轮保守物化）：{e}");
+        }
+    }
+
+    /// 读本地标记（缺席/损坏 = None——保守按落后处理，走物化）。
+    async fn read_checkpoint_marker(&self, main_dir: &std::path::Path) -> Option<(i64, i64)> {
+        let path = Self::checkpoint_marker_path(main_dir);
+        tokio::task::spawn_blocking(move || {
+            let raw = std::fs::read_to_string(&path).ok()?;
+            let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+            Some((v.get("epoch")?.as_i64()?, v.get("generation")?.as_i64()?))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// 接管物化判定与执行（P2-C2，设计 §2.4③，冲突矩阵集成点 4）：acquire
+    /// 串行锁窗口内调用——建新分支**先物化后分叉**（worktree 自物化后的主线
+    /// tip 分叉，新建三态分支既有设计位）；复用分支对齐共享权威态（指针领先
+    /// 本地时主仓是陈旧副本，不对齐会让本轮 finish 的检查点把共享态回退——
+    /// 跨节点 A→B→A 漂移回归的收敛路径）。
+    ///
+    /// 判定：cluster 门（node_identity 在场）→ 指针行在场 → 指针 `(epoch,
+    /// generation)` 字典序 > 本地标记（缺席=按落后）→ 物化。物化链：指针行 →
+    /// 对象 get → sha256 完整性校验 → manifest 身份链比对（集成点 1「物化只认
+    /// 指针指版本」）→ base_event_count 锚核对（集成点 7，对不齐=陈旧告警不
+    /// 阻断）→ 清非 `.git` 树 + 解包（zip-slip 防线）→ `.git` 收口（新仓
+    /// ensure_main_repo baseline / 已有仓 commit 对齐）→ 落本地标记。
+    ///
+    /// 失败 = Err 上抛（acquire 失败 → executor 按 retryable 重排——物化可重试
+    /// 面，设计 §2.4③ 口径）。物化时长不与租约竞速：run 租约心跳并发续租（冲
+    /// 突矩阵 D-3 机制已防），工作区租约由 run_attempt 在握。
+    async fn materialize_if_stale(
+        &self,
+        pid: Uuid,
+        sid: Uuid,
+        main_dir: &std::path::Path,
+    ) -> AppResult<()> {
+        if self.node_identity.is_none() {
+            return Ok(());
+        }
+        let pointer = db_entities::workspace_checkpoints::Entity::find_by_id(pid)
+            .one(self.db.conn())
+            .await
+            .map_err(|e| AppError::Database(format!("检查点指针读取失败: {e}")))?;
+        let Some(pointer) = pointer else {
+            return Ok(());
+        };
+        let pointer_pair = (pointer.epoch, pointer.generation);
+        if let Some((local_epoch, local_gen)) = self.read_checkpoint_marker(main_dir).await
+            && (local_epoch, local_gen) >= pointer_pair
+        {
+            return Ok(()); // 本地不落后：零物化（常规同节点路径）
+        }
+        tracing::info!(
+            project = %pid,
+            session = %sid,
+            pointer_epoch = pointer.epoch,
+            pointer_generation = pointer.generation,
+            "P2-C2 接管物化：指针领先本地标记，从检查点恢复主仓"
+        );
+        let bytes = self.storage.get(&pointer.object_key).await.map_err(|e| {
+            AppError::ObjectStore(format!("检查点对象读取失败 {}：{e}", pointer.object_key))
+        })?;
+        let digest = workspace::tar_digest_hex(&bytes);
+        if digest != pointer.manifest_digest {
+            return Err(AppError::ObjectStore(format!(
+                "检查点对象完整性校验失败（sha256 与指针 manifest_digest 不匹配）key={}",
+                pointer.object_key
+            )));
+        }
+        let expected = workspace::CheckpointManifest {
+            version: workspace::MANIFEST_VERSION,
+            run_id: pointer.run_id.clone(),
+            epoch: pointer.epoch as u64,
+            generation: pointer.generation as u64,
+            project_id: pid.to_string(),
+            // 身份链只比对 version/run_id/epoch/generation/project_id 五锚
+            //（verify_manifest_identity 契约）——其余字段由 tar 内 manifest 自述。
+            session_id: String::new(),
+            base_event_count: 0,
+            file_count: 0,
+            source_node: String::new(),
+            created_at: String::new(),
+        };
+        let parsed = workspace::read_manifest(&bytes)?;
+        workspace::verify_manifest_identity(&parsed, &expected)?;
+        // manifest 一致性锚（集成点 7）：与 DB 会话事件行数核对——对不齐=检查点
+        // 陈旧告警（fence.rs base_event_count 判据先例同构），不阻断物化。
+        if let Ok(anchor_sid) = Uuid::parse_str(&parsed.session_id) {
+            let db_count = session_event_count(&self.db, anchor_sid).await.unwrap_or(0);
+            if db_count != parsed.base_event_count {
+                tracing::warn!(
+                    project = %pid,
+                    session = %anchor_sid,
+                    manifest_base_event_count = parsed.base_event_count,
+                    db_event_count = db_count,
+                    "检查点陈旧告警：manifest 事件锚与 DB 行数不齐（接管场景 RPO 窗口，物化照常）"
+                );
+            }
+        }
+        let mgr = self.mgr.clone();
+        let main = main_dir.to_path_buf();
+        let parsed_c = parsed.clone();
+        tokio::task::spawn_blocking(move || -> AppResult<()> {
+            let had_git = main.join(".git").exists();
+            workspace::restore_main_repo_from_tar(&main, &bytes, &parsed_c)?;
+            if had_git {
+                // 已有仓（含 unborn HEAD）：add -A + commit 对齐 HEAD=恢复树。
+                workspace::commit_main_changes(
+                    &main,
+                    &format!(
+                        "adk checkpoint materialize epoch={} gen={}",
+                        parsed_c.epoch, parsed_c.generation
+                    ),
+                )
+                .map_err(|e| AppError::Internal(format!("物化对齐 commit 失败：{e}")))?;
+            } else {
+                // 全新节点：init + baseline commit 捕获恢复树（HEAD 恒有效）。
+                mgr.ensure_main_repo(&main)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("检查点物化任务 join 失败: {e}")))??;
+        self.write_checkpoint_marker(main_dir, pointer.epoch, pointer.generation)
+            .await;
+        tracing::info!(
+            project = %pid,
+            epoch = pointer.epoch,
+            generation = pointer.generation,
+            files = parsed.file_count,
+            "P2-C2 接管物化完成（主仓=检查点态，本地标记已对齐指针）"
+        );
+        Ok(())
+    }
+
+    /// 检查点对象 GC（设计 §2.3⑥，复用 ObjectStorage 两阶段）：扫描安全窗外的
+    /// 对象，`workspace-checkpoints/` 前缀内**不被任何指针行引用**者回收（指针
+    /// 行引用+安全窗两条件——被替换的滚动旧对象与 zombie 竞态废弃对象入候选）。
+    /// 维护循环每轮一次；solo 形态直通（检查点仅集群）。
+    pub async fn checkpoint_gc_sweep(&self) -> AppResult<usize> {
+        self.checkpoint_gc_sweep_with(CHECKPOINT_GC_SAFE_WINDOW)
+            .await
+    }
+
+    /// GC 可注入安全窗形态（测试面——零窗=全量候选）。
+    pub async fn checkpoint_gc_sweep_with(
+        &self,
+        safe_window: std::time::Duration,
+    ) -> AppResult<usize> {
+        if self.node_identity.is_none() {
+            return Ok(0);
+        }
+        let keys = self.storage.scan_orphans(safe_window).await?;
+        let candidates: Vec<String> = keys
+            .into_iter()
+            .filter(|k| k.starts_with(CHECKPOINT_KEY_PREFIX))
+            .collect();
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let rows = db_entities::workspace_checkpoints::Entity::find()
+            .all(self.db.conn())
+            .await
+            .map_err(|e| AppError::Database(format!("检查点指针行查询失败: {e}")))?;
+        let safe: std::collections::HashSet<&str> =
+            rows.iter().map(|r| r.object_key.as_str()).collect();
+        let to_purge: Vec<String> = candidates
+            .into_iter()
+            .filter(|k| !safe.contains(k.as_str()))
+            .collect();
+        if to_purge.is_empty() {
+            return Ok(0);
+        }
+        let purged = self.storage.purge(&to_purge).await?;
+        tracing::info!(
+            "[worktree] 检查点对象 GC：候选 {} 项，回收 {purged} 项（指针引用对象恒保留）",
+            to_purge.len()
+        );
+        Ok(purged)
+    }
+
     /// run 装配段 acquire 三态（设计 §2.2）。判定与决策同 state 锁原子：三态
     /// 判定、建新动作与在飞计数 +1 全部在 per-project 串行锁窗口内完成（防「判
     /// 空闲正要收走时新 run 到来」与「两会话同窗通过复用判定」两竞态）；补收尾
@@ -261,7 +742,7 @@ impl WorkspaceGlue {
         let main_dir = self.project_dir(&pid_str);
         let needs_replay = loop {
             match self
-                .try_acquire(&entry, &pid_str, sid, &main_dir, &cancel)
+                .try_acquire(&entry, pid, &pid_str, sid, &main_dir, &cancel)
                 .await?
             {
                 AcquireStep::Ready { replay } => break replay,
@@ -302,12 +783,18 @@ impl WorkspaceGlue {
     async fn try_acquire(
         &self,
         entry: &Arc<ProjectEntry>,
+        pid: Uuid,
         pid_str: &str,
         sid: Uuid,
         main_dir: &std::path::Path,
         cancel: &CancellationToken,
     ) -> AppResult<AcquireStep> {
         let _serial = entry.lock.lock().await;
+        // P2-C2 接管物化（设计 §2.4③，冲突矩阵集成点 4——挂 run_attempt 体内经
+        // 本调用进入，非 on_claim hook）：指针领先本地标记时先物化再建新/复用
+        // （建新分支自物化后的主线 tip 分叉；复用分支对齐共享权威态防回退）。
+        // 失败 = Err 上抛 → executor 按 retryable 重排（物化可重试面）。
+        self.materialize_if_stale(pid, sid, main_dir).await?;
         let sid_str = sid.to_string();
         let wt = self.mgr.worktree_dir(pid_str, &sid_str);
         if wt.join(".git").exists() {
@@ -616,6 +1103,12 @@ impl WorkspaceGlue {
                 }
             }
         }
+        // P2-C1 检查点对象 GC（设计 §2.3⑥，桶级单轮——非逐 project）：前缀内
+        // 不被指针行引用的安全窗外对象回收（指针引用+安全窗两条件）。solo 零
+        // 行为（检查点仅集群，句内直通）。
+        if let Err(e) = self.checkpoint_gc_sweep().await {
+            tracing::warn!("[worktree] 检查点对象 GC 失败（下轮重试）: {e}");
+        }
     }
 
     /// project 维护锁：在飞计数 >0 → None（本轮跳过）；否则 Some（持锁执行）。
@@ -676,6 +1169,14 @@ impl WorkspaceGlue {
         let projects_root = self.data_dir.join("projects");
         let worktrees_root = self.mgr.root().to_path_buf();
         let session_worktrees = self.mgr.list_session_worktrees(&pid_str).len();
+        // P2-C1：检查点指针行随项目硬删级联清（防孤儿指针指向已删项目——同 id
+        // 项目重建会被误物化陈旧共享态；对象本体留给 GC 安全窗候选，不即刻删）。
+        if let Err(e) = db_entities::workspace_checkpoints::Entity::delete_by_id(pid)
+            .exec(self.db.conn())
+            .await
+        {
+            tracing::warn!(project = %pid, error = ?e, "检查点指针行级联清理失败（GC 安全窗兜底回收）");
+        }
         tokio::task::spawn_blocking(move || {
             purge_managed_paths(&projects_root, &worktrees_root, &pid_str, session_worktrees)
         })
@@ -862,6 +1363,18 @@ impl agent::RunWorkspace for WorkspaceGlue {
             return agent::WorkspaceAffinity::Unregistered;
         };
         agent::WorkspaceAffinity::Host(host)
+    }
+
+    /// P2-C1 终态检查点上传（executor 收尾段挂点——finish 七步后、终态事件写入
+    /// 前，设计 §2.3⑦ 终态序）。Err 上抛=上传失败（executor 成功路径按 retryable
+    /// 重排；取消/终态失败路径降级 warn）。
+    async fn upload_checkpoint(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        lease_epoch: u64,
+    ) -> util::AppResult<()> {
+        WorkspaceGlue::upload_checkpoint_impl(self, session_id, run_id, lease_epoch).await
     }
 }
 
