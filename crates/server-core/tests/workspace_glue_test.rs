@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
+use agent::RunWorkspace as _;
 use sea_orm::ActiveModelTrait;
 use sea_orm::EntityTrait;
 use sea_orm::IntoActiveModel;
@@ -56,7 +57,26 @@ async fn fixture() -> Fixture {
     .await
 }
 
+/// P2-B1 亲和读面测试用：带节点身份的夹具（host_node 写面 + workspace_affinity 读面）。
+async fn fixture_with_identity(node_identity: Option<&str>) -> Fixture {
+    fixture_with_node(node_identity.map(str::to_string), |_sec| {}).await
+}
+
+async fn fixture_with_node(
+    node_identity: Option<String>,
+    mutate: impl FnOnce(&mut config::WorkspaceSection),
+) -> Fixture {
+    fixture_with_inner(node_identity, mutate).await
+}
+
 async fn fixture_with(mutate: impl FnOnce(&mut config::WorkspaceSection)) -> Fixture {
+    fixture_with_inner(None, mutate).await
+}
+
+async fn fixture_with_inner(
+    node_identity: Option<String>,
+    mutate: impl FnOnce(&mut config::WorkspaceSection),
+) -> Fixture {
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
     let db = Arc::new(
         db_core::Database::test_sqlite()
@@ -68,8 +88,13 @@ async fn fixture_with(mutate: impl FnOnce(&mut config::WorkspaceSection)) -> Fix
         .unwrap_or_else(|e| panic!("迁移失败: {e:?}"));
     let mut sec = config::WorkspaceSection::default();
     mutate(&mut sec);
-    let glue = WorkspaceGlue::new(sec, dir.path().to_path_buf(), db.as_ref().clone())
-        .unwrap_or_else(|e| panic!("glue 构造失败: {e}"));
+    let glue = WorkspaceGlue::new(
+        sec,
+        dir.path().to_path_buf(),
+        db.as_ref().clone(),
+        node_identity,
+    )
+    .unwrap_or_else(|e| panic!("glue 构造失败: {e}"));
     let fx = Fixture {
         _dir: dir,
         db,
@@ -1274,4 +1299,102 @@ async fn consecutive_turns_after_finish_all_reuse() {
     assert!(row.is_some(), "收尾链不得删除会话行");
     // worktree 仍在（收尾不销毁可复用资源）
     assert!(wt.join(".git").is_file(), "收尾后 worktree 应保留供复用");
+}
+
+// ---------------------------------------------------------------------------
+// P2-B1 宿主登记写面 + 亲和读面（设计 §2.1①②）：建新路径写 `projects.workspace`
+// JSON `host_node`（lease_owner 前缀映射随 finish release_lease 失效后的唯一持久
+// 宿主证据）；`workspace_affinity` 三态读面（Local / Host / Unregistered）。
+// ---------------------------------------------------------------------------
+
+/// 建新路径写 host_node + 本节点 worktree 在盘 → Local（零物化命中，绝不回队）。
+#[tokio::test]
+async fn host_node_written_on_build_new_and_local_affinity_hit() {
+    let fx = fixture_with_identity(Some("node-a")).await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    acquire(&fx.glue, &sid.to_string()).await;
+
+    // 写面：projects.workspace JSON 携带 host_node=node-a + host_since。
+    let row = db_entities::projects::Entity::find_by_id(fx.project)
+        .one(fx.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("读 projects 失败: {e}"))
+        .unwrap_or_else(|| panic!("projects 行缺失"));
+    let meta = row
+        .workspace
+        .unwrap_or_else(|| panic!("workspace 元数据缺失"));
+    assert_eq!(
+        meta.get("host_node").and_then(|v| v.as_str()),
+        Some("node-a"),
+        "建新必须登记宿主节点（零新表的持久宿主证据）：{meta}"
+    );
+    assert!(
+        meta.get("host_since").is_some(),
+        "宿主登记必须携带时间戳：{meta}"
+    );
+
+    // 读面：worktree 在盘 → Local。
+    assert_eq!(
+        fx.glue.workspace_affinity(&sid.to_string()).await,
+        agent::WorkspaceAffinity::Local,
+        "本节点 worktree 在盘必须报 Local"
+    );
+}
+
+/// 无本节点 worktree：meta 有 host_node → Host（回队目标）；meta 无/会话无
+/// worktree → Unregistered（本地接管）；solo 形态（无身份）建新不写 host_node。
+#[tokio::test]
+async fn affinity_remote_host_and_unregistered_faces() {
+    let fx = fixture_with_identity(Some("node-b")).await;
+    // ① meta host_node=node-x 且本节点无 worktree → Host(node-x)。
+    let sid_a = Uuid::now_v7();
+    seed_session(&fx, sid_a, fx.project).await;
+    let now = chrono::Utc::now();
+    let am = db_entities::projects::ActiveModel {
+        id: Set(fx.project),
+        workspace: Set(Some(serde_json::json!({
+            "kind": "managed",
+            "state": "ready",
+            "host_node": "node-x",
+            "host_since": now.to_rfc3339(),
+        }))),
+        ..Default::default()
+    };
+    am.update(fx.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("写 meta 失败: {e}"));
+    assert_eq!(
+        fx.glue.workspace_affinity(&sid_a.to_string()).await,
+        agent::WorkspaceAffinity::Host("node-x".into()),
+        "登记宿主必须按 Host 读出（回队判定目标）"
+    );
+    // ② meta 无 host_node（独立项目无登记）→ Unregistered。
+    let pid_b = Uuid::now_v7();
+    seed_project(&fx, pid_b, "wt-project-b").await;
+    let sid_b = Uuid::now_v7();
+    seed_session(&fx, sid_b, pid_b).await;
+    assert_eq!(
+        fx.glue.workspace_affinity(&sid_b.to_string()).await,
+        agent::WorkspaceAffinity::Unregistered,
+        "无 host_node 登记必须 Unregistered（本地接管）"
+    );
+
+    // ③ solo 形态（无身份）建新不写 host_node（写面随身份缺席静默跳过）。
+    let fx = fixture().await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    acquire(&fx.glue, &sid.to_string()).await;
+    let row = db_entities::projects::Entity::find_by_id(fx.project)
+        .one(fx.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("读 projects 失败: {e}"))
+        .unwrap_or_else(|| panic!("projects 行缺失"));
+    let meta = row
+        .workspace
+        .unwrap_or_else(|| panic!("workspace 元数据缺失"));
+    assert!(
+        meta.get("host_node").is_none(),
+        "solo 形态不得写 host_node（零行为直通）：{meta}"
+    );
 }

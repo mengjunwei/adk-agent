@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use dashmap::DashMap;
 use futures::StreamExt;
+use sea_orm::EntityTrait as _;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -27,7 +28,10 @@ use super::fence::{
     user_turn_already_persisted, with_session_write_lock,
 };
 use super::node::{PendingTerminal, enqueue_native_run_inner};
-use super::stores::{directive_value, format_dispatched_ref, split_dispatched_ref};
+use super::stores::{
+    directive_value, format_dispatched_ref, requeue_directive_payload, split_dispatched_ref,
+};
+use super::workspace_lease::{self, LeaseOutcome, workspace_lease_resource};
 use super::{HeldResponseVerdict, NativeKernelConfig, NativeStores, SliceRunStore};
 use super::{NATIVE_TARGET, SessionFrameBus};
 use crate::builder::{AgentBuildContext, DEFAULT_MAX_ITERATIONS, build_agent};
@@ -519,6 +523,9 @@ pub struct NativeExecutor {
     pub(crate) slice_runs: Arc<SliceRunStore>,
     pub(crate) frames: Arc<dyn SessionFrameBus>,
     pub(crate) outbox: Arc<DashMap<String, PendingTerminal>>,
+    /// P2-B2 工作区租约池（cluster 装配且 lease_store 在场才 Some——solo/测试
+    /// None 整域跳过，设计 §2.2⑤；attended+subagent 两链共享进程内 refs）。
+    pub(crate) workspace_leases: Option<workspace_lease::WorkspaceLeaseManager>,
     agent_cache: Mutex<HashMap<AgentCacheKey, AgentCacheEntry>>,
 }
 
@@ -540,6 +547,17 @@ impl NativeExecutor {
         frames: Arc<dyn SessionFrameBus>,
     ) -> Self {
         slice_runs.set_lease_ttl(config.lease_ttl);
+        // P2-B2：cluster 装配（node_identity + lease_store 双在场）才建租约池；
+        // 双缺一 = solo/测试形态整域跳过（设计 §2.2⑤ None 直通契约）。
+        let workspace_leases = match (&config.node_identity, &deps.lease_store) {
+            (Some(node), Some(store)) => Some(workspace_lease::WorkspaceLeaseManager::new(
+                Arc::clone(store),
+                node.clone(),
+                config.workspace_lease_ttl,
+                config.workspace_lease_heartbeat,
+            )),
+            _ => None,
+        };
         Self {
             config,
             deps,
@@ -548,6 +566,7 @@ impl NativeExecutor {
             slice_runs,
             frames,
             outbox: Arc::new(DashMap::new()),
+            workspace_leases,
             agent_cache: Mutex::new(HashMap::new()),
         }
     }
@@ -1048,6 +1067,220 @@ impl NativeExecutor {
         }
     }
 
+    /// P2-B1 宿主健在阈值（秒）：nodes 表心跳超过本值未更新即判失联（P5 自注册
+    /// 面 gone 口径，server-core `cluster/node_sync.rs:30` HEARTBEAT_STALE_AFTER_
+    /// SECS 同源——agent 不可依赖 server-core，常量注释互指防漂移）。
+    const NODE_HEARTBEAT_STALE_SECS: i64 = 30;
+
+    /// P2-B 回队/重排前的 M-1 pre-wait 取消刷新（评审 F4，park 分支 stores.rs
+    /// 同款语义）：heartbeat 刷新租约并读 `cancel_requested`——取消已落库则直接
+    /// 取消收口（绝不重排），消除「cancel 与回队竞态 → 一拍延迟收敛」窗口；
+    /// 瞬态存储错不阻断重排（wait 自带围栏兜底，残余窗由 finish requeue 分支的
+    /// post-wait 复核收口）。
+    async fn pre_wait_cancel_refresh(
+        &self,
+        run_id: &str,
+        epoch: u64,
+    ) -> Result<Option<Value>, String> {
+        match self
+            .slice_runs
+            .heartbeat(run_id, epoch, self.config.lease_ttl)
+            .await
+        {
+            Ok(true) => Ok(Some(directive_value(json!({ "kind": "cancelled" })))),
+            Ok(false) => Ok(None),
+            Err(e) if e.code == adk_core::run_store::RUN_STALE_EPOCH_CODE => {
+                Err("lease lost during pre-wait cancel refresh".into())
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// P2-B1 节点亲和判定与回队执行（claim 后回队形态，设计 §2.1②）。
+    ///
+    /// 判定链（任一失败/缺席分支 = **本地接管**，护栏「gone 判定失败即本地接管」
+    /// ——防宿主死亡时全家互相回队活锁的硬线）：
+    /// ① cluster 门：`node_identity` + workspace 钩子双在场（solo/测试整域跳过）；
+    /// ② 非审批恢复轮：checkpoint `AwaitingApproval` 不回队（Held 信号契约由 park
+    ///    分支独占——见 `waiting_record_is_requeue_form` 判据）；
+    /// ③ 宿主登记（`RunWorkspace::workspace_affinity` 只读）：`Local`（本节点有
+    ///    worktree，零物化命中）/`Unregistered`（无登记）→ 本地；
+    /// ④ 宿主 = 本节点 → 本地执行（**绝不自回队**——互回队活锁负例的第一硬线）；
+    /// ⑤ 宿主健在（nodes 表行在场且心跳 ≤[`Self::NODE_HEARTBEAT_STALE_SECS`]
+    ///    新鲜；查询失败/宿主非 UUID/行缺失/心跳过期一律本地接管）；
+    /// ⑥ 围栏 `wait` 回队（`Running→Waiting`、释放租约、`not_before=now+poll`）——
+    ///    下一次 claim 走 claim_step 的 `Waiting→started=0` 分支（durable_
+    ///    transitions.rs:49-52）：**不烧 attempt**，与 EXHAUST 判死边界解耦（蓝图
+    ///    §9.3）；可认领性一拍后恢复，由宿主或 replica 认领（框架 hand_back_unbuilt
+    ///    `worker.rs:1231-1256` 同形先例）。
+    async fn affinity_requeue_directive(
+        &self,
+        record: &RunRecord,
+        epoch: u64,
+    ) -> Result<Option<Value>, String> {
+        let Some(self_node) = self.config.node_identity.as_ref() else {
+            return Ok(None);
+        };
+        let Some(ws) = self.deps.workspace.as_ref() else {
+            return Ok(None);
+        };
+        if matches!(
+            record.checkpoint,
+            Some(RunCheckpointRef::AwaitingApproval { .. })
+        ) {
+            return Ok(None);
+        }
+        let Some(ws_sid) = record.session_id.clone() else {
+            return Ok(None);
+        };
+        // ③ 宿主登记（只读判定——判定路径不建新/不写元数据，防误物化）。
+        let host = match ws.workspace_affinity(&ws_sid).await {
+            crate::workspace_hook::WorkspaceAffinity::Local
+            | crate::workspace_hook::WorkspaceAffinity::Unregistered => return Ok(None),
+            crate::workspace_hook::WorkspaceAffinity::Host(h) => h,
+        };
+        // ④ 宿主=本节点：本地执行。
+        if host == *self_node {
+            return Ok(None);
+        }
+        // ⑤ 宿主健在（gone 判定失败即本地接管）。
+        if !self.host_node_alive(&host).await {
+            tracing::info!(
+                session_id = %ws_sid,
+                durable_run_id = %record.run_id,
+                host = %host,
+                "P2-B1 宿主失联/无登记，本地接管继续执行（不回队）"
+            );
+            return Ok(None);
+        }
+        // ⑥ 围栏 wait 回队（poll 级空转成本：SQL 两次点写，设计 §2.1 代价口径）。
+        // F4：M-1 pre-wait 取消刷新（取消已落库即取消收口，不重排）。
+        if let Some(directive) = self.pre_wait_cancel_refresh(&record.run_id, epoch).await? {
+            return Ok(Some(directive));
+        }
+        match self
+            .slice_runs
+            .wait(&record.run_id, epoch, Some(chrono::Utc::now()))
+            .await
+        {
+            Ok(()) => {
+                tracing::info!(
+                    session_id = %ws_sid,
+                    durable_run_id = %record.run_id,
+                    host = %host,
+                    self_node = %self_node,
+                    "P2-B1 亲和回队：非宿主节点让位（attempt 不烧，待宿主/replica 一拍后认领）"
+                );
+                Ok(Some(requeue_directive_payload()))
+            }
+            Err(e) if e.code == adk_core::run_store::RUN_STALE_EPOCH_CODE => {
+                Err("lease lost during affinity requeue".into())
+            }
+            Err(e) => {
+                // 瞬态存储错：run 仍在本节点 claim 下（Running 未变）——降级本地执行
+                // （判定/动作失败不阻断执行，护栏同款方向）。
+                tracing::warn!(
+                    run_id = %record.run_id,
+                    error = %e,
+                    "亲和回队 wait 失败（瞬态），本地接管继续执行"
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    /// 宿主健在判定：nodes 表行在场且心跳新鲜（state 列只是最后写入态——P5 读取
+    /// 口径「活性一律按心跳新鲜度计算」；查询失败/宿主非 UUID/行缺失/心跳过期
+    /// 一律 false = 本地接管）。
+    async fn host_node_alive(&self, host: &str) -> bool {
+        let Ok(host_uuid) = Uuid::parse_str(host) else {
+            return false;
+        };
+        let Ok(row) = db_entities::nodes::Entity::find_by_id(host_uuid)
+            .one(self.deps.db.conn())
+            .await
+        else {
+            return false;
+        };
+        let Some(row) = row else {
+            return false;
+        };
+        // 活性一律按心跳新鲜度算（state 列只是最后写入态，node_sync 读取口径）。
+        chrono::Utc::now() - row.last_heartbeat_at
+            <= chrono::Duration::seconds(Self::NODE_HEARTBEAT_STALE_SECS)
+    }
+
+    /// P2-B2 工作区租约 acquire（设计 §2.2①，**先于** worktree acquire；双租约
+    /// 嵌套序：run 租约（框架）→ 工作区租约 → state 锁 → 短锁，单向无反向获取
+    /// = 无死锁环，【冲突矩阵】D-5）。solo/测试（租约池 None）直通 `Held(None)`。
+    async fn acquire_workspace_lease_step(
+        &self,
+        session_id: Uuid,
+        epoch: u64,
+        run_id: &str,
+    ) -> Result<WorkspaceLeaseStep, String> {
+        let Some(manager) = self.workspace_leases.as_ref() else {
+            return Ok(WorkspaceLeaseStep::Held(None));
+        };
+        let pid = match db_entities::sessions::Entity::find_by_id(session_id)
+            .one(self.deps.db.conn())
+            .await
+        {
+            Ok(Some(row)) => row.project_id,
+            Ok(None) => {
+                return Ok(WorkspaceLeaseStep::Failed(format!(
+                    "会话 {session_id} 不存在（工作区租约项目解析失败）"
+                )));
+            }
+            Err(e) => {
+                return Ok(WorkspaceLeaseStep::Failed(format!(
+                    "工作区租约项目解析失败：{e}"
+                )));
+            }
+        };
+        tracing::debug!(
+            session_id = %session_id,
+            project = %pid,
+            resource = %workspace_lease_resource(pid),
+            "P2-B2 工作区租约 acquire"
+        );
+        match manager.acquire(pid).await {
+            Ok(LeaseOutcome::Guard(guard)) => Ok(WorkspaceLeaseStep::Held(Some(guard))),
+            Ok(LeaseOutcome::Requeue(backoff)) => {
+                // §2.2③ 等待上限：他节点持有且持续续租（活跃 run 真在别处执行）——
+                // 转回队重排（Waiting 形态不烧 attempt），持有节点 finish 释放后
+                // 下一拍认领执行。F4：M-1 pre-wait 取消刷新（取消已落库即取消
+                // 收口，不重排）。
+                if self.pre_wait_cancel_refresh(run_id, epoch).await?.is_some() {
+                    return Ok(WorkspaceLeaseStep::Cancelled);
+                }
+                match self
+                    .slice_runs
+                    .wait(
+                        run_id,
+                        epoch,
+                        Some(
+                            chrono::Utc::now()
+                                + chrono::Duration::from_std(backoff)
+                                    .unwrap_or_else(|_| chrono::Duration::seconds(5)),
+                        ),
+                    )
+                    .await
+                {
+                    Ok(()) => Ok(WorkspaceLeaseStep::Requeue),
+                    Err(e) if e.code == adk_core::run_store::RUN_STALE_EPOCH_CODE => {
+                        Err("lease lost during workspace-lease requeue".into())
+                    }
+                    Err(e) => Ok(WorkspaceLeaseStep::Failed(format!(
+                        "工作区租约回队 wait 失败：{} {}",
+                        e.code, e.message
+                    ))),
+                }
+            }
+            Err(e) => Ok(WorkspaceLeaseStep::Failed(e.to_string())),
+        }
+    }
+
     async fn run_attempt(
         &self,
         record: &RunRecord,
@@ -1155,6 +1388,34 @@ impl NativeExecutor {
                 None,
             ));
         }
+
+        // ── P2-B1 节点亲和（claim 后回队，设计 §2.1②）+ P2-B2 工作区租约（设计
+        //    §2.2，先于 worktree acquire——双租约嵌套序 run 租约 → 工作区租约 →
+        //    state 锁 → 短锁单向无环）——**评审 F1 修复：判定链前移至 user content
+        //    构建之前**。inject_board_once 的 drain_pending 是 at-most-once 消费
+        //    （PG consumed_at 落库、无 unconsume）：判定链若在 content 构建之后，
+        //    回队 return 即弃已 drain 的通知载荷（board+cluster 部署通知在回队
+        //    场景恒失）；前移后回队轮零消费，宿主轮 drain 恰一次送达模型。──
+        //    非宿主且宿主健在 → 围栏 wait 回队（attempt 不烧），本节点不再进行
+        //    任何装配；宿主=本节点/宿主失联/无登记/判定失败 → None 本地接管继续
+        //    （护栏硬线）。guard Drop 承担释放/refs 回扣，lost 经主循环节拍走既有
+        //    lease_lost 收口。──
+        if let Some(directive) = self.affinity_requeue_directive(record, epoch).await? {
+            return Ok(directive);
+        }
+        let ws_lease_guard = match self
+            .acquire_workspace_lease_step(session_id, epoch, &record.run_id)
+            .await?
+        {
+            WorkspaceLeaseStep::Held(guard) => guard,
+            WorkspaceLeaseStep::Requeue => return Ok(requeue_directive_payload()),
+            WorkspaceLeaseStep::Cancelled => {
+                return Ok(directive_value(json!({ "kind": "cancelled" })));
+            }
+            WorkspaceLeaseStep::Failed(msg) => {
+                return Ok(Self::fail_directive(msg, true, None));
+            }
+        };
 
         let mut spec = match self
             .models
@@ -1534,7 +1795,12 @@ impl NativeExecutor {
                     continue;
                 }
                 _ = tokio::time::sleep(Duration::from_millis(50)) => {
-                    if !fence.is_locally_valid() {
+                    // P2-B2：工作区租约 lost（被接管节点抢占/过期）与 run 租约
+                    // fence 失效同一收口路径——共享工作区已被他节点执刀，本 attempt
+                    // 停止一切写入。
+                    if !fence.is_locally_valid()
+                        || ws_lease_guard.as_ref().is_some_and(|g| g.lost())
+                    {
                         lease_lost = true;
                         break;
                     }
@@ -1938,6 +2204,18 @@ impl Drop for WorkspaceReleaseGuard {
     fn drop(&mut self) {
         self.ws.release(&self.sid);
     }
+}
+
+/// P2-B2 工作区租约 acquire 步进结果（`acquire_workspace_lease_step` 产出）。
+enum WorkspaceLeaseStep {
+    /// 租约在握（None = solo/测试直通——整域跳过）；守卫 Drop 承担释放。
+    Held(Option<workspace_lease::WorkspaceLeaseGuard>),
+    /// 有界等待超限已转回队重排（wait 围栏写已完成）——run_attempt 返回回队指令。
+    Requeue,
+    /// F4：pre-wait 取消刷新读到 cancel_requested——返回取消指令（不重排）。
+    Cancelled,
+    /// store 故障/解析失败：retryable 失败收口（租约未取得不占坑）。
+    Failed(String),
 }
 
 #[async_trait]

@@ -412,6 +412,29 @@ fn tenant_id_from_record(run: &adk_core::RunRecord) -> Uuid {
     Uuid::parse_str(&run.app_name).unwrap_or_default()
 }
 
+/// P2-B1/B2 Waiting 行的回队停靠判定（on_finish 的 Held 信号豁免判据）：native
+/// 队列的 Waiting 形态有三种来源——
+/// ① 审批停靠（park 分支先写 `AwaitingApproval` checkpoint 再 `wait(None)`——
+///    **not_before=None**）；
+/// ② P2-B 回队（亲和回队/租约等待超限重排，**checkpoint 原样保留**：fresh
+///    claim=None、恢复 claim=Session/…，not_before=回队时刻 Some）；
+/// ③ P2-B2 审批恢复轮被租约等待超限重排（评审 F2：checkpoint 仍
+///    `AwaitingApproval`，但 wait 带 not_before=Some——**有它即回队形态**，绝不
+///    发 Held：approve 已消费、卡已收口，重复 Held 会让前端复开已决卡）。
+/// 判据：`Waiting && (checkpoint 非 AwaitingApproval || not_before.is_some())`。
+/// ①③ 的区分锚=not_before（审批停靠恒 `wait(None)`——park 载荷 expires_at 恒
+/// null；wake_pending 置 not_before 的形态要求同会话 Running 行并发 wake，被
+/// 单活跃仲裁排除）。goal/subagent `tasks` 队列不经本钩子，零交叠。
+fn waiting_record_is_requeue_form(run: &adk_core::RunRecord) -> bool {
+    if run.state != RunState::Waiting {
+        return false;
+    }
+    match run.checkpoint {
+        Some(adk_core::RunCheckpointRef::AwaitingApproval { .. }) => run.not_before.is_some(),
+        _ => true,
+    }
+}
+
 struct NativeWorkerHooks {
     deps: Arc<AgentDeps>,
     stores: Arc<NativeStores>,
@@ -457,6 +480,12 @@ impl WorkerHooks for NativeWorkerHooks {
                 // P2 审批挂起：发 Held 挂起信号（`RunInterrupted{reason:RUN_HELD_REASON}`，
                 // legacy 同形——前端保持审批卡并关流回 idle），但**不是终态**：用带
                 // `lease_epoch` 的独立标记键，唤醒续跑后的真 `RunFinished` 不被吞。
+                // P2-B1/B2 回队停靠（`waiting_record_is_requeue_form`——checkpoint 非
+                // AwaitingApproval）**不发 Held**：审批卡语义信号绝不因亲和回队/
+                // 租约等待重排误发（回队是调度内部形态，前端零感知）。
+                if waiting_record_is_requeue_form(run) {
+                    return;
+                }
                 emit_held_once(
                     &self.deps,
                     &self.stores,
@@ -1906,5 +1935,39 @@ mod tests {
             matches!(out2.1, wire::SseEvent::RunError { .. }),
             "Failed 绝不发 RunFinished，改发 RunError"
         );
+    }
+
+    /// P2-B1/B2 Held 豁免判据锁定：Waiting+非 AwaitingApproval checkpoint = 回队
+    /// 停靠（不发 Held）；审批停靠（AwaitingApproval）恒发；非 Waiting 恒 false。
+    #[test]
+    fn waiting_record_is_requeue_form_discriminates_park_from_requeue() {
+        // fresh claim 回队：checkpoint=None → 回队形态。
+        let requeued = fake_run(RunState::Waiting);
+        assert!(waiting_record_is_requeue_form(&requeued));
+        // 恢复 claim 回队（Session checkpoint 原样保留）→ 回队形态。
+        let mut resumed = fake_run(RunState::Waiting);
+        resumed.checkpoint = Some(adk_core::RunCheckpointRef::Session {
+            session_id: "s".into(),
+            invocation_id: None,
+        });
+        assert!(waiting_record_is_requeue_form(&resumed));
+        // 审批停靠：AwaitingApproval checkpoint + not_before=None → 非回队（Held 恒发）。
+        let mut parked = fake_run(RunState::Waiting);
+        parked.checkpoint = Some(adk_core::RunCheckpointRef::AwaitingApproval {
+            session_id: "s".into(),
+            invocation_id: None,
+            fingerprints: vec!["fp".into()],
+            expires_at: None,
+        });
+        assert!(!waiting_record_is_requeue_form(&parked));
+        // F2：审批恢复轮被 B2 租约等待超限重排（AwaitingApproval + not_before=Some）
+        // → 回队形态（绝不重复发 Held——approve 已消费，卡已收口）。
+        let mut approval_requeued = parked.clone();
+        approval_requeued.not_before = Some(Utc::now());
+        assert!(waiting_record_is_requeue_form(&approval_requeued));
+        // 非 Waiting 恒 false。
+        assert!(!waiting_record_is_requeue_form(&fake_run(
+            RunState::Running
+        )));
     }
 }

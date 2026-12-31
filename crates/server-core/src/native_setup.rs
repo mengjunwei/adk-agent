@@ -295,7 +295,10 @@ pub async fn connect_native_stores_for_profile(
 
 /// 由已迁移的 `NativeStores` 组装 executor + 原生 DurableWorker + 统一准入 gate + 控制面 +
 /// 后台对账/缓存失效/关停任务（`build_domain_services` 为在构造 `AgentDeps` 前先用 stores
-/// 装 cross guard 而分两步调用）。
+/// 装 cross guard 而分两步调用）。`node_identity` = cluster 装配注入的节点 UUID
+/// 字符串（solo/测试 None）：① executor P2-B1 亲和判定 + P2-B2 工作区租约 owner
+/// 的身份源；② worker_id 嵌节点身份（设计 §2.1①——claim 写 `adk_runs.lease_owner`
+/// 前缀即执行节点，跨节点运维观测面）。
 pub async fn build_native_runtime_from_stores(
     cfg: &config::AppConfig,
     bus: &bus::EventBus,
@@ -303,11 +306,13 @@ pub async fn build_native_runtime_from_stores(
     stores: Arc<NativeStores>,
     shutdown: CancellationToken,
     bridge: Option<ArtifactBridgeMaterials>,
+    node_identity: Option<String>,
 ) -> Arc<NativeRuntime> {
     // 反思注入段（`[retry_reflect]`）：From<&HaSection> 看不到顶层段，装配处覆盖赋值
     //（kill switch 默认关——executor 构建面按段值决定是否注册插件）
     let mut kcfg = NativeKernelConfig::from(&cfg.ha);
     kcfg.retry_reflect = cfg.retry_reflect;
+    kcfg.node_identity = node_identity.clone();
     // 帧总线（G1-attended）：桥材料在场时挂产物桥装饰器（attended 轮 vision/
     // write·edit 工具响应 → ArtifactCreated + ARTIFACT 行——与 goal 无人值守
     // forwarder 共享 bridge_tool_response 单源）；None = 裸桥（旁路既有行为）。
@@ -351,7 +356,16 @@ pub async fn build_native_runtime_from_stores(
         slice_runs.clone(),
         frames.clone(),
     ));
-    let worker = Arc::new(NativeWorker::spawn(&executor));
+    // P2-B1：worker_id 嵌节点身份（设计 §2.1①）——claim 写 `adk_runs.lease_owner`
+    // = `{node_uuid}-{rand}`，前缀即执行节点（跨节点运维观测面）；solo/测试保持
+    // 随机标识（lease_owner 前缀判读仅 cluster 形态有意义）。
+    let worker = Arc::new(match &kcfg.node_identity {
+        Some(node) => NativeWorker::spawn_with_config(
+            &executor,
+            kcfg.worker_config(format!("{node}-{}", uuid::Uuid::now_v7().simple())),
+        ),
+        None => NativeWorker::spawn(&executor),
+    });
     let gate = Arc::new(
         NativeAdmissionGate::new(
             &kcfg,
@@ -479,6 +493,12 @@ pub async fn assemble_native_kernel(
 ) -> AppResult<Option<Arc<NativeRuntime>>> {
     let stores = connect_native_stores_for_profile(cfg, sqlite_url_override).await?;
     Ok(Some(
-        build_native_runtime_from_stores(cfg, bus, agent_deps, stores, shutdown, bridge).await,
+        build_native_runtime_from_stores(
+            cfg, bus, agent_deps, stores, shutdown, bridge,
+            // 便捷入口形态（测试/直连装配）无节点身份——亲和/工作区租约整域跳过
+            //（设计 §2.2⑤）
+            None,
+        )
+        .await,
     ))
 }

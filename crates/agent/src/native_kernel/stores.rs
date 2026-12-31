@@ -1499,6 +1499,22 @@ struct Directive {
     expires_at: Option<DateTime<Utc>>,
 }
 
+/// P2-B1/B2 回队指令载荷构造（供单测/内部驱动 `SliceRunStore` requeue 分支）：
+/// `wait` 围栏写已由 executor 在装配段完成（`Running→Waiting`、释放租约、
+/// `not_before=回队时刻`），finish 面只读回当前行原样返回。
+pub fn requeue_directive_payload() -> Value {
+    directive_value(json!({ "kind": "requeue" }))
+}
+
+/// 读指令 kind（测试/观测面；`DIRECTIVE_KEY` 载荷外壳的受控读取出口）。
+pub fn native_directive_kind(value: &Value) -> Option<String> {
+    value
+        .get(DIRECTIVE_KEY)?
+        .get("kind")?
+        .as_str()
+        .map(str::to_string)
+}
+
 fn directive_of(outcome: &RunOutcome) -> Option<Directive> {
     let RunOutcome::Completed(value) = outcome else {
         return None;
@@ -1688,6 +1704,31 @@ impl DurableRunStore for SliceRunStore {
                         }
                         Err(e) // stale/存储错：不写 park，外层也不触发 on_finish
                     }
+                }
+            }
+            Some(d) if d.kind == "requeue" => {
+                // P2-B1/B2 回队（claim 后回队，设计 §2.1②/§2.2③）：`wait` 围栏写已由
+                // executor 在装配段以本 epoch 完成（Running→Waiting、release_lease、
+                // not_before=回队时刻）——本分支**只读回当前行原样返回，绝不再写**
+                // （state 已非 Running，任何写必撞 check_fence 成 LeaseLost 噪声）。
+                // 下一次 claim 走 claim_step 的 Waiting→`started=0` 分支
+                //（durable_transitions.rs:49-52）——**不烧 attempt**，与 EXHAUST 判死
+                // 边界解耦（蓝图 §9.3）；可认领性一拍后恢复，由本 worker 或 replica
+                // 认领（框架 hand_back_unbuilt worker.rs:1231-1256 同形先例）。
+                self.tracks.remove(run_id);
+                match self.inner.get(run_id).await? {
+                    // F4 残余窗（pre-wait heartbeat 与 wait 之间到达的取消）：与
+                    // park 分支同款补收口——Waiting 行 request_cancel 直转 Cancelled
+                    // 终态（REQUEST_CANCEL SQL 非 Running 即终态）。
+                    Some(rec) if rec.state == RunState::Waiting && rec.cancel_requested => {
+                        self.inner.request_cancel(run_id).await?;
+                        match self.inner.get(run_id).await? {
+                            Some(rec) => Ok(rec),
+                            None => Err(run_not_found_error(run_id)),
+                        }
+                    }
+                    Some(rec) => Ok(rec),
+                    None => Err(run_not_found_error(run_id)),
                 }
             }
             _ => self.inner.finish(run_id, epoch, outcome).await,

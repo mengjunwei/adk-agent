@@ -156,6 +156,8 @@ async fn serve_solo(
         storage,
         lease_store_for_write_lock,
         shutdown.clone(),
+        // P2-B1/B2：solo 无节点身份——亲和判定与工作区租约整域跳过（设计 §2.2⑤）
+        None,
     )
     .await?;
     // 子代理装配段（Task 5；两分支同构调用 assemble_subagent_for_serve 防漂移）
@@ -432,6 +434,7 @@ pub async fn mount_browser_toolset(
 /// ⑦ 域服务装配（agent/auth 恒开链；原 serve ⑦ 段原样移入）。`lease_store_for_write_lock`
 /// 注入 native 会话写短锁（`native-tx-write:{id}`）的底层框架 `LeaseStore`——solo/cluster
 /// 同为共享 store（P4 起 owner 域装饰器与 guard 桥已随 legacy 执行面/SessionRouter 退役）。
+#[allow(clippy::too_many_arguments)] // 装配上下文参数面（P2-B 增节点身份）
 pub(crate) async fn build_domain_services(
     cfg: &config::AppConfig,
     db: Arc<db_core::Database>,
@@ -440,6 +443,10 @@ pub(crate) async fn build_domain_services(
     storage: transcript::storage::ObjectStorage,
     lease_store_for_write_lock: Option<Arc<dyn adk_core::LeaseStore>>,
     shutdown: CancellationToken,
+    // P2-B1/B2 集群节点身份（serve_cluster 注入节点 UUID 字符串；serve_solo/
+    // 测试 None）——workspace_glue 宿主登记写面 + native executor 亲和判定/
+    // 工作区租约 owner 共用。
+    node_identity: Option<String>,
 ) -> AppResult<DomainServices> {
     let key: Arc<dyn util::crypto::KeyProvider> = Arc::new(util::crypto::EnvKeyProvider);
     let bus = bus::EventBus::new(pubsub);
@@ -484,6 +491,7 @@ pub(crate) async fn build_domain_services(
             cfg.workspace.clone(),
             data_dir,
             db.as_ref().clone(),
+            node_identity.clone(),
         )?;
         glue.spawn_maintenance(shutdown.clone());
         glue
@@ -908,6 +916,7 @@ pub(crate) async fn build_domain_services(
                         Arc::clone(&workspace_glue) as Arc<dyn tools::SessionRootResolver>
                     ),
                 }),
+                node_identity.clone(),
             )
             .await,
         ),
@@ -4582,6 +4591,7 @@ mod tests {
             storage,
             Some(Arc::new(adk_core::InMemoryLeaseStore::new())),
             shutdown.clone(),
+            None,
         )
         .await
         .unwrap_or_else(|e| panic!("空库装配失败：{e}"));
@@ -4631,6 +4641,7 @@ mod tests {
             storage,
             Some(Arc::new(adk_core::InMemoryLeaseStore::new())),
             shutdown.clone(),
+            None,
         )
         .await
         .unwrap_or_else(|e| panic!("空库装配失败：{e}"));
