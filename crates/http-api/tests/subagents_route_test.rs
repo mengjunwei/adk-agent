@@ -381,14 +381,15 @@ fn derive_stats_counts_both_row_shapes_and_current_tool() {
             "shell",
             serde_json::json!({ "callId": "c-1", "args": { "command": "cargo test --workspace" } }),
         ),
-        // codec 行 tool_call（meta 带 actions + parts FunctionCall）
+        // codec 行 tool_call（meta 带 actions + parts FunctionCall——真实 codec
+        // 序列化形态：Part::FunctionCall untagged → {name, args, id}）
         mk(
             2,
             transcript::EventKind::TOOL_CALL,
             Some(transcript::EventRole::ASSISTANT),
             "",
             serde_json::json!({ "actions": {}, "parts": [
-                { "callId": "c-2", "name": "write_file", "argsText": "{\"path\":\"docs/x.md\",\"content\":\"a\nb\"}" }
+                { "name": "write_file", "args": { "path": "docs/x.md", "content": "a\nb" }, "id": "c-2" }
             ] }),
         ),
         // 业务行 tool_result（c-1 完成）
@@ -399,14 +400,15 @@ fn derive_stats_counts_both_row_shapes_and_current_tool() {
             "shell",
             serde_json::json!({ "callId": "c-1", "response": { "exit": 0 } }),
         ),
-        // codec 行 tool_result（c-2 完成——write_file 带 diff 与 path）
+        // codec 行 tool_result（c-2 完成——真实 codec 形态：Part::FunctionResponse
+        // camelCase 外层键 functionResponse.{name,response} + 同级 id）
         mk(
             4,
             transcript::EventKind::TOOL_RESULT,
             Some(transcript::EventRole::ASSISTANT),
             "",
             serde_json::json!({ "actions": {}, "parts": [
-                { "callId": "c-2", "response": { "path": "docs/x.md", "diff": "+++ a\n+++ b\n+one\n-two\n+three" } }
+                { "functionResponse": { "name": "write_file", "response": { "path": "docs/x.md", "diff": "+++ a\n+++ b\n+one\n-two\n+three" } }, "id": "c-2" }
             ] }),
         ),
     ];
@@ -470,6 +472,134 @@ fn derive_stats_current_tool_is_last_unsettled_call() {
         stats.current_tool.as_deref(),
         Some("shell: second-cmd --flag…"),
         "currentTool 取最后未配对 call + command 摘要：{:?}",
+        stats.current_tool
+    );
+}
+
+// ---------------------------------------------------------------------------
+// item 282 C-2：DF-5 后仅剩 codec 行（无业务 tool_call/tool_result 行）——
+// 统计必须读真实 codec 键位（FunctionCall {name,args,id} / FunctionResponse
+// {functionResponse:{name,response},id}），否则 toolCount 少计口、currentTool
+// 永不配对、diffStats 恒空。
+// ---------------------------------------------------------------------------
+
+fn codec_event(
+    session: Uuid,
+    ordinal: i64,
+    kind: i16,
+    parts: serde_json::Value,
+) -> transcript::SessionEvent {
+    transcript::SessionEvent {
+        session_id: session,
+        ordinal,
+        kind,
+        role: Some(if kind == transcript::EventKind::TOOL_CALL {
+            transcript::EventRole::ASSISTANT
+        } else {
+            transcript::EventRole::TOOL
+        }),
+        agent_path: String::new(),
+        text: None,
+        content_ref: None,
+        content_digest: None,
+        meta: Some(serde_json::json!({ "actions": {}, "parts": parts })),
+        input_tokens: None,
+        output_tokens: None,
+        created_at: chrono::Utc::now(),
+    }
+}
+
+#[test]
+fn derive_stats_codec_only_rows_real_shape() {
+    let session = Uuid::now_v7();
+    let events = vec![
+        codec_event(
+            session,
+            1,
+            transcript::EventKind::TOOL_CALL,
+            serde_json::json!([
+                { "name": "write_file", "args": { "path": "docs/x.md", "content": "a\nb" }, "id": "c-2" },
+                { "name": "shell", "args": { "command": "cargo test --workspace" }, "id": "c-3" }
+            ]),
+        ),
+        codec_event(
+            session,
+            2,
+            transcript::EventKind::TOOL_RESULT,
+            serde_json::json!([
+                { "functionResponse": { "name": "write_file", "response": { "path": "docs/x.md", "diff": "+++ a\n+++ b\n+one\n-two\n+three" } }, "id": "c-2" },
+                { "functionResponse": { "name": "shell", "response": { "exit": 0 } }, "id": "c-3" }
+            ]),
+        ),
+    ];
+    let stats = http_api::routes::subagents::derive_subagent_tool_stats(&events);
+    assert_eq!(stats.tool_count, 2, "仅 codec 行计数：{}", stats.tool_count);
+    assert!(
+        stats.current_tool.is_none(),
+        "c-2/c-3 均经 functionResponse.id 配对，不应有在途工具：{:?}",
+        stats.current_tool
+    );
+    assert_eq!(stats.diff_files, 1, "diff 唯一 path：{}", stats.diff_files);
+    assert_eq!(stats.diff_additions, 2, "加行：{}", stats.diff_additions);
+    assert_eq!(stats.diff_deletions, 1, "删行：{}", stats.diff_deletions);
+}
+
+#[test]
+fn derive_stats_codec_only_unsettled_call_sets_current_tool() {
+    let session = Uuid::now_v7();
+    let events = vec![
+        codec_event(
+            session,
+            1,
+            transcript::EventKind::TOOL_CALL,
+            serde_json::json!([
+                { "name": "shell", "args": { "command": "cargo check" }, "id": "c-9" },
+                { "name": "write_file", "args": { "path": "docs/y.md", "content": "x" }, "id": "c-10" }
+            ]),
+        ),
+        codec_event(
+            session,
+            2,
+            transcript::EventKind::TOOL_RESULT,
+            serde_json::json!([
+                { "functionResponse": { "name": "shell", "response": { "exit": 0 } }, "id": "c-9" }
+            ]),
+        ),
+    ];
+    let stats = http_api::routes::subagents::derive_subagent_tool_stats(&events);
+    assert_eq!(stats.tool_count, 2, "仅 codec 行计数：{}", stats.tool_count);
+    assert_eq!(
+        stats.current_tool.as_deref(),
+        Some("write_file: docs/y.md…"),
+        "未配对 call 经 codec args 对象提取 path 摘要：{:?}",
+        stats.current_tool
+    );
+}
+
+#[test]
+fn derive_stats_codec_without_id_falls_back_to_tool_name() {
+    let session = Uuid::now_v7();
+    let events = vec![
+        codec_event(
+            session,
+            1,
+            transcript::EventKind::TOOL_CALL,
+            serde_json::json!([{ "name": "shell", "args": { "command": "cargo check" } }]),
+        ),
+        codec_event(
+            session,
+            2,
+            transcript::EventKind::TOOL_RESULT,
+            serde_json::json!([
+                { "functionResponse": { "name": "shell", "response": { "exit": 0 } } }
+            ]),
+        ),
+    ];
+    let stats = http_api::routes::subagents::derive_subagent_tool_stats(&events);
+    assert_eq!(stats.tool_count, 1, "仅 codec 行计数：{}", stats.tool_count);
+    assert!(
+        stats.current_tool.is_none(),
+        "无 id 的 Gemini 形态以工具名配对完成：{:?}",
         stats.current_tool
     );
 }

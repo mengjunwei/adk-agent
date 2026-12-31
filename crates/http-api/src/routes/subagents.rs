@@ -195,22 +195,33 @@ pub fn derive_subagent_tool_stats(events: &[transcript::SessionEvent]) -> Subage
         match ev.kind {
             transcript::EventKind::TOOL_CALL => {
                 if is_codec {
-                    // codec 行：meta.parts 的 FunctionCall part 逐个计数
+                    // codec 行：meta.parts 的 FunctionCall part 逐个计数——真实序列化
+                    // 形态（item 282 C-2）：Part::FunctionCall untagged → {name, args,
+                    // id?}（id 仅 OpenAI 系供应商有，Gemini 缺失时回退工具名配对，
+                    // 与 translate.rs / 前端 replayRows 同口径）。
                     if let Some(parts) = meta.get("parts").and_then(|v| v.as_array()) {
                         for p in parts {
                             let Some(name) = p.get("name").and_then(|v| v.as_str()) else {
                                 continue;
                             };
                             let call_id = p
-                                .get("callId")
+                                .get("id")
                                 .and_then(|v| v.as_str())
-                                .unwrap_or_default()
+                                .or_else(|| p.get("callId").and_then(|v| v.as_str()))
+                                .unwrap_or(name)
                                 .to_string();
-                            let args = p
-                                .get("argsText")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default()
-                                .to_string();
+                            // args 为 JSON 对象/数组时序列化成 JSON 串（current_tool_label
+                            // 按 JSON 解析提取 command/path/file_path/question）；字符串
+                            // 原样；缺失/null 为空串。
+                            let args = match p.get("args") {
+                                Some(serde_json::Value::String(t)) => t.clone(),
+                                Some(serde_json::Value::Null) | None => p
+                                    .get("argsText")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                Some(other) => other.to_string(),
+                            };
                             stats.tool_count += 1;
                             calls.push((call_id, (name.to_string(), args)));
                         }
@@ -231,12 +242,29 @@ pub fn derive_subagent_tool_stats(events: &[transcript::SessionEvent]) -> Subage
             }
             transcript::EventKind::TOOL_RESULT => {
                 if is_codec {
+                    // codec 行：真实形态 Part::FunctionResponse（camelCase 外层键
+                    // functionResponse，内层 {name, response}，同级 id?）——item 282 C-2。
+                    // 无 id 的 Gemini 形态以 functionResponse.name 回退配对。
                     if let Some(parts) = meta.get("parts").and_then(|v| v.as_array()) {
                         for p in parts {
-                            if let Some(call_id) = p.get("callId").and_then(|v| v.as_str()) {
+                            let (call_id, response) =
+                                match p.get("functionResponse").filter(|v| v.is_object()) {
+                                    Some(fr) => (
+                                        p.get("id")
+                                            .and_then(|v| v.as_str())
+                                            .or_else(|| fr.get("name").and_then(|v| v.as_str()))
+                                            .or_else(|| p.get("callId").and_then(|v| v.as_str())),
+                                        fr.get("response"),
+                                    ),
+                                    None => (
+                                        p.get("callId").and_then(|v| v.as_str()),
+                                        p.get("response"),
+                                    ),
+                                };
+                            if let Some(call_id) = call_id {
                                 settled.insert(call_id.to_string());
                                 // 写文件工具完成 → diff 统计（response.diff 文本）
-                                if let Some(resp) = p.get("response") {
+                                if let Some(resp) = response {
                                     accumulate_diff(resp, &mut stats, &mut files);
                                 }
                             }
