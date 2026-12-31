@@ -62,18 +62,8 @@ impl MigrationTrait for Migration {
                     exec(manager, sql.to_string()).await?;
                 }
             }
-            _ => {
-                for sql in [
-                    "ALTER TABLE `teams` DROP FOREIGN KEY `fk_teams_creator`",
-                    "ALTER TABLE `projects` DROP FOREIGN KEY `fk_projects_creator`",
-                    "ALTER TABLE `llm_providers` DROP FOREIGN KEY `fk_llm_providers_owner`",
-                    "ALTER TABLE `mcp_servers` DROP FOREIGN KEY `fk_mcp_servers_owner`",
-                    "ALTER TABLE `skills` DROP FOREIGN KEY `fk_skills_owner`",
-                    "ALTER TABLE `grants` DROP FOREIGN KEY `fk_grants_creator`",
-                ] {
-                    exec(manager, sql.to_string()).await?;
-                }
-            }
+            // MySQL 支持已下线（仅 SQLite/PostgreSQL 两方言）：fail-fast
+            _ => crate::mysql_unsupported(),
         }
 
         // ② 存量软删行硬清（派生链全清；顺序 = FK 拓扑子表先行）
@@ -116,9 +106,9 @@ impl MigrationTrait for Migration {
             .await?;
         // 软删列回植（返工对照——发现 #4 同族 PG 缺陷，矩阵 roundtrip 复核发现）：
         // 原 raw SQL 直写 `timestamp_with_time_zone`——那是 sea_query 的枚举字面量
-        // 而非 PG/MySQL 类型名（PG 实名 timestamptz / timestamp with time zone），
-        // PG down 首步即败。改 sea_query alter 渲染，与 init 建列同型（三方言各归
-        // 其名：PG timestamptz / MySQL timestamp / SQLite text）。
+        // 而非 PG 类型名（PG 实名 timestamptz / timestamp with time zone），
+        // PG down 首步即败。改 sea_query alter 渲染，与 init 建列同型（两方言各归
+        // 其名：PG timestamptz / SQLite text）。
         manager
             .alter_table(
                 Table::alter()

@@ -73,9 +73,9 @@ kv-core.workspace = true
 # NEW-1 跨节点 deny 消费差分回归锁（run_flow_test）：双 ApprovalGateImpl 实例
 # 共享同一 DB 模拟集群双节点宽视图内存分裂
 approval.workspace = true
-# 三库贯通矩阵（three_db_test）：postgres/mysql 驱动仅测试期编译（#[ignore] + env 门控），
+# 两库贯通矩阵（three_db_test）：postgres 驱动仅测试期编译（#[ignore] + env 门控），
 # SQLite（default）为主路径随时可跑
-db-core = { workspace = true, features = ["test-support", "postgres", "mysql"] }
+db-core = { workspace = true, features = ["test-support", "postgres"] }
 db-migration.workspace = true
 db-entities = { workspace = true, features = ["test-support"] } # 集成测试夹具（db_entities::fixtures）
 config.workspace = true

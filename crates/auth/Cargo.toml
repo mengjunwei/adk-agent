@@ -13,7 +13,6 @@ workspace = true
 # 后端门控透传（原 authn/authz 同款惯例：db-core.connect 按编译期 feature 选择后端）
 default = ["sqlite"]
 sqlite = ["db-core/sqlite", "db-entities/sqlite"]
-mysql = ["db-core/mysql", "db-entities/mysql"]
 postgres = ["db-core/postgres", "db-entities/postgres"]
 # OIDC SSO 接口预留（原 authn/oidc）：仅定义 OidcProvider trait 与 ExternalIdentity，
 # 实现方由 L4 装配注入——serde/serde_json/futures 已随 audit 协议面并入提为无条件
@@ -21,7 +20,7 @@ postgres = ["db-core/postgres", "db-entities/postgres"]
 oidc = []
 # 审计实现面（原 audit crate，item 170 期 3 并入）：audit 模块实现面编译门控——
 # server-core 的 audit feature 透传开启；协议面（AuditRecorder 等）无条件编译供
-# http-api re-export shim 消费。方言依赖复用本 crate 既有 sqlite/mysql/postgres
+# http-api re-export shim 消费。方言依赖复用本 crate 既有 sqlite/postgres
 #（两侧 feature 形状逐字相同）；kill-switch 语义等价平移原 dep:audit 可选编译面
 audit = ["dep:adk-core", "dep:async-trait"]
 

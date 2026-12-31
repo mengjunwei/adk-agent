@@ -10,8 +10,8 @@
 //!   归档 Restrict 联动（父会话 purge/archive 被子会话卡住）——fork 溯源改走
 //!   本列
 //! - 无索引需求：无按该列查询的面（登记属性只随行读取）
-//! - 三库方言：big_integer 由 sea_query 按后端渲染（同本表 depth 列口径——
-//!   SQLite integer/PG bigint/MySQL bigint）
+//! - 两方言方言收敛（MySQL 支持已下线）：big_integer 由 sea_query 按后端渲染（同本表 depth 列口径——
+//!   SQLite integer/PG bigint）
 use sea_orm_migration::prelude::*;
 
 #[derive(DeriveMigrationName)]

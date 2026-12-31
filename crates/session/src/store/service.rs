@@ -1,4 +1,5 @@
-//! `adk_session::SessionService` 的三库实现（MySQL/PostgreSQL/SQLite 走同一 sea-orm 代码）。
+//! `adk_session::SessionService` 的两方言实现（PostgreSQL/SQLite 走同一 sea-orm 代码；
+//! MySQL 支持已下线）。
 //!
 //! 后端 = db-core TenantScope + transcript；state 读路径 = 创建初始 state（sessions.settings
 //! 保留键 "adk:state"）+ 剩余事件 `actions.state_delta` 依次重放（rewind 语义，镜像
@@ -310,10 +311,9 @@ fn db_err(e: sea_orm::DbErr) -> AppError {
     AppError::Database(e.to_string())
 }
 
-/// 唯一约束冲突识别（三库方言，按 `db_core::Database::backend()` 分派 + 错误文本匹配）：
+/// 唯一约束冲突识别（两方言，按 `db_core::Database::backend()` 分派 + 错误文本匹配）：
 /// SQLite "UNIQUE constraint failed"、PostgreSQL SQLSTATE 23505（"duplicate key value
-/// violates unique constraint"）、MySQL 错误码 1062（"duplicate entry"；1586 为同族
-/// 唯一索引冲突）。统一小写后匹配 sqlx 经 sea_orm 透出的错误文本。
+/// violates unique constraint"）。统一小写后匹配 sqlx 经 sea_orm 透出的错误文本。
 fn is_unique_violation(backend: sea_orm::DatabaseBackend, msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
     match backend {
@@ -321,8 +321,7 @@ fn is_unique_violation(backend: sea_orm::DatabaseBackend, msg: &str) -> bool {
         sea_orm::DatabaseBackend::Postgres => {
             m.contains("duplicate key value violates unique constraint") || m.contains("23505")
         }
-        sea_orm::DatabaseBackend::MySql => m.contains("duplicate entry") || m.contains("1062"),
-        // DatabaseBackend 标记 non_exhaustive：未知方言不识别为冲突，落回 Internal
+        // MySQL 支持已下线（及未知方言）：不识别为冲突，落回 Internal
         _ => false,
     }
 }

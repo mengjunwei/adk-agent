@@ -10,9 +10,8 @@
 //!   =安全方向（冲突矩阵 D-1 时序②）。
 //! - 无 FK（approval_pending 运行时行同款豁免）：项目硬删由 glue purge 路径显式
 //!   清行（防孤儿指针指向已删项目）；GC 安全集按行内 object_key 判定（§2.3⑥）。
-//! - 三库方言：uuid/timestamp_with_time_zone/text/big_integer 由 sea_query 按后端
-//!   渲染（MySQL binary(16)/timestamp/text/bigint、PG uuid/timestamptz/text/bigint、
-//!   SQLite text/int）。
+//! - 两方言（MySQL 支持已下线）：uuid/timestamp_with_time_zone/text/big_integer 由 sea_query 按后端
+//!   渲染（PG uuid/timestamptz/text/bigint、SQLite text/int）。
 use sea_orm_migration::prelude::*;
 
 #[derive(DeriveMigrationName)]

@@ -12,7 +12,6 @@ workspace = true
 [features]
 default = ["sqlite"]
 sqlite = ["sea-orm/sqlx-sqlite"]
-mysql = ["sea-orm/sqlx-mysql"]
 postgres = ["sea-orm/sqlx-postgres"]
 test-support = []
 

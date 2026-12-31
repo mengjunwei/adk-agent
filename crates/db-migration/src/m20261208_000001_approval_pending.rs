@@ -11,8 +11,8 @@
 //!   免种父行的全量耦合
 //! - answer 文本经 decision_json 的 Approve{answer} 承载（ask-answer 停靠回填
 //!   既有收敛口径），不设独立 answer 列；answer_tx oneshot 通道不可持久化（内存）
-//! - 三库方言：uuid/timestamp_with_time_zone/text 由 sea_query 按后端渲染
-//!   （MySQL binary(16)/timestamp/text、PG uuid/timestamptz/text、SQLite text）
+//! - 两方言（MySQL 支持已下线）：uuid/timestamp_with_time_zone/text 由 sea_query 按后端渲染
+//!   （PG uuid/timestamptz/text、SQLite text）
 use sea_orm_migration::prelude::*;
 
 #[derive(DeriveMigrationName)]

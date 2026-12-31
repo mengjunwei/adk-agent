@@ -27,14 +27,6 @@ pub struct Migration;
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         match manager.get_database_backend() {
-            // MySQL：约束有名（provider_binding 迁移 ADD CONSTRAINT 命名）
-            DbBackend::MySql => {
-                exec(
-                    manager,
-                    "ALTER TABLE `sessions` DROP FOREIGN KEY `fk_sessions_provider`;".into(),
-                )
-                .await
-            }
             // PG：ADD COLUMN 内联 REFERENCES 的自动命名为 {table}_{col}_fkey
             DbBackend::Postgres => {
                 exec(
@@ -45,7 +37,8 @@ impl MigrationTrait for Migration {
             }
             // SQLite：建表级重建（provider_id 列保留、无 FK）
             DbBackend::Sqlite => rebuild_sessions_sqlite(manager).await,
-            _ => Err(DbErr::Custom("unsupported backend".into())),
+            // MySQL 支持已下线（仅 SQLite/PostgreSQL 两方言）：fail-fast
+            _ => crate::mysql_unsupported(),
         }
     }
 

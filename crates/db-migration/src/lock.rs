@@ -112,7 +112,7 @@ impl MigrationLock for PgMigrationLock {
                     "PG 迁移需要 db-migration 的 postgres feature".into(),
                 ));
             }
-            Ok(()) // SQLite/MySQL：零动作
+            Ok(()) // SQLite：零动作
         }
     }
 

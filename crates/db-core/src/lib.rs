@@ -102,18 +102,22 @@ impl Database {
 }
 
 /// 编译期 feature 门控的后端解析：未编译进二进制的后端一律 Invalid。
+/// MySQL 支持已下线（owner 2026-12-31 裁定）：`mysql` 显式拒绝并给出明确文案，
+/// 仅保留 sqlite / postgres 两方言。
 fn parse_backend(s: &str) -> AppResult<DatabaseBackend> {
     match s {
         "sqlite" if cfg!(feature = "sqlite") => Ok(DatabaseBackend::Sqlite),
-        "mysql" if cfg!(feature = "mysql") => Ok(DatabaseBackend::MySql),
         "postgres" if cfg!(feature = "postgres") => Ok(DatabaseBackend::Postgres),
+        "mysql" => Err(AppError::Invalid(
+            "数据库后端 mysql 已下线（仅支持 sqlite/postgres）".into(),
+        )),
         other => Err(AppError::Invalid(format!(
             "数据库后端 {other} 不可用（feature 未编译入本二进制）"
         ))),
     }
 }
 
-/// DSN 规范化：SQLite 空 dsn 取默认文件名（solo 零配置）；MySQL/PG 必须显式 DSN。
+/// DSN 规范化：SQLite 空 dsn 取默认文件名（solo 零配置）；PG 必须显式 DSN。
 fn normalize_dsn(backend: DatabaseBackend, dsn: &str) -> AppResult<String> {
     match backend {
         DatabaseBackend::Sqlite => {
@@ -123,19 +127,19 @@ fn normalize_dsn(backend: DatabaseBackend, dsn: &str) -> AppResult<String> {
                 Ok(dsn.to_string())
             }
         }
-        _ => {
+        DatabaseBackend::Postgres => {
             if dsn.is_empty() {
-                Err(AppError::Invalid(
-                    "mysql/postgres 后端必须配置非空 dsn".into(),
-                ))
+                Err(AppError::Invalid("postgres 后端必须配置非空 dsn".into()))
             } else {
                 Ok(dsn.to_string())
             }
         }
+        // MySQL 支持已下线（parse_backend 已拒绝）；其余未知后端 fail-fast
+        _ => unreachable!("MySQL 支持已下线（仅支持 sqlite/postgres）"),
     }
 }
 
-/// 按角色建池。SQLite WAL 标准多连接形态（写 4 / 读 8）；其余后端写 8 / 读 8。
+/// 按角色建池。SQLite WAL 标准多连接形态（写 4 / 读 8）；PG 写 8 / 读 8。
 ///
 /// SQLite 池参数依据（池饥饿事故复盘，2026-12-07）：
 /// - 原写池 max=1（"WAL 单写者"过度保守）是单点放大器——唯一连接被任何慢事件

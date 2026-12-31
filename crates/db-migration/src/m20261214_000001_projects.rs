@@ -65,27 +65,25 @@ impl MigrationTrait for Migration {
 
         // ③ sessions.project_id NOT NULL（必选语义）：
         //    - SQLite：关外键重建（NOT NULL + 动态回填唯一路径，org_rbac 同款）；
-        //    - PG / MySQL：加可空列 → 回填 → 收紧 NOT NULL + FK（org_rbac 两步模式）
-        if backend == DbBackend::Sqlite {
-            rebuild_sessions_sqlite(manager).await?;
-        } else {
-            let col_type = match backend {
-                DbBackend::MySql => "CHAR(36)",
-                _ => "uuid",
-            };
-            exec(
-                manager,
-                format!("ALTER TABLE sessions ADD COLUMN project_id {col_type} NULL;",),
-            )
-            .await?;
-            exec(
-                manager,
-                format!("UPDATE sessions t SET project_id = {PROJECT_OF_ROW};"),
-            )
-            .await?;
-            for stmt in tighten_sessions_project(backend) {
-                manager.exec_stmt(stmt).await?;
+        //    - PG：加可空列 → 回填 → 收紧 NOT NULL + FK（org_rbac 两步模式）
+        match backend {
+            DbBackend::Sqlite => rebuild_sessions_sqlite(manager).await?,
+            DbBackend::Postgres => {
+                exec(
+                    manager,
+                    String::from("ALTER TABLE sessions ADD COLUMN project_id uuid NULL;"),
+                )
+                .await?;
+                exec(
+                    manager,
+                    format!("UPDATE sessions t SET project_id = {PROJECT_OF_ROW};"),
+                )
+                .await?;
+                for stmt in tighten_sessions_project() {
+                    manager.exec_stmt(stmt).await?;
+                }
             }
+            _ => crate::mysql_unsupported(),
         }
         manager
             .exec_stmt(
@@ -152,29 +150,24 @@ impl MigrationTrait for Migration {
                     .to_owned(),
             )
             .await?;
-        if backend == DbBackend::MySql {
-            exec(
-                manager,
-                String::from(
-                    "ALTER TABLE sessions DROP FOREIGN KEY fk_sessions_project, \
-                              DROP COLUMN project_id;",
-                ),
-            )
-            .await?;
-        } else if backend == DbBackend::Postgres {
-            // 返工对照（发现 #4 同族 PG 缺陷，矩阵 roundtrip 复核发现）：PG 的
-            // project_id 列 FK 随列直落（DROP COLUMN 级联摘除约束）——原 `_` 臂
-            // 把 SQLite 重建脚本（PRAGMA/uuid_text）误跑在 PG 上（down 语法错）。
-            exec(
-                manager,
-                String::from("ALTER TABLE sessions DROP COLUMN project_id;"),
-            )
-            .await?;
-        } else {
-            // SQLite：project_id 被 FK 定义引用——DROP COLUMN 拒绝被 FK 引用的列
-            // （`unknown column in foreign key definition`），唯一路径是重建回 15 列
-            // 形态（org_rbac 重建同款；回滚是代码面动作，行数据随搬保留）
-            rebuild_sessions_without_project_sqlite(manager).await?;
+        match backend {
+            DbBackend::Postgres => {
+                // 返工对照（发现 #4 同族 PG 缺陷，矩阵 roundtrip 复核发现）：PG 的
+                // project_id 列 FK 随列直落（DROP COLUMN 级联摘除约束）——原 `_` 臂
+                // 把 SQLite 重建脚本（PRAGMA/uuid_text）误跑在 PG 上（down 语法错）。
+                exec(
+                    manager,
+                    String::from("ALTER TABLE sessions DROP COLUMN project_id;"),
+                )
+                .await?;
+            }
+            DbBackend::Sqlite => {
+                // SQLite：project_id 被 FK 定义引用——DROP COLUMN 拒绝被 FK 引用的列
+                // （`unknown column in foreign key definition`），唯一路径是重建回 15 列
+                // 形态（org_rbac 重建同款；回滚是代码面动作，行数据随搬保留）
+                rebuild_sessions_without_project_sqlite(manager).await?;
+            }
+            _ => crate::mysql_unsupported(),
         }
         // ② 默认项目行 + 3 码的角色绑定与目录行
         exec(
@@ -430,23 +423,14 @@ pub(crate) fn create_sessions_scoped(table: &str) -> TableCreateStatement {
         .to_owned()
 }
 
-/// PG / MySQL：`project_id` 收紧 NOT NULL + FK（org_rbac tighten/team_foreign_keys 同款）。
-fn tighten_sessions_project(backend: DbBackend) -> Vec<TableAlterStatement> {
-    match backend {
-        DbBackend::Postgres => vec![
-            Table::alter()
-                .table(Alias::new("sessions"))
-                .modify_column(col("project_id").uuid().not_null())
-                .to_owned(),
-        ],
-        DbBackend::MySql => vec![
-            Table::alter()
-                .table(Alias::new("sessions"))
-                .modify_column(col("project_id").uuid().not_null())
-                .to_owned(),
-        ],
-        _ => Vec::new(),
-    }
+/// PG：`project_id` 收紧 NOT NULL + FK（org_rbac tighten/team_foreign_keys 同款）。
+fn tighten_sessions_project() -> Vec<TableAlterStatement> {
+    vec![
+        Table::alter()
+            .table(Alias::new("sessions"))
+            .modify_column(col("project_id").uuid().not_null())
+            .to_owned(),
+    ]
 }
 
 // ---------- 方言差异（org_rbac 同款收口） ----------
@@ -458,7 +442,7 @@ impl Dialect {
         match self.0 {
             DbBackend::Sqlite => "randomblob(16)",
             DbBackend::Postgres => "gen_random_uuid()",
-            _ => "UUID_TO_BIN(UUID())",
+            _ => crate::mysql_unsupported(),
         }
     }
 
@@ -466,7 +450,7 @@ impl Dialect {
         match self.0 {
             DbBackend::Sqlite => "strftime('%Y-%m-%dT%H:%M:%fZ','now')",
             DbBackend::Postgres => "now()",
-            _ => "UTC_TIMESTAMP()",
+            _ => crate::mysql_unsupported(),
         }
     }
 }
