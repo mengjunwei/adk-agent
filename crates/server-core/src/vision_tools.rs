@@ -64,6 +64,10 @@ pub struct VisionToolDeps {
     /// 会话事件/附件行查询（缺省 fileId 解析——codec 行锚主源 + 会话绑定附件
     /// 行兜底，见 [`latest_session_image_id`]）。
     pub(crate) db: db_core::Database,
+    /// 会话根解析器（item 282 B-1）：编辑产物落会话 worktree 的
+    /// `.tool-results/{session_id}/` 相对副本——装配点注入 workspace glue；
+    /// None/未解析 = 旁路（不写工作区副本、响应省略 `path`，既有行为不变）。
+    pub(crate) root_resolver: Option<Arc<dyn tools::SessionRootResolver>>,
 }
 
 impl VisionToolDeps {
@@ -89,7 +93,16 @@ impl VisionToolDeps {
             gate,
             resolver,
             db,
+            root_resolver: None,
         }
+    }
+
+    /// 注入会话根解析器（item 282 B-1）：编辑产物成功后同步落会话 worktree
+    /// `.tool-results/{session_id}/` 副本并在响应给相对 `path`（沙盒可读、无凭证
+    /// 约束）。装配点 server-core 传 workspace glue；直构测试可省略（None）。
+    pub fn with_root_resolver(mut self, resolver: Arc<dyn tools::SessionRootResolver>) -> Self {
+        self.root_resolver = Some(resolver);
+        self
     }
 }
 
@@ -504,7 +517,10 @@ pub(crate) fn vision_describe_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
 
 /// 编辑产物尾段：Edited.source（编辑后像素）→ PNG → 附件重入库 → 结果 JSON
 /// （fileId 供前端产物卡（浏览器经 /api/files/{fileId} 属主读取）与后续视觉工具
-/// 链式处理；沙盒内无用户凭证，note 明示勿请求 /api/files、勿重画产物图）。
+/// 链式处理；item 282 B-1：同份 PNG 另写会话 worktree `.tool-results/{sid}/`
+/// 副本并回相对 `path`（沙盒可读、无凭证）；B-2：响应给 `markdown` 内嵌形态
+/// `![filename](adk-attachment://<fileId>)`，描述同步「原样写进回复正文」约定；
+/// 沙盒内无用户凭证，note 明示勿请求 /api/files、勿重画产物图）。
 async fn store_edited(
     deps: &VisionToolDeps,
     ctx: &Arc<dyn ToolContext>,
@@ -534,6 +550,13 @@ async fn store_edited(
     // 响应字段直构 ArtifactCreated + ARTIFACT 行——filename 供前端产物卡标签
     // 与 /api/files Content-Disposition）。
     let filename = format!("vision-{label}-{}.png", Uuid::now_v7().simple());
+    // 工作区副本根先行解析（item 282 B-1）：仅解析器在场且会话有 worktree 时
+    // 才克隆字节写盘；解析失败/缺席 = 旁路，不阻断工具、响应无 path。
+    let workspace_root = deps
+        .root_resolver
+        .as_ref()
+        .and_then(|r| r.root_for(ctx.session_id()));
+    let png_for_workspace = workspace_root.as_ref().map(|_| png.clone());
     let ack = deps
         .artifacts
         .store(
@@ -545,14 +568,83 @@ async fn store_edited(
         )
         .await
         .map_err(|e| adk_tool_error("tool.vision.store_failed", e.to_string()))?;
-    Ok(json!({
+    // 工作区副本落盘（服务端工具进程直写，不经 shell/不给沙盒凭证）：写失败
+    // warn 旁路——attachments/对象存储仍是权威存储（fileId/digest 不变）。
+    let workspace_path = match (workspace_root, png_for_workspace) {
+        (Some(root), Some(bytes)) => {
+            write_workspace_copy(&root, ctx.session_id(), &filename, &bytes)
+        }
+        _ => None,
+    };
+    let mut out = json!({
         "fileId": ack.id,
         "filename": filename,
         "mime": ack.mime,
         "size": ack.size,
         "digest": format!("sha256:{digest_hex}"),
-        "note": "编辑产物已入库并已在界面以产物卡自动展示给用户；沙盒内没有用户登录凭证，不要请求 /api/files（必为 401），也不要重画或按坐标重建产物图；可继续用返回的 fileId 或 digest 调用视觉工具链式处理",
-    }))
+        // B-2：最终回复内嵌图约定（wire 零改——纯文本 markdown，adk-attachment://
+        // 与用户贴图 InlineData uri 锚同 scheme；前端 MdImage 解析拉取）。
+        "markdown": format!("![{filename}](adk-attachment://{})", ack.id),
+        "note": "产物已自动展示给用户（产物卡）；需要内嵌到回复时把 markdown 字段原样写进正文；沙盒内不要请求 /api/files（无用户登录凭证，必为 401）；不要重画或按坐标重建产物图；若响应含 path，工作区副本可直接用工具/命令读取。",
+    });
+    if let Some(rel) = workspace_path
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("path".into(), Value::String(rel));
+    }
+    Ok(out)
+}
+
+/// 会话 id 路径片段净化（只留 ASCII 字母数字/`-`/`_`，超 64 截断——与
+/// tools::tool_results 会话目录命名同口径；防路径穿越/非法字符）。
+fn sanitize_session_part(raw: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    if s.is_empty() { "anon".into() } else { s }
+}
+
+/// 编辑产物工作区副本（item 282 B-1）：写 `<root>/.tool-results/{sid}/{filename}`，
+/// 返回工作区相对路径（统一 `/` 分隔）——`.tool-results` 是框架排除区（不进
+/// git 回写/检查点）、跨 run 保留、沙盒授权根内可读。建目录/写盘失败 warn
+/// 旁路返回 None（不阻断工具主链）。
+fn write_workspace_copy(
+    root: &std::path::Path,
+    session_key: &str,
+    filename: &str,
+    png: &[u8],
+) -> Option<String> {
+    let dir = root
+        .join(".tool-results")
+        .join(sanitize_session_part(session_key));
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        tracing::warn!(
+            dir = %dir.display(),
+            error = %e,
+            "[vision] 工作区副本建目录失败（旁路，不阻断工具）"
+        );
+        return None;
+    }
+    let abs = dir.join(filename);
+    if let Err(e) = std::fs::write(&abs, png) {
+        tracing::warn!(
+            path = %abs.display(),
+            error = %e,
+            "[vision] 工作区副本落盘失败（旁路，不阻断工具）"
+        );
+        return None;
+    }
+    abs.strip_prefix(root)
+        .ok()
+        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
 }
 
 /// 数字宽容读取（owner 口径「数字字符串宽容 coerce」）：JSON 数字直取；数字
@@ -665,11 +757,15 @@ pub(crate) fn vision_crop_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
              UUID from the \"[附件 file …]\" marker, or the `sha256:` digest an \
              earlier vision tool returned; omitted = the session's \
              most recent image), bbox {x0,y0,x1,y1} (source pixels). Returns \
-             the new attachment's fileId and digest. The result is shown to \
-             the user as an artifact card automatically — do not redraw or \
-             reconstruct the output image and do not fetch it via \
-             /api/files (the sandbox has no user credentials); chain on the \
-             returned fileId/digest for further edits. \
+             the new attachment's fileId, digest, a `markdown` field \
+             (![name](adk-attachment://<fileId>)) and, when a workspace is \
+             available, a relative `path` to a workspace copy. The result is \
+             shown to the user as an artifact card automatically; to embed \
+             the image inline in your final reply, copy the `markdown` field \
+             verbatim into your reply text; do not redraw or reconstruct the \
+             output image (do not copy pixels via shell) and do not fetch it \
+             via /api/files (the sandbox has no user credentials); chain on \
+             the returned fileId/digest for further edits. \
              Example: {\"fileId\": \"01921b2a-…\", \"bbox\": \
              {\"x0\": 0, \"y0\": 0, \"x1\": 200, \"y1\": 120}}.",
             move |ctx: Arc<dyn ToolContext>, args: Value| {
@@ -707,11 +803,15 @@ pub(crate) fn vision_redact_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
              from the \"[附件 file …]\" marker, or the `sha256:` digest an \
              earlier vision tool returned; omitted = the session's most \
              recent image), regions: array of {x0,y0,x1,y1} boxes in source \
-             pixels. Returns the new attachment's fileId and digest. The \
-             result is shown to the user as an artifact card automatically — \
-             do not redraw or reconstruct the output image and do not fetch \
-             it via /api/files (the sandbox has no user credentials); chain \
-             on the returned fileId/digest for further edits. \
+             pixels. Returns the new attachment's fileId, digest, a `markdown` \
+             field (![name](adk-attachment://<fileId>)) and, when a workspace \
+             is available, a relative `path` to a workspace copy. The result \
+             is shown to the user as an artifact card automatically; to embed \
+             the image inline in your final reply, copy the `markdown` field \
+             verbatim into your reply text; do not redraw or reconstruct the \
+             output image (do not copy pixels via shell) and do not fetch it \
+             via /api/files (the sandbox has no user credentials); chain on \
+             the returned fileId/digest for further edits. \
              Example: {\"fileId\": \"01921b2a-…\", \"regions\": \
              [{\"x0\": 10, \"y0\": 10, \"x1\": 90, \"y1\": 40}]}.",
             move |ctx: Arc<dyn ToolContext>, args: Value| {
@@ -743,11 +843,15 @@ pub(crate) fn vision_annotate_tool(deps: Arc<VisionToolDeps>) -> Arc<dyn Tool> {
              the \"[附件 file …]\" marker, or the `sha256:` digest an earlier \
              vision tool returned; omitted = the session's most recent \
              image), regions: array of {x0,y0,x1,y1} boxes in source \
-             pixels. Returns the new attachment's fileId and digest. The \
-             result is shown to the user as an artifact card automatically — \
-             do not redraw or reconstruct the output image and do not fetch \
-             it via /api/files (the sandbox has no user credentials); chain \
-             on the returned fileId/digest for further edits. \
+             pixels. Returns the new attachment's fileId, digest, a `markdown` \
+             field (![name](adk-attachment://<fileId>)) and, when a workspace \
+             is available, a relative `path` to a workspace copy. The result \
+             is shown to the user as an artifact card automatically; to embed \
+             the image inline in your final reply, copy the `markdown` field \
+             verbatim into your reply text; do not redraw or reconstruct the \
+             output image (do not copy pixels via shell) and do not fetch it \
+             via /api/files (the sandbox has no user credentials); chain on \
+             the returned fileId/digest for further edits. \
              Example: {\"regions\": [{\"x0\": 10, \"y0\": 10, \
              \"x1\": 90, \"y1\": 40}]}.",
             move |ctx: Arc<dyn ToolContext>, args: Value| {
@@ -1011,6 +1115,8 @@ mod tests {
         vision_edit_tools_coerce_stringified_args().await;
         vision_edit_tool_defaults_when_file_id_omitted().await;
         vision_edit_tools_descriptions_forbid_redraw_and_files_probe().await;
+        vision_edit_writes_workspace_copy_png_and_relative_path().await;
+        vision_edit_without_workspace_degrades_without_path().await;
         vision_tools_declare_parameter_schemas().await;
     }
 
@@ -1108,6 +1214,174 @@ mod tests {
             note.contains("不要重画") && note.contains("重建"),
             "note 应明示勿重画/按坐标重建产物图: {note}"
         );
+        // B-2：markdown 内嵌字段（adk-attachment://<fileId>，label=filename）。
+        let filename = out["filename"].as_str().unwrap_or_default();
+        assert_eq!(
+            out["markdown"].as_str(),
+            Some(format!("![{filename}](adk-attachment://{file_id})").as_str()),
+            "markdown 字段应为 adk-attachment:// 内嵌形态: {out}"
+        );
+        assert!(
+            note.contains("markdown") && note.contains("内嵌"),
+            "note 应指路把 markdown 字段原样写进正文: {note}"
+        );
+        // B-1：未注入 root_resolver（fail-open 缺省）→ 响应无 path（既有调用面不破）。
+        assert!(
+            out.get("path").is_none(),
+            "无 root_resolver 时不得产出 path: {out}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 测试用会话根解析器桩（固定根；None = 无 worktree/未解析）。
+    struct StubRootResolver(Option<std::path::PathBuf>);
+    impl tools::SessionRootResolver for StubRootResolver {
+        fn roots_for(&self, _session_id: &str) -> Option<tools::SessionRootSet> {
+            self.0.clone().map(|root| tools::SessionRootSet {
+                workspace: root.clone(),
+                writable: vec![root.clone()],
+                read_only: Vec::new(),
+                read_grant_roots: None,
+                anchor_table: None,
+            })
+        }
+    }
+
+    /// 执行一次 crop 的最小装配（源图 8×6 上传 + 裁剪 4×6；可注入根解析器）。
+    async fn run_crop_with(
+        deps: &Arc<VisionToolDeps>,
+        tenant: Uuid,
+        user: Uuid,
+        session: Uuid,
+        ack_id: &str,
+    ) -> Value {
+        let tool = vision_crop_tool(Arc::clone(deps));
+        let ctx: StdArc<dyn ToolContext> = StdArc::new(TestToolCtx {
+            app: tenant.to_string(),
+            user: user.to_string(),
+            session: session.to_string(),
+        });
+        tool.execute(
+            ctx,
+            serde_json::json!({
+                "fileId": ack_id,
+                "bbox": { "x0": 0.0, "y0": 0.0, "x1": 4.0, "y1": 6.0 },
+            }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("crop 执行: {e}"))
+    }
+
+    /// B-1：注入 root_resolver（装配点同款）→ 编辑产物同步落会话 worktree
+    /// `.tool-results/{session}/vision-crop-*.png`，响应带相对 path 且文件字节与
+    /// 附件产物一致（同一份 PNG）、可解出裁剪维度。
+    async fn vision_edit_writes_workspace_copy_png_and_relative_path() {
+        let (deps, tenant, user, session, _mock, dir) = fixture().await;
+        let png = png_bytes(8, 6, [1, 2, 3, 255]);
+        let ack = deps
+            .artifacts
+            .store(tenant, user, Some(session), "src.png", png)
+            .await
+            .unwrap_or_else(|e| panic!("上传: {e}"));
+        let ws_root = dir.join("worktree");
+        std::fs::create_dir_all(&ws_root).unwrap_or_else(|e| panic!("mkdir ws: {e}"));
+        let deps = Arc::new(
+            VisionToolDeps::new(
+                Arc::clone(&deps.artifacts),
+                Arc::clone(&deps.resolver),
+                deps.db.clone(),
+            )
+            .with_root_resolver(Arc::new(StubRootResolver(Some(ws_root.clone())))),
+        );
+        let out = run_crop_with(&deps, tenant, user, session, &ack.id).await;
+        let rel = out
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("应带相对 path: {out}"));
+        let filename = out["filename"].as_str().unwrap_or_default();
+        assert_eq!(
+            rel,
+            format!(".tool-results/{session}/{filename}"),
+            "path 应为工作区相对 .tool-results/{{session}}/ 形态: {rel}"
+        );
+        assert!(
+            !rel.contains('\\') && !rel.starts_with('/') && !rel.contains(':'),
+            "path 必须相对且 `/` 分隔（宿主绝对根零出面）: {rel}"
+        );
+        let abs = ws_root.join(rel);
+        assert!(abs.is_file(), "工作区副本应落盘: {}", abs.display());
+        let copied = std::fs::read(&abs).unwrap_or_else(|e| panic!("读副本: {e}"));
+        // 字节 = 同一份 PNG：与附件重入库产物逐字节一致。
+        let new_id = Uuid::parse_str(out["fileId"].as_str().unwrap_or_default())
+            .unwrap_or_else(|e| panic!("uuid: {e}"));
+        let (stored, _mime) = deps
+            .artifacts
+            .read(user, false, new_id)
+            .await
+            .unwrap_or_else(|e| panic!("产物读回: {e}"));
+        assert_eq!(copied, stored, "工作区副本字节应等于附件产物 PNG");
+        let (w, h) = image::ImageReader::new(std::io::Cursor::new(&copied))
+            .with_guessed_format()
+            .unwrap_or_else(|e| panic!("格式: {e}"))
+            .into_dimensions()
+            .unwrap_or_else(|e| panic!("dims: {e}"));
+        assert_eq!((w, h), (4, 6), "工作区副本应为裁剪后 4×6 PNG");
+        let note = out["note"].as_str().unwrap_or_default();
+        assert!(note.contains("path"), "note 应指路工作区副本 path: {note}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B-1 降级两形态：① resolver 存在但会话无 worktree（root_for=None）
+    /// ② 写盘失败（根是普通文件）——工具仍成功、有 fileId/markdown、无 path。
+    async fn vision_edit_without_workspace_degrades_without_path() {
+        let (deps, tenant, user, session, _mock, dir) = fixture().await;
+        let png = png_bytes(8, 6, [4, 5, 6, 255]);
+        let ack = deps
+            .artifacts
+            .store(tenant, user, Some(session), "src.png", png)
+            .await
+            .unwrap_or_else(|e| panic!("上传: {e}"));
+        // ① root_for → None（会话未 acquire/无 worktree）
+        let deps_none = Arc::new(
+            VisionToolDeps::new(
+                Arc::clone(&deps.artifacts),
+                Arc::clone(&deps.resolver),
+                deps.db.clone(),
+            )
+            .with_root_resolver(Arc::new(StubRootResolver(None))),
+        );
+        let out = run_crop_with(&deps_none, tenant, user, session, &ack.id).await;
+        assert!(
+            out.get("fileId").and_then(Value::as_str).is_some(),
+            "无 worktree 仍须成功返回 fileId: {out}"
+        );
+        assert!(
+            out.get("path").is_none(),
+            "无 worktree 不得产出 path: {out}"
+        );
+        assert!(
+            out["markdown"]
+                .as_str()
+                .is_some_and(|m| m.contains("adk-attachment://")),
+            "无 worktree 仍给 markdown 字段: {out}"
+        );
+        // ② 写盘失败：根路径是普通文件 → create_dir_all 失败 → 旁路
+        let blocked = dir.join("not-a-dir");
+        std::fs::write(&blocked, b"x").unwrap_or_else(|e| panic!("写占位: {e}"));
+        let deps_bad = Arc::new(
+            VisionToolDeps::new(
+                Arc::clone(&deps.artifacts),
+                Arc::clone(&deps.resolver),
+                deps.db.clone(),
+            )
+            .with_root_resolver(Arc::new(StubRootResolver(Some(blocked)))),
+        );
+        let out = run_crop_with(&deps_bad, tenant, user, session, &ack.id).await;
+        assert!(
+            out.get("fileId").and_then(Value::as_str).is_some(),
+            "写盘失败不得阻断工具: {out}"
+        );
+        assert!(out.get("path").is_none(), "写盘失败应省略 path: {out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1134,6 +1408,12 @@ mod tests {
             assert!(
                 desc.contains("/api/files"),
                 "{} 描述应明示勿请求 /api/files: {desc}",
+                tool.name()
+            );
+            // B-2：描述须给内嵌约定（markdown 字段原样写进回复 + scheme）。
+            assert!(
+                desc.contains("markdown") && desc.contains("adk-attachment://"),
+                "{} 描述应说明 markdown 字段与 adk-attachment:// 内嵌约定: {desc}",
                 tool.name()
             );
         }
