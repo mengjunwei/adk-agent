@@ -299,6 +299,76 @@ async fn static_dir_router_serves_index_and_envelope_404() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+// ---- item 282 P2 追加：静态托管缓存头（index.html 防启发式缓存旧壳 + assets 长缓存） ----
+
+#[tokio::test]
+async fn static_dir_cache_headers_by_path_shape() {
+    use axum::http::header::CACHE_CONTROL;
+    let dir = std::env::temp_dir().join(format!(
+        "adk-static-cache-{}",
+        uuid::Uuid::now_v7().simple()
+    ));
+    std::fs::create_dir_all(dir.join("assets"))
+        .unwrap_or_else(|e| panic!("建临时静态目录失败: {e}"));
+    std::fs::write(dir.join("index.html"), "<html>spa</html>")
+        .unwrap_or_else(|e| panic!("写 index.html 失败: {e}"));
+    std::fs::write(dir.join("robots.txt"), "User-agent: *")
+        .unwrap_or_else(|e| panic!("写 robots.txt 失败: {e}"));
+    std::fs::write(dir.join("assets/app-abc123.js"), "console.log(1)")
+        .unwrap_or_else(|e| panic!("写 asset 失败: {e}"));
+    let app =
+        http_api::build_router(http_api::test_support::state_with_static_dir(dir.clone()).await);
+    let get = |path: &'static str| {
+        let app = app.clone();
+        async move {
+            let req = Request::get(path)
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
+            app.oneshot(req)
+                .await
+                .unwrap_or_else(|e| panic!("oneshot 失败: {e}"))
+        }
+    };
+    let cache_control = |resp: &axum::response::Response| {
+        resp.headers()
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+
+    // `/` 与 `*.html`：no-cache（每次回源校验，新 index.html 立即生效）。
+    let resp = get("/").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        cache_control(&resp).as_deref(),
+        Some("no-cache"),
+        "根路径 index.html 必须 no-cache"
+    );
+    let resp = get("/index.html").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        cache_control(&resp).as_deref(),
+        Some("no-cache"),
+        "*.html 必须 no-cache"
+    );
+    // `/assets/*`（内容哈希文件名）：immutable 长缓存。
+    let resp = get("/assets/app-abc123.js").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        cache_control(&resp).as_deref(),
+        Some("public, max-age=31536000, immutable"),
+        "/assets/* 必须 immutable 长缓存"
+    );
+    // 其余根路径文件不注入（既有响应头形态不变）。
+    let resp = get("/robots.txt").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        cache_control(&resp).is_none(),
+        "非 html/非 assets 路径不注入 Cache-Control"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[tokio::test]
 async fn embedded_mode_rejects_external_origin() {
     let mut st = state().await;
