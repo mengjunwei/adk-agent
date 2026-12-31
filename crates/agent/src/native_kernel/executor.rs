@@ -1072,6 +1072,30 @@ impl NativeExecutor {
     /// SECS 同源——agent 不可依赖 server-core，常量注释互指防漂移）。
     const NODE_HEARTBEAT_STALE_SECS: i64 = 30;
 
+    /// P2-B 回队/重排前的 M-1 pre-wait 取消刷新（评审 F4，park 分支 stores.rs
+    /// 同款语义）：heartbeat 刷新租约并读 `cancel_requested`——取消已落库则直接
+    /// 取消收口（绝不重排），消除「cancel 与回队竞态 → 一拍延迟收敛」窗口；
+    /// 瞬态存储错不阻断重排（wait 自带围栏兜底，残余窗由 finish requeue 分支的
+    /// post-wait 复核收口）。
+    async fn pre_wait_cancel_refresh(
+        &self,
+        run_id: &str,
+        epoch: u64,
+    ) -> Result<Option<Value>, String> {
+        match self
+            .slice_runs
+            .heartbeat(run_id, epoch, self.config.lease_ttl)
+            .await
+        {
+            Ok(true) => Ok(Some(directive_value(json!({ "kind": "cancelled" })))),
+            Ok(false) => Ok(None),
+            Err(e) if e.code == adk_core::run_store::RUN_STALE_EPOCH_CODE => {
+                Err("lease lost during pre-wait cancel refresh".into())
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
     /// P2-B1 节点亲和判定与回队执行（claim 后回队形态，设计 §2.1②）。
     ///
     /// 判定链（任一失败/缺席分支 = **本地接管**，护栏「gone 判定失败即本地接管」
@@ -1130,6 +1154,10 @@ impl NativeExecutor {
             return Ok(None);
         }
         // ⑥ 围栏 wait 回队（poll 级空转成本：SQL 两次点写，设计 §2.1 代价口径）。
+        // F4：M-1 pre-wait 取消刷新（取消已落库即取消收口，不重排）。
+        if let Some(directive) = self.pre_wait_cancel_refresh(&record.run_id, epoch).await? {
+            return Ok(Some(directive));
+        }
         match self
             .slice_runs
             .wait(&record.run_id, epoch, Some(chrono::Utc::now()))
@@ -1221,7 +1249,11 @@ impl NativeExecutor {
             Ok(LeaseOutcome::Requeue(backoff)) => {
                 // §2.2③ 等待上限：他节点持有且持续续租（活跃 run 真在别处执行）——
                 // 转回队重排（Waiting 形态不烧 attempt），持有节点 finish 释放后
-                // 下一拍认领执行。
+                // 下一拍认领执行。F4：M-1 pre-wait 取消刷新（取消已落库即取消
+                // 收口，不重排）。
+                if self.pre_wait_cancel_refresh(run_id, epoch).await?.is_some() {
+                    return Ok(WorkspaceLeaseStep::Cancelled);
+                }
                 match self
                     .slice_runs
                     .wait(
@@ -1356,6 +1388,34 @@ impl NativeExecutor {
                 None,
             ));
         }
+
+        // ── P2-B1 节点亲和（claim 后回队，设计 §2.1②）+ P2-B2 工作区租约（设计
+        //    §2.2，先于 worktree acquire——双租约嵌套序 run 租约 → 工作区租约 →
+        //    state 锁 → 短锁单向无环）——**评审 F1 修复：判定链前移至 user content
+        //    构建之前**。inject_board_once 的 drain_pending 是 at-most-once 消费
+        //    （PG consumed_at 落库、无 unconsume）：判定链若在 content 构建之后，
+        //    回队 return 即弃已 drain 的通知载荷（board+cluster 部署通知在回队
+        //    场景恒失）；前移后回队轮零消费，宿主轮 drain 恰一次送达模型。──
+        //    非宿主且宿主健在 → 围栏 wait 回队（attempt 不烧），本节点不再进行
+        //    任何装配；宿主=本节点/宿主失联/无登记/判定失败 → None 本地接管继续
+        //    （护栏硬线）。guard Drop 承担释放/refs 回扣，lost 经主循环节拍走既有
+        //    lease_lost 收口。──
+        if let Some(directive) = self.affinity_requeue_directive(record, epoch).await? {
+            return Ok(directive);
+        }
+        let ws_lease_guard = match self
+            .acquire_workspace_lease_step(session_id, epoch, &record.run_id)
+            .await?
+        {
+            WorkspaceLeaseStep::Held(guard) => guard,
+            WorkspaceLeaseStep::Requeue => return Ok(requeue_directive_payload()),
+            WorkspaceLeaseStep::Cancelled => {
+                return Ok(directive_value(json!({ "kind": "cancelled" })));
+            }
+            WorkspaceLeaseStep::Failed(msg) => {
+                return Ok(Self::fail_directive(msg, true, None));
+            }
+        };
 
         let mut spec = match self
             .models
@@ -1589,25 +1649,6 @@ impl NativeExecutor {
         let typed_user = match UserId::try_from(record.user_id.as_str()) {
             Ok(u) => u,
             Err(e) => return Ok(Self::fail_directive(e.to_string(), false, None)),
-        };
-        // ── P2-B1 节点亲和（claim 后回队，设计 §2.1②）：非宿主且宿主健在 → 围栏
-        //    wait 回队（attempt 不烧），本节点不再进行任何装配；宿主=本节点/宿主
-        //    失联/无登记/判定失败 → None 本地接管继续（护栏硬线）──
-        if let Some(directive) = self.affinity_requeue_directive(record, epoch).await? {
-            return Ok(directive);
-        }
-        // ── P2-B2 工作区租约（设计 §2.2，先于 worktree acquire——双租约嵌套序
-        //    run 租约 → 工作区租约 → state 锁 → 短锁单向无环）：guard Drop 承担
-        //    释放/refs 回扣，lost 经主循环节拍走既有 lease_lost 收口 ──
-        let ws_lease_guard = match self
-            .acquire_workspace_lease_step(session_id, epoch, &record.run_id)
-            .await?
-        {
-            WorkspaceLeaseStep::Held(guard) => guard,
-            WorkspaceLeaseStep::Requeue => return Ok(requeue_directive_payload()),
-            WorkspaceLeaseStep::Failed(msg) => {
-                return Ok(Self::fail_directive(msg, true, None));
-            }
         };
         // item229 P1 worktree 基座：acquire 三态（设计 §2.2，判定与决策同 glue
         // state 锁原子）——run 真正执行前本会话 worktree 就绪（工具面 per-call
@@ -2171,6 +2212,8 @@ enum WorkspaceLeaseStep {
     Held(Option<workspace_lease::WorkspaceLeaseGuard>),
     /// 有界等待超限已转回队重排（wait 围栏写已完成）——run_attempt 返回回队指令。
     Requeue,
+    /// F4：pre-wait 取消刷新读到 cancel_requested——返回取消指令（不重排）。
+    Cancelled,
     /// store 故障/解析失败：retryable 失败收口（租约未取得不占坑）。
     Failed(String),
 }

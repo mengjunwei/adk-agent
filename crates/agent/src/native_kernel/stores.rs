@@ -1717,6 +1717,16 @@ impl DurableRunStore for SliceRunStore {
                 // 认领（框架 hand_back_unbuilt worker.rs:1231-1256 同形先例）。
                 self.tracks.remove(run_id);
                 match self.inner.get(run_id).await? {
+                    // F4 残余窗（pre-wait heartbeat 与 wait 之间到达的取消）：与
+                    // park 分支同款补收口——Waiting 行 request_cancel 直转 Cancelled
+                    // 终态（REQUEST_CANCEL SQL 非 Running 即终态）。
+                    Some(rec) if rec.state == RunState::Waiting && rec.cancel_requested => {
+                        self.inner.request_cancel(run_id).await?;
+                        match self.inner.get(run_id).await? {
+                            Some(rec) => Ok(rec),
+                            None => Err(run_not_found_error(run_id)),
+                        }
+                    }
                     Some(rec) => Ok(rec),
                     None => Err(run_not_found_error(run_id)),
                 }

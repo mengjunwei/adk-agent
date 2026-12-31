@@ -67,22 +67,27 @@ struct LeaseSlot {
     lost: AtomicBool,
 }
 
-/// RAII 守卫：Drop 扣 refs；归零 → 停心跳 + fire-and-forget release。
+/// RAII 守卫：**持 slot Arc 本体**（评审 F3——按 pid 重查 slot 表在 slot 被替换
+/// 时会把 refs 记到错 slot/漏判 lost；持 Arc 后 refs/lost 判定恒锚定本 guard
+/// 取得的那份租约，与 map 后续演变解耦）。Drop 扣本 slot refs；归零 → 停心跳 +
+/// CAS 移除（仅当 map 该键仍是本 slot）+ fire-and-forget release。
 pub(crate) struct WorkspaceLeaseGuard {
     pool: Arc<WorkspaceLeasePoolInner>,
+    slot: Arc<LeaseSlot>,
     pid: Uuid,
 }
 
 impl WorkspaceLeaseGuard {
     /// LeaseLost 判定（executor 主循环节拍消费）：slot 标记置位或租约已过期。
+    /// 锚定本 guard 的 slot Arc——map 中 slot 被替换（本节点重取/并发首发）不影
+    /// 响本 guard 对**自己那份租约**的 lost 判定（旧 slot 心跳被停、租约按 TTL
+    /// 过期 → lost 置位走既有收口，方向安全）。
     pub fn lost(&self) -> bool {
-        let Some(slot) = self.pool.slots.get(&self.pid.to_string()) else {
-            return true;
-        };
-        if slot.lost.load(std::sync::atomic::Ordering::Acquire) {
+        if self.slot.lost.load(std::sync::atomic::Ordering::Acquire) {
             return true;
         }
-        match slot
+        match self
+            .slot
             .lease
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -96,28 +101,30 @@ impl WorkspaceLeaseGuard {
 
 impl Drop for WorkspaceLeaseGuard {
     fn drop(&mut self) {
-        let pid_str = self.pid.to_string();
-        // **dashmap 锁序纪律**：`.get()` 的 shard 读守卫绝不可跨 `.remove()`/
-        // `.insert()`（同 shard 写锁自死锁——整 runtime 冻结面）。本块先用最小
-        // 作用域取 refs 回扣与 slot Arc，守卫随作用域关闭释放，再做移除与释放。
-        let last_slot = {
-            let Some(slot) = self.pool.slots.get(&pid_str) else {
-                return;
-            };
-            let refs = slot.refs.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            if refs > 1 {
-                return; // 还有在飞 run 共享本租约（读守卫随 return 释放）
-            }
-            Arc::clone(&slot)
-        };
-        // 最后一个 guard：停心跳 + 异步释放（store Arc 'static——spawn 安全）。
-        last_slot.renew_stop.cancel();
-        let lease = last_slot
+        // refs 回扣直接落本 slot Arc（零 map 访问——F3 竞态面根除）；归零才触
+        // map 维护。**dashmap 锁序纪律**：任何 `.get()` 读守卫绝不跨 `.remove()`/
+        // `.insert()`（同 shard 写锁自死锁——整 runtime 冻结面，调测实证）。
+        let refs = self
+            .slot
+            .refs
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if refs > 1 {
+            return; // 还有在飞 run 共享本租约
+        }
+        self.slot.renew_stop.cancel();
+        let lease = self
+            .slot
             .lease
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        self.pool.slots.remove(&pid_str);
+        // CAS 移除：仅当 map 该键仍是本 slot（被替换场景新 slot 归新 guard 管，
+        // 绝不误删）；`remove_if` 的写锁窗口内无本线程他 map 操作，无锁序面。
+        let pid_str = self.pid.to_string();
+        let slot = Arc::clone(&self.slot);
+        self.pool
+            .slots
+            .remove_if(&pid_str, |_, v| Arc::ptr_eq(v, &slot));
         if let Some(lease) = lease {
             let store = Arc::clone(&self.pool.store);
             tokio::spawn(async move {
@@ -189,6 +196,7 @@ impl WorkspaceLeaseManager {
             slot.refs.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             return Ok(LeaseOutcome::Guard(WorkspaceLeaseGuard {
                 pool: Arc::clone(&self.inner),
+                slot: Arc::clone(&slot),
                 pid,
             }));
         }
@@ -220,6 +228,7 @@ impl WorkspaceLeaseManager {
                     }
                     return Ok(LeaseOutcome::Guard(WorkspaceLeaseGuard {
                         pool: Arc::clone(&self.inner),
+                        slot: Arc::clone(&slot),
                         pid,
                     }));
                 }

@@ -90,6 +90,8 @@ struct Rig {
     tenant: Uuid,
     owner: Uuid,
     session: Uuid,
+    /// 脚本假模型句柄（F1 回归：断言 board 通知载荷到达模型上下文）。
+    llm: Arc<adk_model::ScriptedLlm>,
     fx: ClusterFixture,
 }
 
@@ -98,11 +100,25 @@ async fn rig(
     self_node: &str,
     lease_store: Option<Arc<dyn LeaseStore>>,
 ) -> Rig {
+    rig_with_board(host_affinity, self_node, lease_store, false)
+        .await
+        .0
+}
+
+async fn rig_with_board(
+    host_affinity: WorkspaceAffinity,
+    self_node: &str,
+    lease_store: Option<Arc<dyn LeaseStore>>,
+    with_board: bool,
+) -> (Rig, Option<Arc<board::BoardStore>>) {
     let fx = ClusterFixture::new(build_registry(vec![])).await;
     let (tenant, _team, owner) = fx.add_tenant().await;
     let session = fx.session(tenant, owner).await;
     let workspace = Arc::new(FakeWorkspace(std::sync::Mutex::new(host_affinity)));
-    let provider = scripted_provider(vec![adk_model::ScriptedResponse::text("p2b-ok")]).1;
+    let (llm, provider) = scripted_provider(vec![adk_model::ScriptedResponse::text("p2b-ok")]);
+    // board 域（F1 回归）：夹具 db 上的 BoardStore（drain_pending 消费面与
+    // inject_board_once 同源）。
+    let board = with_board.then(|| Arc::new(board::BoardStore::new(fx.db.clone())));
     let mut cfg = simple_cfg();
     cfg.node_identity = Some(self_node.to_string());
     cfg.poll_interval = Duration::from_millis(25);
@@ -122,7 +138,7 @@ async fn rig(
         lease_store: base.lease_store.clone(),
         approval_timeout: base.approval_timeout,
         window_slot: base.window_slot.clone(),
-        board: base.board.clone(),
+        board: board.clone(),
         subagent: base.subagent.clone(),
         durable_runs: base.durable_runs.clone(),
         memory: base.memory.clone(),
@@ -137,7 +153,7 @@ async fn rig(
         slice_runs.clone(),
         fx.bus_for_node(),
     ));
-    Rig {
+    let rig = Rig {
         executor,
         slice_runs,
         db: fx.db.clone(),
@@ -145,8 +161,10 @@ async fn rig(
         tenant,
         owner,
         session,
+        llm,
         fx,
-    }
+    };
+    (rig, board)
 }
 
 async fn enqueue_run(rig: &Rig, biz: &str) -> String {
@@ -443,5 +461,83 @@ async fn workspace_lease_takeover_within_wait_cap_and_release_on_finish() {
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    rig.fx.cleanup().await;
+}
+
+/// F1 回归（评审中危必修）：回队路径必须保留已登记未消费的 board 通知——判定链
+/// 前移后回队轮零 drain（pending_count 不变），宿主接管轮 drain 恰一次且载荷
+/// 到达模型上下文。还原即红：判定链回到 content 构建之后时，回队 return 前已
+/// drain（pending_count=0、通知恒失）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn affinity_requeue_preserves_drained_board_pending() {
+    let node_a = Uuid::now_v7().to_string();
+    let node_b = Uuid::now_v7().to_string();
+    let (rig, board) = rig_with_board(
+        WorkspaceAffinity::Host(node_a.clone()),
+        &node_b,
+        Some(Arc::new(adk_core::InMemoryLeaseStore::new())),
+        true,
+    )
+    .await;
+    let board = board.unwrap_or_else(|| panic!("board 夹具缺失"));
+    seed_node(&rig.db, &node_a, 0).await;
+    board
+        .enqueue_pending(rig.session, 1, "BOARD-P2B-F1-MARKER")
+        .await
+        .unwrap_or_else(|e| panic!("enqueue pending: {e}"));
+    assert_eq!(board.pending_count(rig.session).await, 1);
+
+    // 非宿主 claim → 回队：board 通知必须原封不动（零 drain）。
+    let _run_id = enqueue_run(&rig, "biz-p2b-board").await;
+    let (record, epoch) = claim(&rig, "worker-node-b").await;
+    let out = execute(&rig, &record.run_id)
+        .await
+        .unwrap_or_else(|e| panic!("回队腿 execute: {e}"));
+    assert_eq!(
+        native_directive_kind(&out).as_deref(),
+        Some("requeue"),
+        "非宿主 claim 回队：{out}"
+    );
+    let _ = worker_finish(&rig, &record.run_id, epoch, &out).await;
+    assert_eq!(
+        board.pending_count(rig.session).await,
+        1,
+        "回队轮绝不得消费 board 通知（F1：drain 先于判定链=通知恒失）"
+    );
+
+    // 宿主失联 → 本节点接管完成：通知 drain 恰一次且载荷到达模型上下文。
+    set_node_heartbeat_age(&rig.db, &node_a, 120).await;
+    let (record2, epoch2) = claim(&rig, "worker-node-b-again").await;
+    let out = execute(&rig, &record2.run_id)
+        .await
+        .unwrap_or_else(|e| panic!("接管腿 execute: {e}"));
+    assert_eq!(native_directive_kind(&out), None, "接管完成无指令：{out}");
+    let _ = worker_finish(&rig, &record2.run_id, epoch2, &out).await;
+    assert_eq!(
+        board.pending_count(rig.session).await,
+        0,
+        "接管轮 drain 恰一次"
+    );
+    let reqs = rig.llm.requests();
+    assert_eq!(
+        reqs.len(),
+        1,
+        "回队腿不得调模型（通知在接管轮注入）：{}",
+        reqs.len()
+    );
+    let text: String = reqs[0]
+        .contents
+        .iter()
+        .flat_map(|c| c.parts.iter())
+        .filter_map(|p| match p {
+            adk_core::Part::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.contains("BOARD-P2B-F1-MARKER"),
+        "board 通知载荷必须到达模型上下文：{text}"
+    );
     rig.fx.cleanup().await;
 }
