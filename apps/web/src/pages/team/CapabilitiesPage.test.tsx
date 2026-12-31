@@ -5,7 +5,11 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import type { ReactElement } from 'react';
-import { CapabilitiesPage, CapabilitiesRedirect } from '@/pages/team/CapabilitiesPage';
+import {
+  CapabilitiesLegacyRedirect,
+  CapabilitiesPage,
+  CapabilitiesRedirect,
+} from '@/pages/team/CapabilitiesPage';
 import { ApiClientProvider } from '@/api/context';
 import { ConfigProvider } from 'antd';
 import { makeMeFixture, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
@@ -17,17 +21,17 @@ function makeClient(): unknown {
   return {
     listAllSkills: vi.fn().mockResolvedValue([]),
     listAllMcpServers: vi.fn().mockResolvedValue([]),
-    listPlugins: vi.fn().mockResolvedValue([]),
+    listAllPlugins: vi.fn().mockResolvedValue([]),
   };
 }
 
-function renderCapabilities(route = '/teams/tm-1/capabilities'): void {
+function renderCapabilities(route = '/capabilities'): void {
   render(
     <ApiClientProvider client={makeClient() as never}>
       <MemoryRouter initialEntries={[route]}>
         <ConfigProvider autoInsertSpaceInButton={false}>
           <Routes>
-            <Route path="/teams/:teamId/capabilities" element={<CapabilitiesPage />} />
+            <Route path="/capabilities" element={<CapabilitiesPage />} />
             <Route path="/login" element={<div>登录页</div>} />
           </Routes>
         </ConfigProvider>
@@ -53,7 +57,7 @@ function renderRedirect(from: '/skills' | '/mcp-servers' | '/plugins'): void {
   render(
     <MemoryRouter initialEntries={[`/teams/tm-1${from}`]}>
       <Routes>
-        <Route path="/teams/:teamId/capabilities" element={<SearchProbe />} />
+        <Route path="/capabilities" element={<SearchProbe />} />
         <Route path={`/teams/:teamId${from}`} element={element} />
       </Routes>
     </MemoryRouter>,
@@ -91,7 +95,7 @@ describe('CapabilitiesPage（Skill/MCP/插件三合一 · cortex 形态借面）
 
   it('深链 ?tab=mcp 直落 MCP tab（刷新/分享保持）', async () => {
     await setupMe(makeMeFixture({ teamPerms: PERMS }));
-    renderCapabilities('/teams/tm-1/capabilities?tab=mcp');
+    renderCapabilities('/capabilities?tab=mcp');
     expect(screen.getByText('MCP 管理')).toBeVisible();
     expect(screen.getByRole('tab', { name: 'MCP' }).getAttribute('aria-selected')).toBe('true');
     expect(screen.getByText('Skill 管理')).not.toBeVisible();
@@ -132,19 +136,31 @@ describe('CapabilitiesPage（Skill/MCP/插件三合一 · cortex 形态借面）
   });
 });
 
-describe('CapabilitiesRedirect（旧三路由 redirect 保深链）', () => {
-  it('/skills → /capabilities（默认首 tab，无 query）', () => {
+describe('CapabilitiesRedirect（旧团队域三路由 → 平路径 /capabilities，深链保活·FE-5）', () => {
+  it('/teams/:teamId/skills → /capabilities（默认首 tab，无 query，无 teamId 残留）', () => {
     renderRedirect('/skills');
-    expect(screen.getByText('probe:/teams/tm-1/capabilities')).toBeInTheDocument();
+    expect(screen.getByText('probe:/capabilities')).toBeInTheDocument();
   });
 
-  it('/mcp-servers → /capabilities?tab=mcp', () => {
+  it('/teams/:teamId/mcp-servers → /capabilities?tab=mcp', () => {
     renderRedirect('/mcp-servers');
-    expect(screen.getByText('probe:/teams/tm-1/capabilities?tab=mcp')).toBeInTheDocument();
+    expect(screen.getByText('probe:/capabilities?tab=mcp')).toBeInTheDocument();
   });
 
-  it('/plugins → /capabilities?tab=plugins', () => {
+  it('/teams/:teamId/plugins → /capabilities?tab=plugins', () => {
     renderRedirect('/plugins');
-    expect(screen.getByText('probe:/teams/tm-1/capabilities?tab=plugins')).toBeInTheDocument();
+    expect(screen.getByText('probe:/capabilities?tab=plugins')).toBeInTheDocument();
+  });
+
+  it('CapabilitiesLegacyRedirect：/teams/:teamId/capabilities?tab=mcp → /capabilities?tab=mcp（query 原样携带）', () => {
+    render(
+      <MemoryRouter initialEntries={['/teams/tm-1/capabilities?tab=mcp']}>
+        <Routes>
+          <Route path="/capabilities" element={<SearchProbe />} />
+          <Route path="/teams/:teamId/capabilities" element={<CapabilitiesLegacyRedirect />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect(screen.getByText('probe:/capabilities?tab=mcp')).toBeInTheDocument();
   });
 });

@@ -13,7 +13,7 @@ import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { ProjectDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
-import { useMe, usePerm } from '@/auth/meStore';
+import { useMe } from '@/auth/meStore';
 import { useOwnershipView } from '@/auth/ownershipView';
 import { Icon } from '@/components/feIcons';
 import { EmptyState } from '@/components/EmptyState';
@@ -27,7 +27,9 @@ const LAST_PROJECT_TEAM_KEY = 'adk.lastProjectTeamId';
 export function ProjectsPage() {
   const client = useApi();
   const { me } = useMe();
-  const { currentTeam } = usePerm();
+  // 行级写码判定（聚合面行可跨团队——按钮显隐按行内团队 perms，服务端实闸兜底）
+  const rowHasPerm = (tid: string, code: string) =>
+    me?.teams.find((t) => t.id === tid)?.perms.includes(code) ?? false;
 
   const [projects, setProjects] = useState<ProjectDto[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -68,7 +70,7 @@ export function ProjectsPage() {
   // 归属判定件（item 45 FE-1 单源化）：行自带 tenantId——租户列走 tenantNameById 直 join
   const { multiTeam, multiTenant, teamNameOf, tenantNameById } = useOwnershipView();
 
-  // 新建弹窗初始团队：记忆上次（仍属我的团队集）→ 当前团队 → 首个团队
+  // 新建弹窗初始团队：记忆上次（仍属我的团队集）→ 首个团队
   const pickInitialTeamId = (): string | undefined => {
     const teams = me?.teams ?? [];
     let last: string | null = null;
@@ -78,8 +80,6 @@ export function ProjectsPage() {
       // 存储不可用忽略
     }
     if (last && teams.some((t) => t.id === last)) return last;
-    const cur = currentTeam?.id;
-    if (cur && teams.some((t) => t.id === cur)) return cur;
     return teams[0]?.id;
   };
 
@@ -150,8 +150,8 @@ export function ProjectsPage() {
       key: 'actions',
       width: 128,
       align: 'center',
-      render: (_, p) => (
-        <RequirePerm code="project:manage" scope="team">
+      render: (_, p) =>
+        rowHasPerm(p.teamId, 'project:manage') ? (
           <span className="inline-flex justify-center gap-1">
             <Button
               type="text"
@@ -183,8 +183,7 @@ export function ProjectsPage() {
               }}
             />
           </span>
-        </RequirePerm>
-      ),
+        ) : null,
     },
   ];
 
@@ -290,7 +289,7 @@ export function ProjectsPage() {
             </>
           }
           right={
-            <RequirePerm code="project:manage" scope="team">
+            <RequirePerm permAny={['project:manage']}>
               <Button type="primary" onClick={() => setCreating(true)}>
                 新建项目
               </Button>
@@ -320,7 +319,7 @@ export function ProjectsPage() {
                   }
                   action={
                     !keyword && hasTeams ? (
-                      <RequirePerm code="project:manage" scope="team">
+                      <RequirePerm permAny={['project:manage']}>
                         <Button type="primary" onClick={() => setCreating(true)}>
                           新建项目
                         </Button>

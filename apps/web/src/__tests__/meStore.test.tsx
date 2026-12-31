@@ -1,5 +1,5 @@
 // meStore：MeDto 解析与降级、当前租户/团队切换跟随、can 作用域判定（A1 Task 5.1）。
-import { act, renderHook, waitFor } from '@testing-library/react';
+import { renderHook, waitFor } from '@testing-library/react';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import type { ReactNode } from 'react';
 import { ApiClient } from '@/api/client';
@@ -84,16 +84,22 @@ describe('parseMe：MeDto 形状与 phase3 旧形状降级', () => {
   });
 });
 
-describe('fetchMe 装载与上下文归一', () => {
-  it('装载 MeDto 后当前租户回落第一个，团队回落当前租户第一个', async () => {
+describe('fetchMe 装载与语境退役（item 45 FE-6）', () => {
+  it('装载 MeDto 后 me 就绪；不再暴露 currentTenant/currentTeam 语境', async () => {
     tokenStore.save('a', 'r');
     const client = clientOf(meDtoFixture());
     await fetchMe(client);
     const { result } = renderHook(() => useMe(), { wrapper: wrapperOf().wrapper });
     await waitFor(() => expect(result.current.me).not.toBeNull());
     const perm = renderHook(() => usePerm(), { wrapper: wrapperOf().wrapper }).result.current;
-    expect(perm.currentTenant?.id).toBe('t-1');
-    expect(perm.currentTeam?.id).toBe('tm-1');
+    expect(perm.me?.user.id).toBe('u-1');
+    // FE-6：语境对象与切换动作已整体退役（PermContext 不再暴露）
+    expect('currentTenant' in perm).toBe(false);
+    expect('currentTeam' in perm).toBe(false);
+    expect('setTenant' in perm).toBe(false);
+    expect('setTeam' in perm).toBe(false);
+    expect('teamPerms' in perm).toBe(false);
+    expect('tenantPerms' in perm).toBe(false);
   });
 
   it('无 token 时跳过拉取', async () => {
@@ -112,54 +118,31 @@ describe('fetchMe 装载与上下文归一', () => {
     expect(result.current.loading).toBe(false);
   });
 
-  it('localStorage 残留无效 ctx 归一：回落第一个租户与当前租户第一个团队', async () => {
-    localStorage.setItem('adk.orgCtx', JSON.stringify({ tenantId: 'gone', teamId: 'gone-team' }));
+  it('localStorage 残留 adk.orgCtx 迁移清除：不再读取残留语境，装载后键被移除', async () => {
+    localStorage.setItem('adk.orgCtx', JSON.stringify({ tenantId: 't-2', teamId: 'tm-gone' }));
     tokenStore.save('a', 'r');
     await fetchMe(clientOf(meDtoFixture()));
     const { result } = renderHook(() => usePerm(), { wrapper: wrapperOf().wrapper });
-    expect(result.current.currentTenant?.id).toBe('t-1');
-    expect(result.current.currentTeam?.id).toBe('tm-1');
-  });
-});
-
-describe('current_team_follows_tenant_switch', () => {
-  it('切到无团队的租户二：current_team 置空；切回租户一：回落团队一', async () => {
-    tokenStore.save('a', 'r');
-    await fetchMe(clientOf(meDtoFixture()));
-    const { result } = renderHook(() => usePerm(), { wrapper: wrapperOf().wrapper });
-    expect(result.current.currentTenant?.id).toBe('t-1');
-    act(() => result.current.setTenant('t-2'));
-    expect(result.current.currentTenant?.id).toBe('t-2');
-    expect(result.current.currentTeam).toBeNull();
-    // ctx 已持久化且 teamId 为空（无团队可跟随）
-    expect(JSON.parse(localStorage.getItem('adk.orgCtx') ?? '{}')).toEqual({ tenantId: 't-2', teamId: null });
-    act(() => result.current.setTenant('t-1'));
-    expect(result.current.currentTeam?.id).toBe('tm-1');
+    expect(result.current.me).not.toBeNull();
+    // 退役键一次性清理（不迁移为任何语境）
+    expect(localStorage.getItem('adk.orgCtx')).toBeNull();
+    // 残留非首租户 id 不影响判定：租户码锚首个租户（t-1 持 menu:teams，t-2 无码）
+    expect(result.current.can('menu:teams', 'tenant')).toBe(true);
   });
 
-  it('切租户时残留其他租户的团队引用被丢弃（不跨租户跟随）', async () => {
+  it('clearMe：me 归零并清 legacy adk.orgCtx 残留键', async () => {
     tokenStore.save('a', 'r');
     await fetchMe(clientOf(meDtoFixture()));
+    localStorage.setItem('adk.orgCtx', JSON.stringify({ tenantId: 't-1', teamId: 'tm-1' }));
+    clearMe();
     const { result } = renderHook(() => usePerm(), { wrapper: wrapperOf().wrapper });
-    act(() => result.current.setTeam('tm-1'));
-    expect(result.current.currentTeam?.id).toBe('tm-1');
-    // 直接把 ctx 写成「租户二 + 团队一」的非法组合，setTenant('t-2') 不得保留团队一
-    act(() => result.current.setTenant('t-2'));
-    expect(result.current.currentTeam).toBeNull();
-  });
-
-  it('setTeam 更新当前团队并持久化', async () => {
-    tokenStore.save('a', 'r');
-    await fetchMe(clientOf(meDtoFixture()));
-    const { result } = renderHook(() => usePerm(), { wrapper: wrapperOf().wrapper });
-    act(() => result.current.setTeam('tm-1'));
-    expect(result.current.currentTeam?.id).toBe('tm-1');
-    expect(JSON.parse(localStorage.getItem('adk.orgCtx') ?? '{}').teamId).toBe('tm-1');
+    expect(result.current.me).toBeNull();
+    expect(localStorage.getItem('adk.orgCtx')).toBeNull();
   });
 });
 
 describe('can：三作用域判定（spec §3.3 判定链）', () => {
-  it('平台码看 isPlatformAdmin；租户码看当前租户权限集；团队码看当前团队合并权限集', async () => {
+  it('平台码看 isPlatformAdmin；租户码锚首个租户权限集；团队码走任一团队并集（FE-6 无当前团队语境）', async () => {
     tokenStore.save('a', 'r');
     await fetchMe(clientOf(meDtoFixture()));
     const { result, rerender } = renderHook(() => usePerm(), { wrapper: wrapperOf().wrapper });
@@ -315,12 +298,13 @@ describe('noteDeadScope：死租户自愈（清 last 系缓存 + 防抖刷 /me +
     expect(localStorage.getItem('adk.lastCreateTeam')).toBeNull();
     // 非本次死域的残留键不动
     expect(localStorage.getItem('adk.lastProjectTeamId')).toBe('tm-other');
-    // orgCtx 不在此列：由 normalizeCtx 归一（下例断言）
+    // legacy orgCtx 不在此列：由 fetchMe 迁移清理（下例断言）
     expect(JSON.parse(localStorage.getItem('adk.orgCtx') ?? '{}').teamId).toBe('tm-dead');
   });
 
-  it('防抖刷 /me 后上下文回落 /me 首个存活项（死租户/团队引用被 normalizeCtx 归一）', async () => {
+  it('防抖刷 /me 后 me 刷新收敛 + legacy adk.orgCtx 迁移清除（FE-6：死租户自愈链不回退）', async () => {
     localStorage.setItem('adk.orgCtx', JSON.stringify({ tenantId: 't-dead', teamId: 'tm-dead' }));
+    localStorage.setItem('adk.lastResourceTeamId', 'tm-dead');
     tokenStore.save('a', 'r');
     const client = clientOf(meDtoFixture());
     noteDeadScope(client, 'tm-dead');
@@ -328,15 +312,15 @@ describe('noteDeadScope：死租户自愈（清 last 系缓存 + 防抖刷 /me +
     await vi.advanceTimersByTimeAsync(DEAD_SCOPE_DEBOUNCE_MS - 1);
     expect(client.getMe).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
-    // 防抖到点：恰好一次 /me，装载后死引用回落存活项（租户二无团队→团队回落租户一团队一）
+    // 防抖到点：恰好一次 /me，装载后 me 收敛为存活投影 + 退役 orgCtx 残留键被清除
     expect(client.getMe).toHaveBeenCalledTimes(1);
     const { result } = renderHook(() => usePerm(), { wrapper: wrapperOf().wrapper });
-    expect(result.current.currentTenant?.id).toBe('t-1');
-    expect(result.current.currentTeam?.id).toBe('tm-1');
-    expect(JSON.parse(localStorage.getItem('adk.orgCtx') ?? '{}')).toEqual({
-      tenantId: 't-1',
-      teamId: 'tm-1',
-    });
+    expect(result.current.me?.teams.map((t) => t.id)).toEqual(['tm-1']);
+    expect(localStorage.getItem('adk.orgCtx')).toBeNull();
+    expect(localStorage.getItem('adk.lastResourceTeamId')).toBeNull();
+    // 自愈后判定仍按存活首租户/团队并集正常收敛
+    expect(result.current.can('menu:teams', 'tenant')).toBe(true);
+    expect(result.current.canAnyTeam(['session:create'])).toBe(true);
   });
 
   it('失败风暴合并：同窗口多个 404+3002 通知只刷一次 /me', async () => {

@@ -6,8 +6,8 @@
 // 路由=整页可达性（403 页），区块=功能显隐（null）。
 // item 45 FE-3：团队域路由守卫 permAny（任一团队持码并集 ∪ 平台管理员 ∪ fail-open，
 // canAnyTeamPerm 同源单判）——聚合读面路由不系 currentTeam（与 menus.ts 团队域
-// 节点同款语义，三链同批收口防半态）；与 code+scope 旧形态二选一（旧形态判定链
-// 不变：can(code, scope) 锚当前上下文，平台/租户域路由仍用）。
+// 节点同款语义，三链同批收口防半态）；与 code+scope 形态二选一（平台/租户域仍用
+// code+scope；FE-6 起 team scope 亦走并集判码）。
 import type { ReactElement, ReactNode } from 'react';
 import { useMe, usePerm, type PermScopeName } from '@/auth/meStore';
 import { ForbiddenPage } from '@/pages/ForbiddenPage';

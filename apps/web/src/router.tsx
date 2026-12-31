@@ -1,4 +1,4 @@
-import { Navigate, Outlet, Route, Routes } from 'react-router';
+import { Navigate, Outlet, Route, Routes, useLocation, useParams } from 'react-router';
 import { tokenStore } from '@/auth/tokenStore';
 import { RequirePermRoute } from '@/auth/RequirePermRoute';
 import { RequirePerm } from '@/auth/RequirePerm';
@@ -16,7 +16,11 @@ import { AuditLogsPage } from '@/pages/tenant/AuditLogsPage';
 import { RulesPage } from '@/pages/tenant/RulesPage';
 import { SchedulesPage } from '@/pages/tenant/SchedulesPage';
 import { TeamMembersPage } from '@/pages/team/TeamMembersPage';
-import { CapabilitiesPage, CapabilitiesRedirect } from '@/pages/team/CapabilitiesPage';
+import {
+  CapabilitiesLegacyRedirect,
+  CapabilitiesPage,
+  CapabilitiesRedirect,
+} from '@/pages/team/CapabilitiesPage';
 import { ProvidersPage } from '@/pages/team/ProvidersPage';
 import { ProjectsPage } from '@/pages/team/ProjectsPage';
 import { AppShell } from '@/components/AppShell';
@@ -24,6 +28,17 @@ import { AppShell } from '@/components/AppShell';
 export function RequireAuth() {
   if (tokenStore.accessToken === null) return <Navigate to="/login" replace />;
   return <Outlet />;
+}
+
+/** 旧团队域成员路径 redirect（item 45 FE-5 深链保活）：/teams/:teamId/members →
+ * 平路径 /members?teamId=:teamId（团队语境改由 query 显式承载，不再走路径参数）。 */
+export function TeamMembersRedirect() {
+  const { teamId } = useParams<{ teamId: string }>();
+  const { search } = useLocation();
+  const q = new URLSearchParams(search);
+  if (teamId) q.set('teamId', teamId);
+  const qs = q.toString();
+  return <Navigate to={`/members${qs ? `?${qs}` : ''}`} replace />;
 }
 
 export function AppRouter() {
@@ -105,12 +120,12 @@ export function AppRouter() {
               </RequirePermRoute>
             }
           />
-          {/* 团队域三路由守卫（item 45 FE-3 收口）：聚合读面按任一团队持码并集判定
-              （permAny → canAnyTeamPerm，与 menus.ts 团队域节点同源同判），不再锚
-              currentTeam——多团队用户首团队缺码、次团队有码不再被误杀；路径参数
-              :teamId 保留为深链形态（平路径化属 P3/D-4，本批不动） */}
+          {/* 团队域路由（item 45 FE-5 平路径化 / D-4）：聚合读面路径去 teamId 参
+              （聚合端点按成员集语义服务，路径不携带团队语境）；守卫沿用 FE-3 并集判码
+              （permAny → canAnyTeamPerm，与 menus.ts 团队域节点同源同判）。
+              旧 /teams/:teamId/* 路径保留 redirect 保深链（站内外旧链接不断） */}
           <Route
-            path="/teams/:teamId/members"
+            path="/members"
             element={
               <RequirePermRoute permAny={['menu:team_members']}>
                 <TeamMembersPage />
@@ -119,14 +134,11 @@ export function AppRouter() {
           />
           {/* 能力管理（Skill/MCP/插件三合一——cortex 形态借面：单页聚合 tab 内嵌原三页）：
               入页门控=permAny 任一命中（skill:read ∨ mcp:read ∨ skill:manage，页内自闸
-              ForbiddenPage），tab 无码者由各页自身接口 fail-closed 兜底；旧三路由 redirect
-              保深链（站内外旧链接不断，/skills 无 query 落默认首 tab） */}
-          <Route path="/teams/:teamId/capabilities" element={<CapabilitiesPage />} />
-          <Route path="/teams/:teamId/skills" element={<CapabilitiesRedirect tab="skills" />} />
-          <Route path="/teams/:teamId/mcp-servers" element={<CapabilitiesRedirect tab="mcp" />} />
-          <Route path="/teams/:teamId/plugins" element={<CapabilitiesRedirect tab="plugins" />} />
+              ForbiddenPage），tab 无码者由各页自身接口 fail-closed 兜底；旧团队域路由
+              redirect 保深链（站内外旧链接不断，/capabilities 无 query 落默认首 tab） */}
+          <Route path="/capabilities" element={<CapabilitiesPage />} />
           <Route
-            path="/teams/:teamId/providers"
+            path="/providers"
             element={
               <RequirePerm permAny={['provider:read']}>
                 <ProvidersPage />
@@ -134,13 +146,21 @@ export function AppRouter() {
             }
           />
           <Route
-            path="/teams/:teamId/projects"
+            path="/projects"
             element={
               <RequirePerm permAny={['menu:projects']}>
                 <ProjectsPage />
               </RequirePerm>
             }
           />
+          {/* 旧团队域路径 redirect（FE-5 深链保活） */}
+          <Route path="/teams/:teamId/members" element={<TeamMembersRedirect />} />
+          <Route path="/teams/:teamId/capabilities" element={<CapabilitiesLegacyRedirect />} />
+          <Route path="/teams/:teamId/skills" element={<CapabilitiesRedirect tab="skills" />} />
+          <Route path="/teams/:teamId/mcp-servers" element={<CapabilitiesRedirect tab="mcp" />} />
+          <Route path="/teams/:teamId/plugins" element={<CapabilitiesRedirect tab="plugins" />} />
+          <Route path="/teams/:teamId/providers" element={<Navigate to="/providers" replace />} />
+          <Route path="/teams/:teamId/projects" element={<Navigate to="/projects" replace />} />
         </Route>
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />

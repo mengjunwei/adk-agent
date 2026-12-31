@@ -1,10 +1,9 @@
-// 插件管理（W-NEW-13 批 1 管理面）：团队域列表（GET /api/teams/{tid}/plugins——
-// 后端五端点门控全复用 SKILL_MANAGE，无独立 plugin 码）。来源五格式 tag（cortex
-// 形状发现：根 plugin.json $schema / .codex / .claude / .cursor / .codebuddy-plugin
-// manifest）；启停=插件级先行（PATCH body enabled）；安装=FormData 上传 tar.gz
-// ≤100MB（显式选团队+记忆上次）；详情 V1 查看弹窗显元数据（技能/MCP 名单后端
-// detail 未展开——如实申报）；更新端点后端 V1 无（操作列不设更新钮）。安装后能力
-// 不物化（cortex 路线：原地读，env 不落库）。
+// 插件管理（W-NEW-13 批 1 管理面；GLOBALVIEW 二期聚合）：跨团队聚合列表（GET
+// /api/plugins——成员团队集内有 skill:manage 的团队，行内带 teamId）；启停/卸载按
+// 行内 teamId 定址；安装=FormData 上传 tar.gz ≤100MB（显式选团队+记忆上次，缺省
+// 回落首个团队）；详情 V1 查看弹窗显元数据（技能/MCP 名单后端 detail 未展开——如实
+// 申报）；更新端点后端 V1 无（操作列不设更新钮）。安装后能力不物化（cortex 路线：
+// 原地读，env 不落库）。门控：skill:manage（all five endpoints reuse SKILL_MANAGE）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
 import { Alert, Button, Checkbox, Modal, Select, Table, Tag, Upload } from 'antd';
@@ -13,7 +12,7 @@ import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { PluginDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
-import { useMe, usePerm } from '@/auth/meStore';
+import { useMe } from '@/auth/meStore';
 import { useOwnershipView } from '@/auth/ownershipView';
 import { EmptyState } from '@/components/EmptyState';
 import { FilterBar, matchStatus, type StatusFilter } from '@/components/FilterBar';
@@ -36,14 +35,13 @@ const SOURCE_LABELS: Record<string, string> = {
 export function PluginsPage() {
   const client = useApi();
   const { me } = useMe();
-  const { currentTeam } = usePerm();
   const hasTeams = (me?.teams.length ?? 0) > 0;
   // 归属判定件（item 45 FE-1 单源化）：行内 teamId 经共享 hook join 团队/租户名
   // （E 件二阶段口径），修旧 render 恒取 currentTeam 的串名隐患
   const { multiTeam, multiTenant, teamNameOf, tenantNameOf } = useOwnershipView();
-  const canManage = (me?.teams.find((t) => t.id === currentTeam?.id)?.perms ?? []).includes(
-    'skill:manage',
-  );
+  // 行级写码判定（聚合面行跨团队——操作列按行内团队 skill:manage，服务端实闸兜底）
+  const rowHasPerm = (tid: string, code: string) =>
+    me?.teams.find((t) => t.id === tid)?.perms.includes(code) ?? false;
 
   const [plugins, setPlugins] = useState<PluginDto[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -64,12 +62,11 @@ export function PluginsPage() {
   // 启停在途行锚（防双击；状态切换乐观渲染由 reload 承担）
   const [togglingId, setTogglingId] = useState<string | null>(null);
 
-  // 团队域数据面（me 未装载前不发请求；无团队空态不发——FE2 隔离口径）
+  // GLOBALVIEW 聚合数据面（me 未装载前不发请求；无团队用户服务端回空 items）
   const load = useCallback(() => {
-    const tid = currentTeam?.id;
-    if (!me || !tid) return;
+    if (!me) return;
     void client
-      .listPlugins(tid)
+      .listAllPlugins()
       .then((rows) => {
         setLoadError(null);
         setPlugins(rows);
@@ -78,7 +75,7 @@ export function PluginsPage() {
         setLoadError(e instanceof Error ? e.message : '插件列表加载失败');
         setPlugins([]);
       });
-  }, [client, me, currentTeam?.id]);
+  }, [client, me]);
 
   useEffect(() => {
     load();
@@ -108,9 +105,7 @@ export function PluginsPage() {
       // 存储不可用忽略
     }
     const initial =
-      (last && teams.some((t) => t.id === last) && last) ||
-      (currentTeam && teams.some((t) => t.id === currentTeam.id) ? currentTeam.id : undefined) ||
-      teams[0]?.id;
+      (last && teams.some((t) => t.id === last) && last) || teams[0]?.id;
     setInstallTeamId(initial);
     setInstallFile(null);
     setInstallFileList([]);
@@ -159,7 +154,7 @@ export function PluginsPage() {
   };
 
   const toggleStatus = async (p: PluginDto) => {
-    const tid = p.teamId || currentTeam?.id;
+    const tid = p.teamId;
     if (!tid || togglingId) return;
     setTogglingId(p.id);
     try {
@@ -176,7 +171,7 @@ export function PluginsPage() {
 
   const confirmRemove = async () => {
     const target = removing;
-    const tid = target?.teamId || currentTeam?.id;
+    const tid = target?.teamId;
     if (!tid || !target) return;
     setRemoving_(true);
     try {
@@ -268,7 +263,7 @@ export function PluginsPage() {
       align: 'center',
       key: 'actions',
       render: (_, p) =>
-        canManage ? (
+        rowHasPerm(p.teamId, 'skill:manage') ? (
           <div className="flex items-center justify-center gap-1">
             <Button type="link" size="small" onClick={() => setViewing(p)}>
               详情
@@ -341,7 +336,7 @@ export function PluginsPage() {
             />
           }
           right={
-            <RequirePerm code="skill:manage" scope="team">
+            <RequirePerm permAny={['skill:manage']}>
               <Button type="primary" onClick={openInstall}>
                 安装插件
               </Button>
@@ -377,7 +372,7 @@ export function PluginsPage() {
                   }
                   action={
                     !keyword && hasTeams ? (
-                      <RequirePerm code="skill:manage" scope="team">
+                      <RequirePerm permAny={['skill:manage']}>
                         <Button type="primary" onClick={openInstall}>
                           安装插件
                         </Button>

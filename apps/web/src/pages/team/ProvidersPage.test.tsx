@@ -19,12 +19,12 @@ import {
 function renderPage(client: unknown) {
   return render(
     <ApiClientProvider client={client as ApiClient}>
-      <MemoryRouter initialEntries={['/teams/tm-1/providers']}>
+      <MemoryRouter initialEntries={['/providers']}>
         <ConfigProvider autoInsertSpaceInButton={false}>
           <AntdApp>
             <FeedbackBinder />
             <Routes>
-          <Route path="/teams/:teamId/providers" element={<ProvidersPage />} />
+          <Route path="/providers" element={<ProvidersPage />} />
           <Route path="/login" element={<div>登录页</div>} />
             </Routes>
           </AntdApp>

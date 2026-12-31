@@ -11,7 +11,7 @@ import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { SkillDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
-import { useMe, usePerm } from '@/auth/meStore';
+import { useMe } from '@/auth/meStore';
 import { useOwnershipView } from '@/auth/ownershipView';
 import { Icon } from '@/components/feIcons';
 import { EmptyState } from '@/components/EmptyState';
@@ -27,7 +27,6 @@ export const LAST_RESOURCE_TEAM_KEY = 'adk.lastResourceTeamId';
 export function SkillsPage() {
   const client = useApi();
   const { me } = useMe();
-  const { currentTeam } = usePerm();
   // 归属列数据驱动显隐（owner 裁定）：单租户隐租户列、单团队隐团队列
   const hasTeams = (me?.teams.length ?? 0) > 0;
   // 归属判定件（item 45 FE-1 单源化）：三档旗标 + 行内 join 消费共享 hook
@@ -35,7 +34,7 @@ export function SkillsPage() {
   // 行级写码判定（聚合面行可跨团队——按钮显隐按行内团队 perms，服务端实闸兜底）
   const rowHasPerm = (teamId: string, code: string) =>
     me?.teams.find((t) => t.id === teamId)?.perms.includes(code) ?? false;
-  // 新建弹窗初始团队：记忆上次（仍属我的团队集）→ 当前团队 → 首个团队
+  // 新建弹窗初始团队：记忆上次（仍属我的团队集）→ 首个团队
   const pickInitialTeamId = (): string | undefined => {
     const teams = me?.teams ?? [];
     let last: string | null = null;
@@ -45,8 +44,6 @@ export function SkillsPage() {
       // 存储不可用忽略
     }
     if (last && teams.some((t) => t.id === last)) return last;
-    const cur = currentTeam?.id;
-    if (cur && teams.some((t) => t.id === cur)) return cur;
     return teams[0]?.id;
   };
 
@@ -490,7 +487,7 @@ export function SkillsPage() {
             />
           }
           right={
-            <RequirePerm code="skill:manage" scope="team">
+            <RequirePerm permAny={['skill:manage']}>
               <div className="flex items-center gap-2">
                 <Button onClick={openArchiveModal}>上传压缩包</Button>
                 <Button type="primary" onClick={() => setCreating(true)}>
@@ -525,7 +522,7 @@ export function SkillsPage() {
                   }
                   action={
                     !keyword && hasTeams ? (
-                      <RequirePerm code="skill:manage" scope="team">
+                      <RequirePerm permAny={['skill:manage']}>
                         <Button type="primary" onClick={() => setCreating(true)}>
                           新建 Skill
                         </Button>
@@ -641,13 +638,11 @@ export function SkillsPage() {
                 保存
               </Button>
             </>
-          ) : (
-            <RequirePerm code="skill:manage" scope="team">
-              <Button type="primary" onClick={openEdit} data-testid="skill-edit-btn">
-                编辑
-              </Button>
-            </RequirePerm>
-          )
+          ) : viewing != null && rowHasPerm(viewing.row.teamId, 'skill:manage') ? (
+            <Button type="primary" onClick={openEdit} data-testid="skill-edit-btn">
+              编辑
+            </Button>
+          ) : null
         }
       >
         {editingSkill && viewing ? (

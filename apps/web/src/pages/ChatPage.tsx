@@ -642,7 +642,7 @@ function ChatInner(props: { sessionId: string }) {
           teamModels.length === 0
             ? {
                 text: '该团队暂无可用模型——请在供应商管理为团队添加模型',
-                onGo: () => navigate(`/teams/${session.teamId}/providers`),
+                onGo: () => navigate('/providers'),
               }
             : undefined,
       }

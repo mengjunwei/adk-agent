@@ -23,12 +23,12 @@ const PERMS = ['skill:read', 'skill:manage'];
 function renderPage(client: unknown) {
   return render(
     <ApiClientProvider client={client as ApiClient}>
-      <MemoryRouter initialEntries={['/teams/tm-1/skills']}>
+      <MemoryRouter initialEntries={['/capabilities']}>
         <ConfigProvider autoInsertSpaceInButton={false}>
           <AntdApp>
             <FeedbackBinder />
             <Routes>
-              <Route path="/teams/:teamId/skills" element={<SkillsPage />} />
+              <Route path="/capabilities" element={<SkillsPage />} />
               <Route path="/login" element={<div>登录页</div>} />
             </Routes>
           </AntdApp>
@@ -257,3 +257,45 @@ describe('SkillsPage（GLOBALVIEW 二期 · 聚合面 →中文名称批）', ()
     const patch = updateSkill.mock.calls[0]?.[2] as Record<string, unknown>;
     expect('slug' in patch).toBe(false);
   });
+
+describe('SkillsPage FE-6 写钮并集判码 + 行级/弹窗写钮行内锚（不系 currentTeam）', () => {
+  beforeEach(() => {
+    resetMe();
+    resetFeedback();
+  });
+
+  function twoTeamMe(first: string[], second: string[]): Me {
+    const base = makeMeFixture({ teamPerms: first });
+    return {
+      ...base,
+      teams: [
+        { ...base.teams[0]!, perms: [...first] },
+        { ...base.teams[0]!, id: 'tm-2', name: '团队二', perms: [...second] },
+      ],
+    };
+  }
+
+  it('首团队缺 skill:manage、次团队持码 → 页头两写钮渲染（并集）；tm-1 行操作与查看弹窗编辑钮按行内码隐藏', async () => {
+    await setupMe(twoTeamMe(['skill:read'], ['skill:read', 'skill:manage']));
+    const getSkillContent = vi.fn().mockResolvedValue({ content: '---\nname: review-helper\n---\n\n正文' });
+    renderPage({ listAllSkills: vi.fn().mockResolvedValue(SKILLS), getSkillContent });
+    await waitFor(() => expect(screen.getAllByText(/评审助手/).length).toBeGreaterThanOrEqual(1));
+    expect(screen.getAllByRole('button', { name: '上传压缩包' }).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByRole('button', { name: '新建 Skill' }).length).toBeGreaterThanOrEqual(1);
+    // 行级写钮锚行内团队（tm-1 无 skill:manage → 行操作不渲染）
+    expect(screen.queryByRole('button', { name: '删除' })).not.toBeInTheDocument();
+    // 查看弹窗编辑钮同锚行内团队
+    await clickWhenReady(() => screen.getAllByText(/评审助手/)[0]!);
+    await waitFor(() => expect(screen.getByTestId('skill-content-view')).toBeInTheDocument());
+    expect(screen.queryByTestId('skill-edit-btn')).not.toBeInTheDocument();
+  });
+
+  it('两团队皆缺 skill:manage → 页头写钮不渲染（fail-closed 负例）', async () => {
+    await setupMe(twoTeamMe(['skill:read'], ['skill:read']));
+    renderPage({ listAllSkills: vi.fn().mockResolvedValue(SKILLS) });
+    await waitFor(() => expect(screen.getAllByText(/评审助手/).length).toBeGreaterThanOrEqual(1));
+    expect(screen.queryByRole('button', { name: '上传压缩包' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '新建 Skill' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '删除' })).not.toBeInTheDocument();
+  });
+});

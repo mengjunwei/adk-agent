@@ -9,7 +9,7 @@ import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { McpServerDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
-import { useMe, usePerm } from '@/auth/meStore';
+import { useMe } from '@/auth/meStore';
 import { useOwnershipView } from '@/auth/ownershipView';
 import { FilterBar, matchStatus, type StatusFilter } from '@/components/FilterBar';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
@@ -65,7 +65,6 @@ function formBody(f: Partial<McpForm> & Pick<McpForm, 'slug' | 'transport' | 'en
 export function McpServersPage() {
   const client = useApi();
   const { me } = useMe();
-  const { currentTeam } = usePerm();
   // GLOBALVIEW 二期：归属列数据驱动显隐 + 行级写码判定（聚合行跨团队）
   const hasTeams = (me?.teams.length ?? 0) > 0;
   // 归属判定件（item 45 FE-1 单源化）：三档旗标 + 行内 join 消费共享 hook
@@ -81,8 +80,6 @@ export function McpServersPage() {
       // 存储不可用忽略
     }
     if (last && teams.some((x) => x.id === last)) return last;
-    const cur = currentTeam?.id;
-    if (cur && teams.some((x) => x.id === cur)) return cur;
     return teams[0]?.id;
   };
 
@@ -507,7 +504,7 @@ export function McpServersPage() {
             />
           }
           right={
-            <RequirePerm code="mcp:manage" scope="team">
+            <RequirePerm permAny={['mcp:manage']}>
               <Button type="primary" onClick={() => setCreating(true)}>
                 新建 MCP
               </Button>
@@ -537,7 +534,7 @@ export function McpServersPage() {
                   }
                   action={
                     !keyword && hasTeams ? (
-                      <RequirePerm code="mcp:manage" scope="team">
+                      <RequirePerm permAny={['mcp:manage']}>
                         <Button type="primary" onClick={() => setCreating(true)}>
                           新建 MCP
                         </Button>

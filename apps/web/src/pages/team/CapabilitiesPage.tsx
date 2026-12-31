@@ -4,10 +4,11 @@
 // 同义——跨 tab 保留各页列表/筛选/弹窗状态）。
 // 门控：permAny 任一命中（skill:read ∨ mcp:read ∨ skill:manage，cortex route
 // perm 数组同款语义）即入页；页内 tab 无码者由各页自身接口 fail-closed 兜底。
-// 旧三路由 /teams/:teamId/{skills,mcp-servers,plugins} 经 CapabilitiesRedirect
-// 重定向到本页保深链（站内外旧链接不断）。
+// 路由（item 45 FE-5 平路径化）：本页挂 /capabilities（路径无 teamId 参）；旧
+// /teams/:teamId/{capabilities,skills,mcp-servers,plugins} 经 redirect 保深链
+// （CapabilitiesLegacyRedirect / CapabilitiesRedirect——站内外旧链接不断）。
 import type { ReactElement } from 'react';
-import { Navigate, useSearchParams, useParams } from 'react-router';
+import { Navigate, useLocation, useSearchParams } from 'react-router';
 import { Tabs } from 'antd';
 import { useMe, usePerm } from '@/auth/meStore';
 import { ForbiddenPage } from '@/pages/ForbiddenPage';
@@ -37,11 +38,18 @@ function tabOf(query: string | null): TabKey {
   return TAB_KEYS.includes(query as TabKey) ? (query as TabKey) : 'skills';
 }
 
-/** 旧路由重定向（深链保活）：/skills→本页默认首 tab；/mcp-servers、/plugins 带 ?tab=。 */
+/** 旧能力三路由重定向（深链保活）：/skills→/capabilities 默认首 tab；
+ * /mcp-servers、/plugins 带 ?tab=（FE-5 平路径化后目标路径无 teamId 参）。 */
 export function CapabilitiesRedirect(props: { tab: TabKey }) {
-  const { teamId } = useParams();
   const suffix = props.tab === 'skills' ? '' : `?tab=${props.tab}`;
-  return <Navigate to={`/teams/${teamId ?? ''}/capabilities${suffix}`} replace />;
+  return <Navigate to={`/capabilities${suffix}`} replace />;
+}
+
+/** 旧能力直链重定向（深链保活）：/teams/:teamId/capabilities[?tab=…] →
+ * /capabilities 原样携带 query（tab 状态不丢）。 */
+export function CapabilitiesLegacyRedirect() {
+  const { search } = useLocation();
+  return <Navigate to={`/capabilities${search}`} replace />;
 }
 
 export function CapabilitiesPage() {

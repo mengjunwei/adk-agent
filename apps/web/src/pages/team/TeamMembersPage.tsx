@@ -4,13 +4,12 @@
 // 4705 团队成员必须是租户成员——服务端消息透出。
 // 批5-1 表单内原生 select 保留（批5-2 随 Form 迁移换 antd Select）。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useParams } from 'react-router';
+import { Link, useSearchParams } from 'react-router';
 import { Alert, Button, Form, Input, Modal, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { MemberDto, RoleDto } from '@/api/types';
-import { RequirePerm } from '@/auth/RequirePerm';
-import { useMe, usePerm } from '@/auth/meStore';
+import { useMe } from '@/auth/meStore';
 import { useOwnershipView } from '@/auth/ownershipView';
 import { Icon } from '@/components/feIcons';
 import { EmptyState } from '@/components/EmptyState';
@@ -21,9 +20,8 @@ import { formatTime } from '@/utils/format';
 
 export function TeamMembersPage() {
   const client = useApi();
-  const { teamId } = useParams<{ teamId: string }>();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { me, refresh } = useMe();
-  const { currentTenant } = usePerm();
   const [members, setMembers] = useState<MemberDto[] | null>(null);
   const [teamRoles, setTeamRoles] = useState<RoleDto[]>([]);
   const [candidates, setCandidates] = useState<MemberDto[]>([]);
@@ -38,8 +36,21 @@ export function TeamMembersPage() {
   const [roleEditForm] = Form.useForm<{ roleId: string }>();
   const [removing, setRemoving] = useState<MemberDto | null>(null);
 
-  // 页面路由只有 teamId：所属租户优先从 me.teams 反查，回退当前租户上下文
-  const tenantId = me?.teams.find((t) => t.id === teamId)?.tenantId ?? currentTenant?.id ?? null;
+  // 团队语境（item 45 FE-5 平路径化 / D-4）：路由不再携带 teamId 参——?teamId=
+  // 显式选团队（旧 /teams/:teamId/members redirect 携带该 query 保深链）；缺省
+  // 回落首个持 menu:team_members 码的团队 → 首个团队（多团队页内选择器切换）。
+  const teams = me?.teams ?? [];
+  const queryTeamId = searchParams.get('teamId');
+  const teamId =
+    queryTeamId != null && teams.some((t) => t.id === queryTeamId)
+      ? queryTeamId
+      : (teams.find((t) => t.perms.includes('menu:team_members'))?.id ?? teams[0]?.id ?? null);
+  const selectedTeam = teams.find((t) => t.id === teamId) ?? null;
+  // 页内写码锚 = 所选团队的合并权限集（FE-6：不再锚已退役的 currentTeam；
+  // 显式选团队即写操作语境——切到无码团队写钮即隐，服务端实闸兜底）
+  const canManageMembers = selectedTeam?.perms.includes('team:manage_members') ?? false;
+  // 所属租户从所选团队反查（FE-6：无 currentTenant 语境回落）
+  const tenantId = selectedTeam?.tenantId ?? null;
   // 租户列三档显隐（item 45 FE-1 单源化：定域页行同租户——显式体现行内归宿，
   // 行值=页面级租户（teamId 反查），名称经 me.tenants join）
   const { multiTenant } = useOwnershipView();
@@ -124,8 +135,8 @@ export function TeamMembersPage() {
       key: 'actions',
       width: 112,
       align: 'center',
-      render: (_, m) => (
-        <RequirePerm code="team:manage_members" scope="team">
+      render: (_, m) =>
+        canManageMembers ? (
           <span className="inline-flex justify-center gap-1">
             <Button
               type="text"
@@ -148,8 +159,7 @@ export function TeamMembersPage() {
               onClick={() => setRemoving(m)}
             />
           </span>
-        </RequirePerm>
-      ),
+        ) : null,
     },
   ];
 
@@ -273,15 +283,30 @@ export function TeamMembersPage() {
                 placeholder="搜索成员、用户名或角色…"
                 style={{ width: 224 }}
               />
+              {teams.length > 1 ? (
+                // FE-5 平路径化：团队语境由页内显式选择器承载（多团队才渲染；
+                // 选择写入 ?teamId= 保持刷新/分享一致）
+                <Select
+                  aria-label="选择团队"
+                  className="min-w-36"
+                  virtual={false}
+                  value={teamId ?? undefined}
+                  onChange={(v: string) => setSearchParams({ teamId: v }, { replace: true })}
+                  options={teams.map((t) => ({
+                    value: t.id,
+                    label: multiTenant ? `${t.tenantName} / ${t.name}` : t.name,
+                  }))}
+                />
+              ) : null}
               <Tag color="processing">共 {members?.length ?? 0} 人</Tag>
             </>
           }
           right={
-            <RequirePerm code="team:manage_members" scope="team">
+            canManageMembers ? (
               <Button type="primary" onClick={openAdd}>
                 添加成员
               </Button>
-            </RequirePerm>
+            ) : null
           }
         />
         <div data-testid="data-table" className="flex-1 overflow-auto">
@@ -300,12 +325,10 @@ export function TeamMembersPage() {
                   title={keyword ? '没有匹配的成员' : '暂无成员'}
                   hint={keyword ? '换个关键词或调整筛选条件试试' : '点击右上角「添加成员」把本租户已有成员拉入团队'}
                   action={
-                    !keyword ? (
-                      <RequirePerm code="team:manage_members" scope="tenant">
-                        <Button type="primary" onClick={openAdd}>
-                          添加成员
-                        </Button>
-                      </RequirePerm>
+                    !keyword && canManageMembers ? (
+                      <Button type="primary" onClick={openAdd}>
+                        添加成员
+                      </Button>
                     ) : undefined
                   }
                 />

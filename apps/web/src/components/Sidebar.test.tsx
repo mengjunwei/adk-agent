@@ -101,10 +101,23 @@ describe('AppSidebar（会话区退役精简版）', () => {
     await setupMe(makeMeFixture({ teamPerms: ['session:create', 'menu:sessions', 'skill:manage'] }));
     renderSidebar();
     const entry = screen.getByText('能力管理');
-    expect(entry.closest('a')).toHaveAttribute('href', '/teams/tm-1/capabilities');
+    expect(entry.closest('a')).toHaveAttribute('href', '/capabilities');
     expect(screen.queryByText('Skill 管理')).not.toBeInTheDocument();
     expect(screen.queryByText('MCP 管理')).not.toBeInTheDocument();
     expect(screen.queryByText('插件管理')).not.toBeInTheDocument();
+  });
+
+  it('FE-5 平路径菜单链接：模型供应商/项目管理/团队成员/能力管理均无 teamId 占位', async () => {
+    await setupMe(
+      makeMeFixture({
+        teamPerms: ['provider:read', 'menu:projects', 'menu:team_members', 'skill:read'],
+      }),
+    );
+    renderSidebar();
+    expect(screen.getByText('模型供应商').closest('a')).toHaveAttribute('href', '/providers');
+    expect(screen.getByText('项目管理').closest('a')).toHaveAttribute('href', '/projects');
+    expect(screen.getByText('团队成员').closest('a')).toHaveAttribute('href', '/members');
+    expect(screen.getByText('能力管理').closest('a')).toHaveAttribute('href', '/capabilities');
   });
 
   it('页脚账户入口：点击跳账户页（批5-3 清理后唯一账户入口）', async () => {

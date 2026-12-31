@@ -16,17 +16,17 @@ import { makeMeFixture, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
 
 const PERMS = ['skill:read', 'skill:manage', 'mcp:manage'];
 
-function renderAt(path: string, client: unknown) {
-  const isSkill = path.includes('skills');
+function renderAt(page: 'skills' | 'plugins', client: unknown) {
+  const isSkill = page === 'skills';
   return render(
     <ApiClientProvider client={client as ApiClient}>
-      <MemoryRouter initialEntries={[path]}>
+      <MemoryRouter initialEntries={['/capabilities']}>
         <ConfigProvider autoInsertSpaceInButton={false}>
           <AntdApp>
             <FeedbackBinder />
             <Routes>
               <Route
-                path={isSkill ? '/teams/:teamId/skills' : '/teams/:teamId/plugins'}
+                path="/capabilities"
                 element={isSkill ? <SkillsPage /> : <PluginsPage />}
               />
             </Routes>
@@ -77,7 +77,7 @@ describe('技能/插件压缩包上传前端交互', () => {
       updatedAt: '2026-12-25T00:00:00Z',
     });
     const listAllSkills = vi.fn().mockResolvedValue([]);
-    renderAt('/teams/tm-1/skills', { listAllSkills, uploadSkillArchive });
+    renderAt('skills', { listAllSkills, uploadSkillArchive });
     await userEvent.click(await screen.findByRole('button', { name: '上传压缩包' }));
     expect(screen.getByText('上传技能压缩包')).toBeInTheDocument();
     // 单团队默认预填团队选择器显示
@@ -124,7 +124,7 @@ describe('技能/插件压缩包上传前端交互', () => {
         updatedAt: '',
       });
     const listAllSkills = vi.fn().mockResolvedValue([]);
-    renderAt('/teams/tm-1/skills', { listAllSkills, uploadSkillArchive });
+    renderAt('skills', { listAllSkills, uploadSkillArchive });
     await userEvent.click(await screen.findByRole('button', { name: '上传压缩包' }));
     pickFileInDialog('dup.tar.gz');
     await waitFor(() => expect(screen.getByText('dup.tar.gz')).toBeInTheDocument());
@@ -155,7 +155,7 @@ describe('技能/插件压缩包上传前端交互', () => {
         400,
       ),
     );
-    renderAt('/teams/tm-1/skills', {
+    renderAt('skills', {
       listAllSkills: vi.fn().mockResolvedValue([]),
       uploadSkillArchive,
     });
@@ -169,7 +169,7 @@ describe('技能/插件压缩包上传前端交互', () => {
   it('SkillsPage：.tar.xz 与 >50MB 在前端即友好拦截，不发上传请求', async () => {
     await setupMe(makeMeFixture({ teamPerms: PERMS }));
     const uploadSkillArchive = vi.fn();
-    renderAt('/teams/tm-1/skills', {
+    renderAt('skills', {
       listAllSkills: vi.fn().mockResolvedValue([]),
       uploadSkillArchive,
     });
@@ -188,7 +188,7 @@ describe('技能/插件压缩包上传前端交互', () => {
 
   it('PluginsPage：上传 zip 插件成功展示技能/MCP 数量摘要并刷新', async () => {
     await setupMe(makeMeFixture({ teamPerms: PERMS }));
-    const listPlugins = vi.fn().mockResolvedValue([]);
+    const listAllPlugins = vi.fn().mockResolvedValue([]);
     const uploadPlugin = vi.fn().mockResolvedValue({
       id: 'pl-9',
       name: 'zip-plug',
@@ -200,7 +200,7 @@ describe('技能/插件压缩包上传前端交互', () => {
       hasMcp: true,
       replaced: false,
     });
-    renderAt('/teams/tm-1/plugins', { listPlugins, uploadPlugin });
+    renderAt('plugins', { listAllPlugins, uploadPlugin });
     await userEvent.click(screen.getAllByRole('button', { name: '安装插件' })[0]!);
     expect(screen.getByText('上传插件压缩包')).toBeInTheDocument();
     pickFileInDialog('bundle.zip');
@@ -210,7 +210,7 @@ describe('技能/插件压缩包上传前端交互', () => {
     expect(uploadPlugin.mock.calls[0]?.[0]).toBe('tm-1');
     expect(uploadPlugin.mock.calls[0]?.[2]).toEqual({ replace: false });
     expect(await screen.findByText(/已安装 2 个技能、1 个 MCP/)).toBeInTheDocument();
-    await waitFor(() => expect(listPlugins.mock.calls.length).toBeGreaterThanOrEqual(2));
+    await waitFor(() => expect(listAllPlugins.mock.calls.length).toBeGreaterThanOrEqual(2));
   });
 
   it('ApiClient：uploadSkillArchive / uploadPlugin 用 FormData 且不手设 JSON Content-Type', async () => {

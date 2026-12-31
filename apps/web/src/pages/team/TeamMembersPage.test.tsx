@@ -3,10 +3,10 @@ import { fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TeamMembersPage } from '@/pages/team/TeamMembersPage';
-import { makeMeFixture, makeMultiTenantMe, orgError, pickSelectOption, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
+import { makeMeFixture, makeMultiTenantMe, orgError, pickSelectOption, renderPage, resetMe, setupMe, type Me } from '@/test/tenantTeamTestHarness';
 import { tokenStore } from '@/auth/tokenStore';
 
-const PARAMS = { path: '/teams/:teamId/members', route: '/teams/tm-1/members' };
+const PARAMS = { path: '/members', route: '/members?teamId=tm-1' };
 
 const ROLES = [
   { id: 'r-1', code: 'team_admin', name: '团队管理员', scope: 2, builtin: true, menuPerms: [], resourcePerms: [] },
@@ -148,5 +148,90 @@ describe('TeamMembersPage 租户列三档（E 件定域页归宿显式化）', (
     } });
     await waitFor(() => expect(screen.getByText('小波')).toBeInTheDocument());
     expect(screen.queryByRole('columnheader', { name: '租户' })).not.toBeInTheDocument();
+  });
+});
+
+describe('TeamMembersPage FE-5/FE-6 平路径显式选团队 + 写钮锚所选团队', () => {
+  beforeEach(() => {
+    resetMe();
+  });
+
+  afterEach(() => {
+    tokenStore.clear();
+  });
+
+  /** 双团队夹具：首团队/次团队权限集可分离（显式选团队语境锚形状）。 */
+  function twoTeamMe(first: string[], second: string[]): Me {
+    const base = makeMeFixture({ teamPerms: first });
+    return {
+      ...base,
+      teams: [
+        { ...base.teams[0]!, perms: [...first] },
+        { ...base.teams[0]!, id: 'tm-2', name: '团队二', perms: [...second] },
+      ],
+    };
+  }
+
+  it('缺省回落首个持 menu:team_members 码团队（tm-1 无码 → tm-2）；多团队渲染页内选择器', async () => {
+    await setupMe(twoTeamMe(['skill:read'], ['menu:team_members', 'team:manage_members']));
+    const listTeamMembers = vi.fn().mockResolvedValue([]);
+    renderPage(<TeamMembersPage />, {
+      path: '/members',
+      route: '/members',
+      client: { listTeamMembers, listTeamRoles: vi.fn().mockResolvedValue([]) },
+    });
+    await waitFor(() => expect(listTeamMembers).toHaveBeenCalledWith('tm-2'));
+    expect(screen.getAllByLabelText('选择团队').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('添加成员').length).toBeGreaterThan(0);
+  });
+
+  it('?teamId= 指定无 team:manage_members 的团队 → 写钮隐藏（写码锚所选团队，非并集）', async () => {
+    await setupMe(twoTeamMe(['menu:team_members', 'team:manage_members'], ['menu:team_members']));
+    const listTeamMembers = vi.fn().mockResolvedValue(MEMBERS);
+    renderPage(<TeamMembersPage />, {
+      path: '/members',
+      route: '/members?teamId=tm-2',
+      client: { listTeamMembers, listTeamRoles: vi.fn().mockResolvedValue([]) },
+    });
+    await waitFor(() => expect(screen.getByText('爱丽丝')).toBeInTheDocument());
+    expect(listTeamMembers).toHaveBeenCalledWith('tm-2');
+    expect(screen.queryByText('添加成员')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '改角色' })).not.toBeInTheDocument();
+  });
+
+  it('?teamId= 指定持码团队 → 写钮渲染（正例）', async () => {
+    await setupMe(twoTeamMe(['menu:team_members'], ['menu:team_members', 'team:manage_members']));
+    const listTeamMembers = vi.fn().mockResolvedValue(MEMBERS);
+    renderPage(<TeamMembersPage />, {
+      path: '/members',
+      route: '/members?teamId=tm-2',
+      client: { listTeamMembers, listTeamRoles: vi.fn().mockResolvedValue([]) },
+    });
+    await waitFor(() => expect(screen.getByText('爱丽丝')).toBeInTheDocument());
+    expect(listTeamMembers).toHaveBeenCalledWith('tm-2');
+    expect(screen.getAllByText('添加成员').length).toBeGreaterThan(0);
+    expect(screen.getAllByRole('button', { name: '改角色' }).length).toBeGreaterThan(0);
+  });
+
+  it('多团队选择器切换团队：写入 ?teamId= 并拉对应团队数据', async () => {
+    await setupMe(twoTeamMe(['menu:team_members', 'team:manage_members'], ['menu:team_members']));
+    const listTeamMembers = vi.fn().mockResolvedValue([]);
+    renderPage(<TeamMembersPage />, {
+      path: '/members',
+      route: '/members',
+      client: { listTeamMembers, listTeamRoles: vi.fn().mockResolvedValue([]) },
+    });
+    await waitFor(() => expect(listTeamMembers).toHaveBeenCalledWith('tm-1'));
+    const teamSel = screen
+      .getAllByLabelText('选择团队')
+      .map((el) => el.closest('.ant-select-selector'))
+      .find((el): el is Element => el != null);
+    expect(teamSel).toBeDefined();
+    fireEvent.mouseDown(teamSel!);
+    const opt = await screen.findByText('团队二', { selector: '.ant-select-item-option-content' });
+    fireEvent.click(opt.closest('.ant-select-item-option') ?? opt);
+    await waitFor(() => expect(listTeamMembers).toHaveBeenCalledWith('tm-2'));
+    // 切到无码团队后写钮随所选团队隐藏
+    await waitFor(() => expect(screen.queryByText('添加成员')).not.toBeInTheDocument());
   });
 });

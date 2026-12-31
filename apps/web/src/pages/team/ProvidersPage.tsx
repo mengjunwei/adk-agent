@@ -1,6 +1,6 @@
-// 模型供应商管理（FE3 · 团队域 →批5-1 antd 换装）：CRUD + 连通性探针 + 可见性/共享管理。
-// 隔离口径同 FE2（owner 硬性标准）：teamId 锚 = currentTeam、全查询携 teamId、
-// 无团队上下文空态不发请求；同名跨团队天然隔离（(team_id, name) 团队域唯一）。
+// 模型供应商管理：GLOBALVIEW 二期聚合读面（listAllProviders）→ CRUD + 连通性探针 +
+// 可见性/共享管理。写路径 teamId 一律取行内（服务端按行重估），新建/压缩包之类
+// 页头写钮并集判码（permAny）；同名跨团队天然隔离（(team_id, name) 团队域唯一）。
 // 后端 P1 已全绿零改动（§4.1 矩阵：写 = provider:manage ∨ 属主/editor，服务端行级判定；
 // 前端按钮显隐以 provider:manage 码为准）。门控：provider:read / provider:manage。
 // 批5-1 表单内原生 select/textarea/checkbox 保留（批5-2 随 Form 迁移换 antd）。
@@ -11,7 +11,7 @@ import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { GrantDto, ModelCapabilities, ModelDto, ProviderDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
-import { useMe, usePerm } from '@/auth/meStore';
+import { useMe } from '@/auth/meStore';
 import { useOwnershipView } from '@/auth/ownershipView';
 import { Icon } from '@/components/feIcons';
 import { EmptyState } from '@/components/EmptyState';
@@ -41,7 +41,6 @@ const TAG_TEXT: Record<string, string> = { complex: '复杂任务', vision: '视
 export function ProvidersPage() {
   const client = useApi();
   const { me } = useMe();
-  const { currentTeam } = usePerm();
   // GLOBALVIEW 二期：归属列数据驱动显隐 + 行级写码判定（聚合行跨团队）
   const hasTeams = (me?.teams.length ?? 0) > 0;
   // 归属判定件（item 45 FE-1 单源化）：三档旗标 + 行内 join 消费共享 hook
@@ -57,8 +56,6 @@ export function ProvidersPage() {
       // 存储不可用忽略
     }
     if (last && teams.some((x) => x.id === last)) return last;
-    const cur = currentTeam?.id;
-    if (cur && teams.some((x) => x.id === cur)) return cur;
     return teams[0]?.id;
   };
 

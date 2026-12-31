@@ -15,12 +15,12 @@ import type { Me } from '@/test/tenantTeamTestHarness';
 function renderPage(client: unknown) {
   return render(
     <ApiClientProvider client={client as ApiClient}>
-      <MemoryRouter initialEntries={['/teams/tm-1/projects']}>
+      <MemoryRouter initialEntries={['/projects']}>
         <ConfigProvider autoInsertSpaceInButton={false}>
           <AntdApp>
             <FeedbackBinder />
             <Routes>
-              <Route path="/teams/:teamId/projects" element={<ProjectsPage />} />
+              <Route path="/projects" element={<ProjectsPage />} />
               <Route path="/login" element={<div>登录页</div>} />
             </Routes>
           </AntdApp>
@@ -193,5 +193,43 @@ describe('ProjectsPage（GLOBALVIEW 一期 · 聚合面）', () => {
     // 成功提示带影响数（服务端确认口径 movedSessions）
     expect(await screen.findAllByText(/1 个绑定会话已移至团队默认项目/)).not.toHaveLength(0);
     expect(listProjectBoundSessions).toHaveBeenCalledWith('tm-1', 'pj-2');
+  });
+});
+
+describe('ProjectsPage FE-6 写钮并集判码 + 行级码行内锚（不系 currentTeam）', () => {
+  beforeEach(() => {
+    resetMe();
+    resetFeedback();
+    localStorage.removeItem('adk.lastProjectTeamId');
+  });
+
+  function twoTeamMe(first: string[], second: string[]): Me {
+    const base = makeMeFixture({ teamPerms: first });
+    return {
+      ...base,
+      teams: [
+        { ...base.teams[0]!, perms: [...first] },
+        { ...base.teams[0]!, id: 'tm-2', name: '团队二', perms: [...second] },
+      ],
+    };
+  }
+
+  it('首团队缺 project:manage、次团队持码 → 页头新建钮渲染；行级写钮按行内团队码（tm-1 行隐、tm-2 行显）', async () => {
+    await setupMe(
+      twoTeamMe(['project:read', 'menu:projects'], ['project:read', 'project:manage', 'menu:projects']),
+    );
+    renderPage({ listAllProjects: vi.fn().mockResolvedValue(page(PROJECTS_MULTI)) });
+    await waitFor(() => expect(screen.getByText('数据平台')).toBeInTheDocument());
+    expect(screen.getAllByRole('button', { name: '新建项目' }).length).toBeGreaterThanOrEqual(1);
+    // 仅 tm-2 行（持 project:manage）出现行级写钮
+    expect(screen.getAllByRole('button', { name: '改名' })).toHaveLength(1);
+  });
+
+  it('两团队皆缺 project:manage → 页头新建钮与行级写钮均不渲染（fail-closed 负例）', async () => {
+    await setupMe(twoTeamMe(['project:read', 'menu:projects'], ['project:read', 'menu:projects']));
+    renderPage({ listAllProjects: vi.fn().mockResolvedValue(page(PROJECTS_MULTI)) });
+    await waitFor(() => expect(screen.getByText('数据平台')).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: '新建项目' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '改名' })).not.toBeInTheDocument();
   });
 });
