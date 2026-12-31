@@ -1281,12 +1281,15 @@ export function replayToItems(events: EventDto[]): UiItem[] {
           pushToolCall(part.callId, part.name, part.argsText);
           break;
         case 'result':
+          // item 282 C-1：显示用 uiResponse（带内联图时含 base64/mimeType——与
+          // 实时 SSE 同形，ToolCard 直出 data URL）；错误判定/摘要用原始 response
+          // （base64 不进摘要文本）
           applyResult(
             part.callId,
             part.name,
             '',
             isErrorResponse(part.response),
-            part.response,
+            part.uiResponse ?? part.response,
             deriveResultSummary(part.response),
           );
           break;
@@ -1407,7 +1410,8 @@ export function replayToItems(events: EventDto[]): UiItem[] {
               res.name,
               '',
               isErrorResponse(res.response),
-              res.response,
+              // 显示用 uiResponse（C-1：inline_data 截图回放 → data URL）；摘要/错误用原始 response
+              res.uiResponse ?? res.response,
               deriveResultSummary(res.response),
             );
           }

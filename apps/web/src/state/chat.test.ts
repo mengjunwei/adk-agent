@@ -3294,3 +3294,165 @@ describe('轮次头（Z3 对齐参照实现：run 边界可见性）', () => {
     if (head2?.kind === 'turn_head') expect(head2.state).toBe('interrupted');
   });
 });
+
+// ---- item 282 C-1：codec functionResponse.inline_data → 截图回放 UI 视图 ----
+
+describe('replayToItems codec inline_data 截图回放（item 282 C-1）', () => {
+  /** 120 字节伪 PNG 负载（base64 长度 >100——screenshotImageOf 的阈值）。 */
+  const BYTES = Array.from({ length: 120 }, (_, i) => i % 256);
+  const EXPECTED_B64 = btoa(String.fromCharCode(...BYTES));
+  function codecMeta(parts: JsonValue[]): JsonValue {
+    return {
+      id: 's:1',
+      timestamp: '2026-01-01T00:00:00Z',
+      invocation_id: 'inv-1',
+      branch: '',
+      author: 'model',
+      actions: {},
+      parts,
+      usage: null,
+      finish_reason: 'Stop',
+      partial: false,
+      turn_complete: true,
+      llm_request: null,
+      long_running_tool_ids: [],
+      provider_metadata: {},
+    };
+  }
+  const ev = (
+    ordinal: bigint,
+    kind: string,
+    role: number,
+    text: string | null,
+    meta: JsonValue,
+  ): EventDto => ({
+    ordinal,
+    kind,
+    role,
+    text,
+    meta,
+    inputTokens: null,
+    outputTokens: null,
+    createdAt: '2026-01-01T00:00:00Z',
+  });
+
+  it('仅 codec 行（DF-5 后落库形态）：screenshot 结果卡带 data URL 响应，摘要不含 base64', () => {
+    const events: EventDto[] = [
+      ev(1n, 'tool_call', 2, null, codecMeta([{ name: 'screenshot', args: {}, id: 'fc-1' }])),
+      ev(
+        2n,
+        'tool_result',
+        2,
+        null,
+        codecMeta([
+          {
+            functionResponse: {
+              name: 'screenshot',
+              response: { width: 8, height: 8 },
+              inline_data: [{ mime_type: 'image/png', data: BYTES }],
+            },
+            id: 'fc-1',
+          },
+        ]),
+      ),
+    ];
+    const items = replayToItems(events);
+    expect(items).toHaveLength(1);
+    const tool = items[0];
+    expect(tool?.kind).toBe('tool');
+    if (tool?.kind === 'tool') {
+      expect(tool.tool).toBe('screenshot');
+      expect(tool.status).toBe('ok');
+      const resp = tool.response as Record<string, unknown>;
+      // 显示面：与实时 SSE 同形的 {mimeType, base64} + 保留轻量 response 字段
+      expect(resp['mimeType']).toBe('image/png');
+      expect(resp['base64']).toBe(EXPECTED_B64);
+      expect(resp['width']).toBe(8);
+      // 摘要是原始轻量 response 派生——不带 base64
+      expect(tool.summary).not.toContain(EXPECTED_B64.slice(0, 40));
+      expect(tool.summary.length).toBeLessThan(200);
+    }
+  });
+
+  it('browser_screenshot（response 无 mimeType）：inline_data 注入 mimeType 后仍可出图', () => {
+    const events: EventDto[] = [
+      ev(1n, 'tool_call', 2, null, codecMeta([{ name: 'browser_screenshot', args: {}, id: 'fc-2' }])),
+      ev(
+        2n,
+        'tool_result',
+        2,
+        null,
+        codecMeta([
+          {
+            functionResponse: {
+              name: 'browser_screenshot',
+              response: { path: '.tool-results/s/x.png' },
+              inline_data: [{ mime_type: 'image/png', data: BYTES }],
+            },
+            id: 'fc-2',
+          },
+        ]),
+      ),
+    ];
+    const items = replayToItems(events);
+    const tool = items[0];
+    if (tool?.kind === 'tool') {
+      expect(tool.status).toBe('ok');
+      const resp = tool.response as Record<string, unknown>;
+      expect(resp['mimeType']).toBe('image/png');
+      expect(typeof resp['base64']).toBe('string');
+      // 轻量 response 其它字段保留（摘要/排障用）
+      expect(tool.summary).toContain('.tool-results/s/x.png');
+      expect(tool.summary).not.toContain(EXPECTED_B64.slice(0, 40));
+    }
+  });
+
+  it('emitCodecParts result 变体（codec role2 message 行携带 functionResponse）：同样注入 UI 视图', () => {
+    const events: EventDto[] = [
+      ev(
+        1n,
+        'message',
+        2,
+        '',
+        codecMeta([
+          {
+            functionResponse: {
+              name: 'screenshot',
+              response: { width: 8, height: 8 },
+              inline_data: [{ mime_type: 'image/png', data: BYTES }],
+            },
+            id: 'fc-3',
+          },
+        ]),
+      ),
+    ];
+    const items = replayToItems(events);
+    const tool = items.find((it) => it.kind === 'tool');
+    expect(tool?.kind).toBe('tool');
+    if (tool?.kind === 'tool') {
+      const resp = tool.response as Record<string, unknown>;
+      expect(resp['mimeType']).toBe('image/png');
+      expect(resp['base64']).toBe(EXPECTED_B64);
+    }
+  });
+
+  it('无 inline_data 的 codec result：response 原样（不注入 base64/mimeType）', () => {
+    const events: EventDto[] = [
+      ev(1n, 'tool_call', 2, null, codecMeta([{ name: 'shell', args: {}, id: 'fc-4' }])),
+      ev(
+        2n,
+        'tool_result',
+        2,
+        null,
+        codecMeta([
+          { functionResponse: { name: 'shell', response: { exitCode: 0, stdout: 'ok' } }, id: 'fc-4' },
+        ]),
+      ),
+    ];
+    const items = replayToItems(events);
+    const tool = items[0];
+    if (tool?.kind === 'tool') {
+      expect(tool.response).toEqual({ exitCode: 0, stdout: 'ok' });
+    }
+  });
+});

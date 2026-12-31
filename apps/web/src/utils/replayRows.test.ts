@@ -3,10 +3,12 @@ import { describe, expect, it } from 'vitest';
 import {
   businessCallIdOf,
   codecCallsOf,
+  codecPartsOf,
   codecResultsOf,
   codecThinkingOf,
   deriveResultSummary,
   deriveToolLabel,
+  inlineImageOf,
   isCodecRowMeta,
   isErrorResponse,
   isPlaceholderConfirmation,
@@ -80,6 +82,111 @@ describe('codecResultsOf FunctionResponse 提取', () => {
     expect(results[0]?.callId).toBe('fc-1');
     expect(results[0]?.response).toEqual({ error: 'boom' });
     expect(results[1]?.callId).toBe('read_file');
+    // 无 inline_data：uiResponse 缺省
+    expect('uiResponse' in (results[0] ?? {})).toBe(false);
+  });
+});
+
+// ---- item 282 C-1：codec functionResponse.inline_data → UI 视图 ----
+
+/** 真实落库形态（adk-core InlineData{}：snake_case mime_type + Vec<u8> 数字数组）。 */
+function frWithInline(
+  inline: unknown,
+  response: unknown = { width: 8, height: 8 },
+): Record<string, unknown> {
+  return { functionResponse: { name: 'screenshot', response, inline_data: inline }, id: 'fc-1' };
+}
+
+describe('inlineImageOf inline_data 首图解析（item 282 C-1）', () => {
+  it('snake_case 首图：number[] 字节 → base64（PNG 魔数字节正确）', () => {
+    const png = [137, 80, 78, 71];
+    expect(inlineImageOf({ inline_data: [{ mime_type: 'image/png', data: png }] })).toEqual({
+      mimeType: 'image/png',
+      base64: 'iVBORw==',
+    });
+  });
+
+  it('跳过非图项取首个 image/* 项；camelCase inlineData / mimeType 兼容', () => {
+    expect(
+      inlineImageOf({
+        inlineData: [
+          { mimeType: 'application/pdf', data: [1, 2] },
+          { mimeType: 'image/jpeg', data: [255, 216] },
+          { mimeType: 'image/png', data: [137] },
+        ],
+      }),
+    ).toEqual({ mimeType: 'image/jpeg', base64: btoa(String.fromCharCode(255, 216)) });
+  });
+
+  it('空数组 / 无 inline_data / 非数组 / 非图 / 空字节 / malformed 一律 null', () => {
+    expect(inlineImageOf({})).toBeNull();
+    expect(inlineImageOf({ inline_data: [] })).toBeNull();
+    expect(inlineImageOf({ inline_data: 'not-array' })).toBeNull();
+    expect(inlineImageOf({ inline_data: [{ mime_type: 'text/plain', data: [65] }] })).toBeNull();
+    expect(inlineImageOf({ inline_data: [{ mime_type: 'image/png', data: [] }] })).toBeNull();
+    expect(inlineImageOf({ inline_data: [{ mime_type: 'image/png' }] })).toBeNull();
+    expect(inlineImageOf({ inline_data: [{ mime_type: 'image/png', data: 'abc' }] })).toBeNull();
+    // 非数值元素 → malformed 跳过该元素
+    expect(
+      inlineImageOf({ inline_data: [{ mime_type: 'image/png', data: [1, 'x', 3] }] }),
+    ).toBeNull();
+    expect(inlineImageOf({ inline_data: [null, 'str', 42] })).toBeNull();
+    // 首图 malformed 时继续看后续合法图
+    expect(
+      inlineImageOf({
+        inline_data: [
+          { mime_type: 'image/png', data: [1, 'x'] },
+          { mime_type: 'image/png', data: [65] },
+        ],
+      }),
+    ).toEqual({ mimeType: 'image/png', base64: 'QQ==' });
+  });
+
+  it('大数组分块编码（>0x8000 字节）字节正确、不栈溢出', () => {
+    const data = Array.from({ length: 40_000 }, () => 65); // 'A' × 40000
+    const img = inlineImageOf({ inline_data: [{ mime_type: 'image/png', data }] });
+    expect(img?.base64).toBe(btoa('A'.repeat(40_000)));
+    expect(img?.base64.length).toBe(Math.ceil(40_000 / 3) * 4);
+  });
+});
+
+describe('codecPartsOf / codecResultsOf 内联图 UI 视图（item 282 C-1）', () => {
+  const IMG = [{ mime_type: 'image/png', data: [137, 80, 78, 71] }];
+
+  it('有图：uiResponse = 轻量 response 全部字段 + {base64, mimeType}；原始 response 不被污染', () => {
+    const meta = rowMeta([frWithInline(IMG, { width: 8, height: 8, path: 'a.png' })]);
+    const parts = codecPartsOf(meta);
+    const part = parts[0];
+    expect(part?.type).toBe('result');
+    if (part?.type === 'result') {
+      // 原始 response 保持轻量（摘要/错误判定/模型上下文口径）
+      expect(part.response).toEqual({ width: 8, height: 8, path: 'a.png' });
+      expect(part.uiResponse).toEqual({
+        width: 8,
+        height: 8,
+        path: 'a.png',
+        base64: 'iVBORw==',
+        mimeType: 'image/png',
+      });
+    }
+    const results = codecResultsOf(meta);
+    expect(results[0]?.uiResponse).toMatchObject({ base64: 'iVBORw==', mimeType: 'image/png' });
+    expect(results[0]?.response).toEqual({ width: 8, height: 8, path: 'a.png' });
+  });
+
+  it('response 非对象（字符串/null）：uiResponse 只含 {base64, mimeType}', () => {
+    const results = codecResultsOf(rowMeta([frWithInline(IMG, 'ok')]));
+    expect(results[0]?.response).toBe('ok');
+    expect(results[0]?.uiResponse).toEqual({ base64: 'iVBORw==', mimeType: 'image/png' });
+  });
+
+  it('无图 / 非图 inline_data：不产生 uiResponse 键', () => {
+    const none = codecResultsOf(rowMeta([frWithInline(undefined)]));
+    expect('uiResponse' in (none[0] ?? {})).toBe(false);
+    const nonImage = codecResultsOf(
+      rowMeta([frWithInline([{ mime_type: 'application/pdf', data: [1, 2] }])]),
+    );
+    expect('uiResponse' in (nonImage[0] ?? {})).toBe(false);
   });
 });
 
