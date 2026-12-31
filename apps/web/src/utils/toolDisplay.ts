@@ -504,6 +504,51 @@ export function screenshotImageOf(response?: unknown): string | null {
   return null;
 }
 
+// ── 带图工具结果派生（item 282 A-1 图片折叠豁免 / A-3 缩略图共用）──
+
+/** 工具结果图片句柄：screenshot 类 = 内联 data URL；vision 编辑类 = attachments
+ *  fileId 句柄（/api/files/{id} 通道，A-3 渲染层经它取 blob；P1 仅用于折叠豁免
+ *  判定与锚点）。 */
+export interface ToolImage {
+  /** data URL（screenshot / browser_screenshot 内联图） */
+  url?: string;
+  /** attachments 行 UUID（vision_crop / vision_redact / vision_annotate 产物） */
+  fileId?: string;
+  mime: string;
+  filename?: string;
+}
+
+const SCREENSHOT_TOOLS = new Set(['screenshot', 'browser_screenshot']);
+const VISION_IMAGE_TOOLS = new Set(['vision_crop', 'vision_redact', 'vision_annotate']);
+
+/**
+ * toolImageOf：工具行是否带图 + 图片句柄（item 282 A-1；D-282-1 仅图片类豁免）。
+ * - screenshot / browser_screenshot：response {mimeType, base64} → data URL（复用
+ *   screenshotImageOf；browser_screenshot 回放经 C-1 inline_data 注入同形字段）；
+ * - vision_crop / vision_redact / vision_annotate：编辑产物响应 {fileId, filename,
+ *   mime}（image/* 才算带图）。
+ * 工具名按首段归一（回放派生标签「分类 · 细节」取 `` · `` 前段）；非带图返回 null。
+ */
+export function toolImageOf(tool: string, response?: unknown): ToolImage | null {
+  const base = (tool ?? '').trim().split(' · ')[0] ?? '';
+  if (SCREENSHOT_TOOLS.has(base)) {
+    const url = screenshotImageOf(response);
+    if (!url) return null;
+    const o = parseToolArgs(response);
+    const mime = typeof o?.['mimeType'] === 'string' ? o['mimeType'] : 'image/png';
+    return { url, mime };
+  }
+  if (VISION_IMAGE_TOOLS.has(base)) {
+    const o = parseToolArgs(response);
+    const fileId = typeof o?.['fileId'] === 'string' ? o['fileId'] : '';
+    const mime = typeof o?.['mime'] === 'string' ? o['mime'] : '';
+    if (!fileId || !mime.toLowerCase().startsWith('image/')) return null;
+    const filename = typeof o?.['filename'] === 'string' ? o['filename'] : undefined;
+    return { fileId, mime, ...(filename ? { filename } : {}) };
+  }
+  return null;
+}
+
 
 /** todo 清单项（ZCode 逆向契约：content/step/title/text/activeForm 字段兜底、
  *  status 归一 pending|in_progress|completed、priority 可选透传）。 */

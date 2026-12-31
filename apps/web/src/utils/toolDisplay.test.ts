@@ -20,6 +20,7 @@ import {
   runningLabel,
   shellCommand,
   toolBodyKind,
+  toolImageOf,
   toolKindLabel,
   toolStatsText,
   toolSummaryText,
@@ -452,5 +453,42 @@ describe('diffCountsOf diff 增删计数（diffCount「+N / −N」数据源）'
     ).toBeNull();
     expect(diffCountsOf([])).toBeNull();
     expect(diffCountsOf(null)).toBeNull();
+  });
+});
+
+describe('toolImageOf 带图工具结果派生（item 282 A-1 折叠豁免 / 仅图片类）', () => {
+  const B64 = 'A'.repeat(200);
+
+  it('screenshot / browser_screenshot：{mimeType, base64} → data URL（窄 base64 不够长不算图）', () => {
+    expect(toolImageOf('screenshot', { mimeType: 'image/png', base64: B64 })).toEqual({
+      url: `data:image/png;base64,${B64}`,
+      mime: 'image/png',
+    });
+    expect(toolImageOf('browser_screenshot', { mimeType: 'image/jpeg', base64: B64 })).toMatchObject(
+      { mime: 'image/jpeg' },
+    );
+    // 回放派生标签（首段归一）
+    expect(toolImageOf('screenshot · 详情', { mimeType: 'image/png', base64: B64 })).not.toBeNull();
+    // 缺 base64 / 过短 / 非图 mime / 无 response → null
+    expect(toolImageOf('screenshot', { mimeType: 'image/png', base64: 'short' })).toBeNull();
+    expect(toolImageOf('screenshot', { mimeType: 'text/plain', base64: B64 })).toBeNull();
+    expect(toolImageOf('screenshot', undefined)).toBeNull();
+  });
+
+  it('vision_crop/redact/annotate：{fileId, filename, mime} → fileId 句柄；非图/缺 fileId → null', () => {
+    for (const name of ['vision_crop', 'vision_redact', 'vision_annotate']) {
+      expect(
+        toolImageOf(name, { fileId: 'f-1', filename: 'vision-crop-1.png', mime: 'image/png' }),
+      ).toEqual({ fileId: 'f-1', mime: 'image/png', filename: 'vision-crop-1.png' });
+    }
+    expect(toolImageOf('vision_crop', { filename: 'x.png', mime: 'image/png' })).toBeNull();
+    expect(toolImageOf('vision_crop', { fileId: 'f-1', mime: 'application/pdf' })).toBeNull();
+    expect(toolImageOf('vision_describe', { fileId: 'f-1', mime: 'image/png' })).toBeNull();
+  });
+
+  it('非带图工具 / 空名 / 畸形 response → null', () => {
+    expect(toolImageOf('shell', { base64: B64, mimeType: 'image/png' })).toBeNull();
+    expect(toolImageOf('', { fileId: 'f-1', mime: 'image/png' })).toBeNull();
+    expect(toolImageOf('screenshot', 'not-json')).toBeNull();
   });
 });
