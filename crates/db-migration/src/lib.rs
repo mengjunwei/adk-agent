@@ -23,6 +23,7 @@ mod m20261220_000002_team_attribution;
 mod m20261225_000001_plugin_archive_link;
 mod m20261229_000001_project_workspace;
 mod m20261231_000001_workspace_checkpoints;
+pub mod m20261231_000002_board_target_text;
 
 use sea_orm_migration::MigratorTrait;
 use util::{AppError, AppResult};
@@ -68,6 +69,9 @@ impl MigratorTrait for Migrator {
             // P2-C1 检查点指针表：workspace_checkpoints 一行/project（epoch 围栏
             // CAS 只进不退的载体——先 S3 put 后指针 CAS 写序的指针面）
             Box::new(m20261231_000001_workspace_checkpoints::Migration),
+            // DF-2：board 订阅 target 列 uuid/BINARY(16) → VARCHAR(64)（存量库
+            // ALTER；新装库由 board 迁移直建文本型，本迁移幂等同型）
+            Box::new(m20261231_000002_board_target_text::Migration),
         ]
     }
 }

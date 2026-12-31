@@ -150,21 +150,35 @@ fn create_board_subscriptions(backend: DatabaseBackend) -> String {
 
 fn subscription_table(backend: DatabaseBackend, table: &str) -> String {
     let id = uuid_column_type(backend);
+    // DF-2 缺陷修复（QA P2-D F15）：target 列是频道名文本（kind=0，≤64 字符）或
+    // 线程 root 帖 UUID 文本（kind=1，36 字符），与 board_channels.name 同型
+    // VARCHAR(64)。原按 uuid_column_type 建 PG uuid / MySQL BINARY(16)，频道名
+    // 写入必败（PG `column "target" is of type uuid but expression is of type text`；
+    // 通知查询 `uuid = text` 运算符缺失）——存量库由追加迁移
+    // m20261231_000002_board_target_text 修正列型（新装路径本处直建文本型）。
+    let target_type = target_column_type(backend);
     stmt(
         backend,
         &format!(
             "CREATE TABLE {table} (\
              board_id {id} NOT NULL, \
              target_kind SMALLINT NOT NULL CHECK (target_kind IN (0, 1)), \
-             target {id} NOT NULL, \
+             target {target_type} NOT NULL, \
              agent VARCHAR(64) NOT NULL, \
              created_at {ts} NOT NULL, \
              PRIMARY KEY (board_id, target_kind, target, agent))",
             id = id,
+            target_type = target_type,
             ts = timestamp_type(backend),
             table = table,
         ),
     )
+}
+
+/// 订阅目标列型：与 `board_channels.name` 同型（PG/MySQL VARCHAR(64)，SQLite TEXT
+/// 亲和——均文本域；MySQL 主键含 target 列，TEXT 不能直接作主键，故非 TEXT）。
+fn target_column_type(_backend: DatabaseBackend) -> &'static str {
+    "VARCHAR(64)"
 }
 
 /// pending_injections：待注入通知队列（at-most-once 投递；kind CHECK 留扩展位）。
