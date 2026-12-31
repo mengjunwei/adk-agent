@@ -1,6 +1,6 @@
 // 会话流渲染编排纯函数测试：噪声过滤 + 相邻折叠分组边界。
 import { describe, expect, it } from 'vitest';
-import { deriveRenderItems, formatLiveElapsed, formatWorkDuration } from '@/utils/chatFlow';
+import { deriveRenderItems, formatLiveElapsed, formatWorkDuration, isMediaRow } from '@/utils/chatFlow';
 import type { UiItem } from '@/state/chat';
 
 function tool(
@@ -1086,5 +1086,159 @@ describe('deriveRenderItems 思考行与摘要组（参照 Vhn / Jhn / l2e 尾�
     ]);
     // 缺省（开关开）：全量思考行
     expect(reasoningIds(deriveRenderItems(items, expanded))).toEqual(['r1', 'r2', 'r3']);
+  });
+});
+
+describe('deriveRenderItems 图片媒体行折叠豁免（item 282 A-1 / D-282-1 仅图片类）', () => {
+  function head(id: string): UiItem {
+    return { kind: 'turn_head', id, state: 'done', durationMs: 45_000 };
+  }
+  const B64 = 'A'.repeat(200);
+  function imgArtifact(id: string): UiItem {
+    return {
+      kind: 'artifact',
+      id,
+      objectKey: '',
+      digest: 'd'.repeat(64),
+      filename: 'vision-crop-1.png',
+      mime: 'image/png',
+      size: 2048,
+      fileId: 'file-1',
+    };
+  }
+  function mdArtifact(id: string): UiItem {
+    return {
+      kind: 'artifact',
+      id,
+      objectKey: '',
+      digest: 'd'.repeat(64),
+      filename: 'report.md',
+      mime: 'text/markdown',
+      size: 300,
+      fileId: 'file-2',
+    };
+  }
+  function shotTool(id: string): UiItem {
+    return {
+      kind: 'tool',
+      id,
+      callId: id,
+      tool: 'screenshot',
+      status: 'ok',
+      summary: '',
+      response: { mimeType: 'image/png', width: 8, height: 8, base64: B64 },
+    };
+  }
+  function visionTool(id: string): UiItem {
+    return {
+      kind: 'tool',
+      id,
+      callId: id,
+      tool: 'vision_crop',
+      status: 'ok',
+      summary: '',
+      response: { fileId: 'file-3', filename: 'vision-crop-2.png', mime: 'image/png', size: 9 },
+    };
+  }
+  function shellTool(id: string): UiItem {
+    return {
+      kind: 'tool',
+      id,
+      callId: id,
+      tool: 'shell',
+      status: 'ok',
+      summary: '',
+      response: { exitCode: 0, stdout: 'ok' },
+    };
+  }
+
+  it('完成轮不展开：图片产物卡恒显（history 落位），非图产物仍折叠', () => {
+    const items = [
+      head('th1'),
+      msg('u1', 'user', '裁一张图'),
+      imgArtifact('art-img'),
+      mdArtifact('art-md'),
+      msg('a1', 'assistant', '处理完成'),
+    ];
+    const collapsed = deriveRenderItems(items);
+    // 收起态只留：用户行、状态头、图片产物卡、最终正文、操作条（md 产物折进历史）
+    expect(collapsed.map((r) => r.key)).toEqual(['u1', 'th1', 'art-img', 'a1', 'th1:actions']);
+    const art = collapsed.find((r) => r.key === 'art-img');
+    expect(art?.kind).toBe('single');
+    expect(art?.wrap).toMatchObject({ role: 'history', segKey: 'th1' });
+    // 状态头仍可折叠（历史非空）
+    expect(collapsed.find((r) => r.key === 'th1')?.wrap?.collapsible).toBe(true);
+    // 展开态：图片卡在整体块内同样只出现一次（展开/收起同源不重复）
+    const expanded = deriveRenderItems(items, { expandedSegs: new Set(['th1']) });
+    const block = expanded.find((r) => r.kind === 'turnBlock');
+    expect(block?.kind).toBe('turnBlock');
+    if (block?.kind === 'turnBlock') {
+      expect(block.rows.map((r) => r.key)).toEqual(['art-img', 'art-md']);
+    }
+    expect(expanded.filter((r) => r.key === 'art-img')).toHaveLength(0);
+  });
+
+  it('实时 ArtifactCreated 晚于最终正文（after 区竞态）：图片产物仍恒显，非图折叠', () => {
+    const items = [
+      head('th1'),
+      msg('u1', 'user', '做图'),
+      msg('a1', 'assistant', '已生成'),
+      imgArtifact('art-late'),
+      mdArtifact('art-md-late'),
+    ];
+    const collapsed = deriveRenderItems(items);
+    expect(collapsed.map((r) => r.key)).toEqual(['u1', 'th1', 'a1', 'art-late', 'th1:actions']);
+    expect(collapsed.find((r) => r.key === 'art-late')?.wrap).toMatchObject({
+      role: 'history',
+      segKey: 'th1',
+    });
+    expect(collapsed.some((r) => r.key === 'art-md-late')).toBe(false);
+  });
+
+  it('带图工具行恒显（screenshot 内联 / vision 产物 fileId），非图工具仍折叠', () => {
+    const items = [
+      head('th1'),
+      msg('u1', 'user', '截图并裁剪'),
+      shotTool('t-shot'),
+      visionTool('t-vision'),
+      shellTool('t-shell'),
+      msg('a1', 'assistant', '完成'),
+    ];
+    const collapsed = deriveRenderItems(items);
+    expect(collapsed.map((r) => r.key)).toEqual([
+      'u1',
+      'th1',
+      't-shot',
+      't-vision',
+      'a1',
+      'th1:actions',
+    ]);
+    expect(collapsed.find((r) => r.key === 't-shot')?.wrap?.role).toBe('history');
+    expect(collapsed.find((r) => r.key === 't-vision')?.wrap?.role).toBe('history');
+    // 展开态：非图工具回到块内（同源不重复）
+    const expanded = deriveRenderItems(items, { expandedSegs: new Set(['th1']) });
+    const block = expanded.find((r) => r.kind === 'turnBlock');
+    if (block?.kind === 'turnBlock') {
+      expect(block.rows.map((r) => r.key)).toEqual(['t-shot', 't-vision', 't-shell']);
+    }
+  });
+
+  it('isMediaRow 谓词：仅图片产物与带图工具行命中', () => {
+    const single = (item: UiItem) => ({ kind: 'single' as const, item, key: item.id });
+    expect(isMediaRow(single(imgArtifact('a')))).toBe(true);
+    expect(isMediaRow(single(mdArtifact('a')))).toBe(false);
+    expect(isMediaRow(single(shotTool('t')))).toBe(true);
+    expect(isMediaRow(single(visionTool('t')))).toBe(true);
+    expect(isMediaRow(single(shellTool('t')))).toBe(false);
+    expect(isMediaRow(single(head('th')))).toBe(false);
+    expect(isMediaRow(single(msg('u', 'user', 'x')))).toBe(false);
+    // 非 single 行（组/块/操作条）不命中
+    expect(
+      isMediaRow({
+        kind: 'toolGroup',
+        key: 'g',
+        items: [shellTool('t1'), shellTool('t2')] as never,
+      }),
+    ).toBe(false);
   });
 });

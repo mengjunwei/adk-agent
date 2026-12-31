@@ -11,7 +11,7 @@
 import type { ToolCallItem, TurnHeadItem, UiItem } from '@/state/chat';
 import { isBoardDigestOnly } from '@/utils/boardDigest';
 import { parseSubagentNotice } from '@/utils/subagentNotice';
-import { isNoiseTool } from '@/utils/toolDisplay';
+import { isNoiseTool, toolImageOf } from '@/utils/toolDisplay';
 import { mergeSubagentPolls, subagentToolFamily } from '@/utils/subagentRows';
 import { isGroupableRow, type GroupItem } from '@/utils/summaryGroup';
 import { splitTurnSegments, type TurnSegment } from '@/utils/turnSegments';
@@ -182,6 +182,21 @@ function isUserInputRow(row: RenderItem): boolean {
   return row.kind === 'single' && row.item.kind === 'message' && row.item.role === 'user';
 }
 
+/**
+ * 图片媒体行判定（item 282 A-1 折叠豁免，D-282-1 仅图片类）：
+ * 1. 图片产物卡（artifact 且 mime image/*）；
+ * 2. 带图工具行（screenshot / browser_screenshot 内联 data URL、vision_crop/
+ *    redact/annotate 产物 fileId——判定单一出口 toolImageOf）。
+ * 非图产物（md/pdf 胶囊）与非图工具行返回 false（仍随工作过程折叠）。导出供测。
+ */
+export function isMediaRow(row: RenderItem): boolean {
+  if (row.kind !== 'single') return false;
+  const it = row.item;
+  if (it.kind === 'artifact') return (it.mime ?? '').toLowerCase().startsWith('image/');
+  if (it.kind === 'tool') return toolImageOf(it.tool, it.response) !== null;
+  return false;
+}
+
 /** 「显示思考过程」关闭时的行滤（参照 k0 + lze）：每轮只留第一条思考行。滤在
  *  摘要组聚合之前——余下的工具行照常成组，不会因抽走思考而断成多组。 */
 function keepFirstReasoning(rows: UiItem[]): UiItem[] {
@@ -231,10 +246,15 @@ function segmentRows(
   const expanded = !!opts?.expandedSegs?.has(seg.key);
   // 有最新正文且非运行中才是可折叠形态（参照 collapsible 条件）
   const foldable = hasFinal && !running;
-  // 收起态历史区只留错误行与用户输入行（其余折进状态头）：用户输入不是工作
-  // 历史——不随块折叠（真机缺陷：挂起轮的用户消息折进历史后整行消失/被收窄）
+  // 收起态历史区只留错误行、用户输入行与图片媒体行（其余折进状态头）：用户输入
+  // 不是工作历史——不随块折叠（真机缺陷：挂起轮的用户消息折进历史后整行消失/
+  // 被收窄）；图片产物/带图工具行零操作可见（item 282 A-1——完成轮不展开「已
+  // 工作 N 秒」即见缩略图；非图产物与非图工具仍折叠）。同一谓词作用于 before/
+  // after 两区（实时 ArtifactCreated 晚到落在正文之后同样恒显）
   const visible = (rows: RenderItem[]) =>
-    !foldable || expanded ? rows : rows.filter((r) => isErrorRow(r) || isUserInputRow(r));
+    !foldable || expanded
+      ? rows
+      : rows.filter((r) => isErrorRow(r) || isUserInputRow(r) || isMediaRow(r));
   const placed: { row: RenderItem; role: SegWrap['role'] }[] = [];
   const place = (rows: RenderItem[], role: SegWrap['role']) => {
     for (const row of rows) {

@@ -47,7 +47,17 @@ export type CodecPart =
   | { type: 'thinking'; text: string }
   | { type: 'text'; text: string }
   | { type: 'call'; callId: string; name: string; argsText: string }
-  | { type: 'result'; callId: string; name: string; response: unknown };
+  | {
+      type: 'result';
+      callId: string;
+      name: string;
+      response: unknown;
+      /** 带内联图（functionResponse.inline_data）时的 UI 视图：轻量 response 合并
+       * {base64, mimeType}（item 282 C-1）——展示层经它拿到与实时 SSE 同形的
+       * {mimeType, base64}（screenshotImageOf 直出 data URL）；原始 response 仍是
+       * 摘要/错误判定与模型上下文口径。无图时缺省。 */
+      uiResponse?: unknown;
+    };
 
 function callIdOf(id: unknown, fallback: string): string {
   return str(id) || fallback;
@@ -63,6 +73,52 @@ function argsTextOf(args: unknown): string {
     }
   }
   return '';
+}
+
+/**
+ * codec FunctionResponse part 的 inline_data 首图解析（item 282 C-1）：
+ * adk-core InlineData 落库形态 `{mime_type, data: number[]}`（snake_case 真实
+ * 形态；防御性兼看 camelCase `inlineData` / `mimeType`）。取 inline_data 数组
+ * 首个 mime 以 image/ 开头且字节非空的元素；字节以 ~0x8000 分块 String.fromCharCode
+ * + btoa 编码（防大数组 apply 栈溢出）。无图 / 空数组 / malformed → null。
+ */
+export function inlineImageOf(
+  fr: Record<string, unknown>,
+): { mimeType: string; base64: string } | null {
+  const raw = fr['inline_data'] ?? fr['inlineData'];
+  if (!Array.isArray(raw)) return null;
+  for (const item of raw) {
+    const o = asObject(item);
+    if (!o) continue;
+    const mime = str(o['mime_type']) || str(o['mimeType']);
+    if (!mime.toLowerCase().startsWith('image/')) continue;
+    const base64 = base64OfBytes(o['data']);
+    if (!base64) continue;
+    return { mimeType: mime, base64 };
+  }
+  return null;
+}
+
+/** number[] 字节 → base64（分块编码防栈溢出；非数值元素视为 malformed 返回 null）。 */
+function base64OfBytes(data: unknown): string | null {
+  if (!Array.isArray(data) || data.length === 0) return null;
+  const CHUNK = 0x8000;
+  let binary = '';
+  for (let i = 0; i < data.length; i += CHUNK) {
+    const end = Math.min(i + CHUNK, data.length);
+    let s = '';
+    for (let j = i; j < end; j++) {
+      const b = data[j];
+      if (typeof b !== 'number' || !Number.isFinite(b)) return null;
+      s += String.fromCharCode(b & 0xff);
+    }
+    binary += s;
+  }
+  try {
+    return btoa(binary);
+  } catch {
+    return null;
+  }
 }
 
 /** 提取 codec 行 meta.parts 的有序切片（非 codec 行 / 无 parts → 空数组）。 */
@@ -95,11 +151,19 @@ export function codecPartsOf(meta: unknown): CodecPart[] {
     const fr = asObject(o['functionResponse']);
     if (fr) {
       const name = str(fr['name']);
+      const response = fr['response'];
+      const img = inlineImageOf(fr);
+      // UI 视图：轻量 response 全部字段保留 + 注入与实时 SSE 同形的
+      // {base64, mimeType}（screenshotImageOf 直出）；response 非对象时只给图字段
+      const uiResponse: unknown = img
+        ? { ...(asObject(response) ?? {}), base64: img.base64, mimeType: img.mimeType }
+        : undefined;
       out.push({
         type: 'result',
         callId: callIdOf(o['id'], name || 'unknown'),
         name: name || 'unknown',
-        response: fr['response'],
+        response,
+        ...(uiResponse !== undefined ? { uiResponse } : {}),
       });
     }
   }
@@ -119,12 +183,23 @@ export interface CodecFunctionResponse {
   callId: string;
   name: string;
   response: unknown;
+  /** 带内联图时的 UI 视图（见 CodecPart result.uiResponse）；无图缺省。 */
+  uiResponse?: unknown;
 }
 
 /** 提取 codec 行 meta.parts 里的全部 FunctionResponse part（callId 回退同 FunctionCall）。 */
 export function codecResultsOf(meta: unknown): CodecFunctionResponse[] {
   return codecPartsOf(meta).flatMap((p) =>
-    p.type === 'result' ? [{ callId: p.callId, name: p.name, response: p.response }] : [],
+    p.type === 'result'
+      ? [
+          {
+            callId: p.callId,
+            name: p.name,
+            response: p.response,
+            ...(p.uiResponse !== undefined ? { uiResponse: p.uiResponse } : {}),
+          },
+        ]
+      : [],
   );
 }
 

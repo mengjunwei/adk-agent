@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
 import { Markdown } from '@/components/markdown';
+import { ImageLightbox } from '@/components/ImageLightbox';
 import type { MessageAttachment, MessageItem } from '@/state/chat';
 import { parseSubagentNotice } from '@/utils/subagentNotice';
 import { splitBoardInjected, type BoardEnvelope } from '@/utils/boardDigest';
@@ -34,23 +34,16 @@ import { msg } from '@/feedback';
  * 空行守卫：无正文不渲染（流式空正文同）。
  */
 
-/** 图片放大查看（轻量模态）：portal 到 body——虚拟滚动行容器带 transform，
- * 行内 fixed 会被该 transform 劫持为定位上下文，必须逃逸出列表层。点击遮罩关闭。 */
+/** 图片放大查看（轻量模态）：共享组件 ImageLightbox 的薄包装（item 282 A-2——
+ * 与产物卡共用同一 lightbox；保持 data-testid="attachment-lightbox" 不变）。 */
 function AttachmentLightbox(props: { att: MessageAttachment; onClose(): void }) {
-  return createPortal(
-    <div
-      data-testid="attachment-lightbox"
-      className="fixed inset-0 z-50 flex cursor-zoom-out items-center justify-center bg-black/75 p-6"
-      onClick={props.onClose}
-    >
-      <img
-        src={props.att.url}
-        alt={props.att.name}
-        className="max-h-[85vh] max-w-[85vw] cursor-default rounded-[var(--radius)] object-contain shadow-[0_8px_40px_rgba(0,0,0,0.6)]"
-        onClick={(e) => e.stopPropagation()}
-      />
-    </div>,
-    document.body,
+  return (
+    <ImageLightbox
+      url={props.att.url ?? ''}
+      alt={props.att.name}
+      onClose={props.onClose}
+      testId="attachment-lightbox"
+    />
   );
 }
 

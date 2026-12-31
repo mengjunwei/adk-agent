@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { ImageLightbox } from '@/components/ImageLightbox';
 import type { ArtifactItem } from '@/state/chat';
 
 /**
@@ -73,6 +74,8 @@ export function ArtifactCard(props: { item: ArtifactItem }) {
   // 图片预览 objectURL（Bearer fetch → blob——img 标签带不了 Authorization 头；
   // 组件卸载 revoke 防泄漏）。下载链接同 objectURL（当轮有效）
   const [url, setUrl] = useState<string | null>(null);
+  // 放大查看模态（item 282 A-2：共享 ImageLightbox——不再 target=_blank 开新标签）
+  const [zoomed, setZoomed] = useState(false);
   useEffect(() => {
     if (!hasFile) return; // 无 fileId（旧事件形态）无下载/预览通道
     let alive = true;
@@ -105,16 +108,22 @@ export function ArtifactCard(props: { item: ArtifactItem }) {
       className="my-1.5 max-w-[88%] overflow-hidden rounded-[var(--radius)] border border-[var(--border)] border-l-[3px] border-l-[var(--accent)] bg-[var(--tool-bg)] text-sm [box-shadow:var(--shadow-sm),var(--edge-hi)]"
       data-testid="artifact-card"
     >
-      {/* 图片产物内联预览（点击新标签页放大——blob URL 指向原字节） */}
+      {/* 图片产物缩略图（item 282 A-2：点击开共享 lightbox 放大——不再新标签页；
+          缩略图限高 ~200px 避免 320px 大图挤占消息流） */}
       {isImage && url ? (
-        <a href={url} target="_blank" rel="noreferrer" className="block border-b border-[var(--border)]">
+        <button
+          type="button"
+          aria-label={`放大预览 ${filename}`}
+          className="block w-full cursor-zoom-in border-0 border-b border-[var(--border)] p-0"
+          onClick={() => setZoomed(true)}
+        >
           <img
             src={url}
             alt={filename}
-            className="max-h-[320px] w-full cursor-zoom-in object-contain"
+            className="max-h-[200px] w-full object-contain"
             data-testid="artifact-preview"
           />
-        </a>
+        </button>
       ) : null}
       <div className="flex items-center gap-2.5 px-3.5 py-2">
         {/* 产物图标（mime 分流） */}
@@ -143,6 +152,15 @@ export function ArtifactCard(props: { item: ArtifactItem }) {
           </a>
         ) : null}
       </div>
+      {zoomed && url ? (
+        <ImageLightbox
+          url={url}
+          alt={filename}
+          onClose={() => setZoomed(false)}
+          testId="artifact-lightbox"
+          downloadName={filename}
+        />
+      ) : null}
     </div>
   );
 }

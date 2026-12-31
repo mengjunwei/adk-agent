@@ -1,7 +1,7 @@
 // ArtifactCard 渲染测试（审计 P2 + 后端联动批 4）：filename/mime/size 元信息、
 // mime 分流图标、下载钮（fileId + blob objectURL——jsdom fetch mock）与旧形态
 // 兜底（filename 缺席回落 objectKey 末段）。
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ArtifactCard } from '@/components/ArtifactCard';
 import type { ArtifactItem } from '@/state/chat';
@@ -61,6 +61,52 @@ describe('ArtifactCard 产物卡（批 4 完整形态）', () => {
     expect(screen.getByTestId('artifact-preview')).toBeInTheDocument();
     const dl = screen.getByTestId('artifact-download');
     expect(dl).toHaveAttribute('download', 'shot.png');
+  });
+
+  it('图片预览点击开共享 ImageLightbox（不再 target=_blank）：ESC / 遮罩关闭 + 下载钮齐备', async () => {
+    const blob = new Blob(['png-bytes'], { type: 'image/png' });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({ ok: true, blob: () => Promise.resolve(blob) }),
+    );
+    render(
+      <ArtifactCard
+        item={{ ...item, filename: 'shot.png', mime: 'image/png', size: 9, fileId: 'file-7' }}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('artifact-preview')).toBeInTheDocument();
+    });
+    // 预览不再是新标签页链接
+    const previewImg = screen.getByTestId('artifact-preview');
+    expect(previewImg.closest('a')).toBeNull();
+    expect(previewImg.className).toContain('max-h-[200px]');
+    // 默认无 lightbox；点击预览打开
+    expect(screen.queryByTestId('artifact-lightbox')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '放大预览 shot.png' }));
+    const lightbox = screen.getByTestId('artifact-lightbox');
+    const big = lightbox.querySelector('img');
+    expect(big).toHaveAttribute('alt', 'shot.png');
+    expect(big).toHaveAttribute('src', previewImg.getAttribute('src'));
+    expect(big?.className).toContain('max-h-[85vh]');
+    expect(big?.className).toContain('max-w-[85vw]');
+    // lightbox 内下载钮（复用 blob objectURL `<a download>`）
+    const dlInBox = screen.getByTestId('lightbox-download');
+    expect(dlInBox).toHaveAttribute('download', 'shot.png');
+    expect(dlInBox).toHaveAttribute('href', previewImg.getAttribute('src'));
+    // 点下载钮不关闭 lightbox（stopPropagation）；preventDefault 拦住 jsdom 的
+    // 真实导航告警（组件侧不 preventDefault——浏览器要发起下载）
+    dlInBox.addEventListener('click', (e) => e.preventDefault(), { once: true });
+    fireEvent.click(dlInBox);
+    expect(screen.getByTestId('artifact-lightbox')).toBeInTheDocument();
+    // ESC 关闭
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('artifact-lightbox')).not.toBeInTheDocument();
+    // 再开 → 点遮罩关闭；卡面下载钮仍在
+    fireEvent.click(screen.getByRole('button', { name: '放大预览 shot.png' }));
+    fireEvent.click(screen.getByTestId('artifact-lightbox'));
+    expect(screen.queryByTestId('artifact-lightbox')).not.toBeInTheDocument();
+    expect(screen.getByTestId('artifact-download')).toHaveAttribute('download', 'shot.png');
   });
 
   it('非图片产物：无预览，下载钮在（fetch blob 通用通道）', async () => {

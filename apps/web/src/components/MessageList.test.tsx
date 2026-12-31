@@ -1362,3 +1362,83 @@ describe('MessageList 展开态折叠历史内嵌块（用户裁定：展开的�
     expect(screen.queryByTestId('turn-block')).toBeNull();
   });
 });
+
+// ---- item 282 A-1/A-2：完成轮收起态图片媒体行恒显（零操作见缩略图） ----
+describe('MessageList 完成轮图片媒体行折叠豁免（item 282 A-1/A-2）', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+  const finalMsg: UiItem = { kind: 'message', id: 'a1', role: 'assistant', text: '已生成图片' };
+  const userMsg: UiItem = { kind: 'message', id: 'u1', role: 'user', text: '帮我裁一张图' };
+  const head: UiItem = { kind: 'turn_head', id: 'th1', state: 'done', durationMs: 12_000 };
+
+  it('完成轮不展开「已工作 N 秒」：图片产物卡 + 缩略图直接可见', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        blob: () => Promise.resolve(new Blob(['png'], { type: 'image/png' })),
+      }),
+    );
+    const items: UiItem[] = [
+      head,
+      userMsg,
+      {
+        kind: 'artifact',
+        id: 'art-img',
+        objectKey: '',
+        digest: 'd'.repeat(64),
+        filename: 'vision-crop-1.png',
+        mime: 'image/png',
+        size: 2048,
+        fileId: 'f-1',
+      },
+      finalMsg,
+    ];
+    render(<MessageList items={items} />);
+    // 收起态（无 turn-block）：产物卡仍在流内
+    expect(screen.queryByTestId('turn-block')).toBeNull();
+    expect(screen.getByTestId('artifact-card')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByTestId('artifact-preview')).toBeInTheDocument();
+    });
+    expect(screen.getByText('已生成图片')).toBeInTheDocument();
+  });
+
+  it('完成轮收起态：screenshot 工具行恒显（tool-card-shot 图直接可见），非图产物仍折叠', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        blob: () => Promise.resolve(new Blob(['png'], { type: 'image/png' })),
+      }),
+    );
+    const shot: UiItem = {
+      kind: 'tool',
+      id: 't-shot',
+      callId: 't-shot',
+      tool: 'screenshot',
+      status: 'ok',
+      summary: '',
+      response: { mimeType: 'image/png', width: 8, height: 8, base64: 'A'.repeat(200) },
+    };
+    const md: UiItem = {
+      kind: 'artifact',
+      id: 'art-md',
+      objectKey: '',
+      digest: 'd'.repeat(64),
+      filename: 'report.md',
+      mime: 'text/markdown',
+      size: 300,
+      fileId: 'f-2',
+    };
+    render(<MessageList items={[head, userMsg, shot, md, finalMsg]} />);
+    expect(screen.queryByTestId('turn-block')).toBeNull();
+    // 带图工具卡保留（shot 图不进展开体，常显）
+    expect(screen.getByTestId('tool-card-shot')).toBeInTheDocument();
+    // 非图产物折进历史（收起态不渲染卡）
+    expect(screen.queryByTestId('artifact-card')).toBeNull();
+    // 状态头仍可折叠（历史非空）
+    expect(screen.getByRole('button', { name: '展开本轮工作过程' })).toBeInTheDocument();
+  });
+});
