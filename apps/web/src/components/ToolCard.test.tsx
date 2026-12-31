@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetToolExpandMemo, ToolCard } from '@/components/ToolCard';
@@ -27,6 +27,7 @@ beforeEach(() => {
 afterEach(() => {
   writeText.mockClear();
   vi.useRealTimers();
+  vi.unstubAllGlobals();
   // 模块级展开态记忆是跨用例共享状态：每用例后清空防污染（"展开不收起"用例的
   // 残留会让后续"默认收起"断言翻车——同 item.id 复用）
   resetToolExpandMemo();
@@ -583,6 +584,94 @@ describe('ToolCard 响应结构化能力（shell exit 码 / diff 视图 / 截图
     expect(img!.getAttribute('src')).toContain('data:image/png;base64,');
     // 图片常显：无需展开卡体
     expect(screen.queryByTestId('tool-card-body')).not.toBeInTheDocument();
+  });
+
+  it('vision_crop 产物 fileId：共享字节通道拉 blob → 缩略图常显（折叠体外）+ 点击开 ImageLightbox', async () => {
+    const blob = new Blob(['png-bytes'], { type: 'image/png' });
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, blob: () => Promise.resolve(blob) });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      render(
+        <ToolCard
+          item={{
+            ...item({ tool: 'vision_crop', status: 'ok', summary: '{"fileId":"f-v1"}' }),
+            response: {
+              fileId: 'f-v1',
+              filename: 'vision-crop-1.png',
+              mime: 'image/png',
+              size: 9,
+              digest: 'sha256:abc',
+            },
+          }}
+        />,
+      );
+      await waitFor(() => {
+        expect(screen.getByTestId('tool-card-vision-image')).toBeInTheDocument();
+      });
+      expect(fetchMock).toHaveBeenCalledWith('/api/files/f-v1', { headers: undefined });
+      const img = screen.getByTestId('tool-card-vision-image') as HTMLImageElement;
+      expect(img.getAttribute('src')).toContain('blob:');
+      expect(img).toHaveAttribute('alt', 'vision-crop-1.png');
+      // 缩略图在折叠体外：未展开也有，且不在展开体里
+      expect(screen.queryByTestId('tool-card-body')).not.toBeInTheDocument();
+      expect(screen.getByTestId('tool-card-vision').closest('[data-testid="tool-card-body"]')).toBeNull();
+      // 点击开共享 lightbox（ESC / 遮罩关闭）
+      fireEvent.click(screen.getByRole('button', { name: '放大预览 vision-crop-1.png' }));
+      const lightbox = screen.getByTestId('tool-card-vision-lightbox');
+      expect(lightbox.querySelector('img')).toHaveAttribute('src', img.getAttribute('src'));
+      expect(screen.getByTestId('lightbox-download')).toHaveAttribute('download', 'vision-crop-1.png');
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(screen.queryByTestId('tool-card-vision-lightbox')).not.toBeInTheDocument();
+      // 结果摘要段仍保留（展开体里的 JSON 含 fileId——此处断言 summary 文本仍在 head title）
+      expect(screen.getByTestId('tool-card-head')).toHaveAttribute('title');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('vision_redact fetch 失败（403 等）：不渲染缩略图、卡面回落纯文本不破版', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, blob: () => Promise.reject() }));
+    try {
+      render(
+        <ToolCard
+          item={{
+            ...item({ tool: 'vision_redact', status: 'ok' }),
+            response: { fileId: 'f-v2', filename: 'vision-redact-1.png', mime: 'image/png' },
+          }}
+        />,
+      );
+      // 等异步 fetch 落定
+      await waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/files/f-v2', { headers: undefined }));
+      expect(screen.queryByTestId('tool-card-vision-image')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('tool-card-vision')).not.toBeInTheDocument();
+      // 摘要行仍正常
+      expect(screen.getByTestId('tool-card-head')).toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('回放形态（仅 response 带 fileId 的 vision_annotate）：同样出缩略图', async () => {
+    const blob = new Blob(['png-bytes'], { type: 'image/png' });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({ ok: true, blob: () => Promise.resolve(blob) }),
+    );
+    try {
+      render(
+        <ToolCard
+          item={{
+            ...item({ id: 'o-7', tool: 'vision_annotate', status: 'ok' }),
+            response: { fileId: 'f-v3', filename: 'vision-annotate-1.png', mime: 'image/png' },
+          }}
+        />,
+      );
+      await waitFor(() => {
+        expect(screen.getByTestId('tool-card-vision-image')).toBeInTheDocument();
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

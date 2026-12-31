@@ -27,11 +27,14 @@ import {
   shellCommand,
   shellExitCode,
   toolBodyKind,
+  toolImageOf,
   toolKindLabel,
   toolSummaryText,
   toolTitle,
   todoItemsOf,
 } from '@/utils/toolDisplay';
+import { useAttachmentBlob } from '@/utils/useAttachmentBlob';
+import { ImageLightbox } from '@/components/ImageLightbox';
 import { TodoCard } from '@/components/TodoCard';
 import { ToolIcon, mcpSourceOf } from '@/utils/toolIcon';
 import {
@@ -194,6 +197,47 @@ function DetailSection(props: {
 }
 
 /**
+ * vision 产物缩略图（item 282 A-3）：vision_crop / vision_redact /
+ * vision_annotate 的响应 fileId 经共享字节通道 useAttachmentBlob 拉 blob →
+ * 缩略图常显（折叠体外，与截图卡同位），点击开共享 ImageLightbox。加载中/
+ * fetch 失败（403 属主墙 / 404 等）不渲染任何东西——工具卡回落纯文本不破版。
+ */
+function VisionThumb(props: { fileId: string; filename?: string }) {
+  const { url } = useAttachmentBlob(props.fileId);
+  const [zoomed, setZoomed] = useState(false);
+  if (!url) return null;
+  const alt = props.filename || '产物图片';
+  return (
+    <>
+      <div className="pt-2" data-testid="tool-card-vision">
+        <button
+          type="button"
+          aria-label={`放大预览 ${alt}`}
+          className="block cursor-zoom-in border-0 bg-transparent p-0"
+          onClick={() => setZoomed(true)}
+        >
+          <img
+            src={url}
+            alt={alt}
+            className="max-h-[240px] max-w-full rounded-[var(--radius-sm)] border border-[var(--border)] object-contain"
+            data-testid="tool-card-vision-image"
+          />
+        </button>
+      </div>
+      {zoomed ? (
+        <ImageLightbox
+          url={url}
+          alt={alt}
+          onClose={() => setZoomed(false)}
+          testId="tool-card-vision-lightbox"
+          downloadName={alt}
+        />
+      ) : null}
+    </>
+  );
+}
+
+/**
  * 工具行（对齐参照实现 wT/p2e 行式工具块——收起态是**一行式摘要**，无卡盒）：
  * `[图标] 动作标签  摘要文本（命令 / 文件名 / 查找 pattern）  状态文本  ›`
  * - 动作标签（kindLabel）：运行中渐变流动动词（正在执行 / 正在读取 …），完成态
@@ -253,6 +297,10 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean; preview
   const exitCode = kind === 'shell' ? shellExitCode(item.response) : null;
   // screenshot 截图（response {mimeType, base64} → data URL）
   const shotUrl = screenshotImageOf(item.response);
+  // vision 编辑产物（response {fileId, filename, mime} → /api/files/{id} 通道；
+  // 与 A-1 折叠豁免同源判定 toolImageOf）
+  const toolImage = toolImageOf(item.tool, item.response);
+  const visionImage = toolImage?.fileId ? toolImage : null;
   // 任务清单（ZCode 逆向规格）：write_todos/update_todo 的 {items,revision} 结果
   // → TodoCard 直出（替代参数/输出 JSON 直陈）；响应缺席回落 args.items（流式
   // running 期即显计划）
@@ -593,6 +641,16 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean; preview
         <div className="pt-2" data-testid="tool-card-shot">
           <img src={shotUrl} alt="截图" className="shot-img" />
         </div>
+      ) : null}
+      {/* vision 产物缩略图（item 282 A-3：fileId 经共享字节通道拉 blob 常显——
+          折叠体外，点击开 ImageLightbox；失败静默不破版） */}
+      {visionImage?.fileId && !preview ? (
+        <VisionThumb
+          // fileId 变化时重挂（hook 按新 fileId 重新拉取）
+          key={visionImage.fileId}
+          fileId={visionImage.fileId}
+          filename={visionImage.filename}
+        />
       ) : null}
     </div>
   );
