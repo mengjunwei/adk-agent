@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 fn missing_node_id_cfg() -> config::AppConfig {
-    // cluster 合法段组合（§5.5 交叉校验：cluster 必须 mysql/postgres + s3 + redis）——
+    // cluster 合法段组合（§5.5 交叉校验：cluster 必须 postgres + s3 + redis）——
     // serve_cluster 首步即 cfg.validate()?（与 serve_solo 同源），夹具必须给合法组合
     // 才能穿过校验到达目标失败步（ADK_NODE_ID 缺失）；postgres dsn 不会被消费
     // （校验与身份检查先于 db 连接，此测试路径连不上数据库即返回）。
@@ -106,8 +106,6 @@ async fn http_get(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
 fn infer_backend_from_dsn(dsn: &str) -> String {
     if dsn.starts_with("postgres://") {
         "postgres".into()
-    } else if dsn.starts_with("mysql://") {
-        "mysql".into()
     } else {
         "sqlite".into()
     }
@@ -149,8 +147,8 @@ async fn cluster_sqlite_backend_rejected_at_entry() {
     );
     let msg = handle.err().map(|e| e.to_string()).unwrap_or_default();
     assert!(
-        msg.contains("mysql/postgres"),
-        "错误信息必须指明 cluster 数据库后端约束（mysql/postgres）：{msg}"
+        msg.contains("postgres"),
+        "错误信息必须指明 cluster 数据库后端约束（postgres）：{msg}"
     );
 }
 

@@ -73,10 +73,11 @@ fn schema_export_is_valid_json() {
     assert!(v.get("properties").is_some());
 }
 
-/// M3 修复回归锁（加载期校验面）：cluster + scheduler.enabled + mysql 业务库必须
-/// 在 validate 显式拒绝（schedule store 仅 postgres；不静默不生效）。
+/// MySQL 支持已下线（owner 2026-12-31 裁定）：cluster 配 mysql 业务库（含
+/// scheduler.enabled 组合）必须在 validate 显式拒绝，文案明确「已下线」并指明
+/// 可用后端（postgres）。
 #[test]
-fn cluster_scheduler_with_mysql_database_is_error() {
+fn cluster_with_mysql_database_is_rejected_as_retired() {
     let bad = "profile = \"cluster\"\n\
                [database]\nbackend = \"mysql\"\ndsn = \"mysql://u:p@h/db\"\n\
                [storage]\nbackend = \"s3\"\nendpoint = \"http://s\"\nbucket = \"b\"\n\
@@ -92,8 +93,27 @@ fn cluster_scheduler_with_mysql_database_is_error() {
         .map(|e| e.to_string())
         .unwrap_or_default();
     assert!(
-        err.contains("postgres"),
-        "cluster+mysql+scheduler 必须报错且指明 postgres：{err}"
+        err.contains("mysql") && err.contains("已下线") && err.contains("postgres"),
+        "cluster+mysql 必须显式拒绝（文案指明已下线且给出 postgres）：{err}"
+    );
+}
+
+/// solo 配 mysql 业务库同样显式拒绝（文案为下线专属文案，而非 solo 通用白名单报错）。
+#[test]
+fn solo_with_mysql_database_is_rejected_as_retired() {
+    let bad = "profile = \"solo\"\n\
+               [database]\nbackend = \"mysql\"\ndsn = \"mysql://u:p@h/db\"\n";
+    let dir = std::env::temp_dir().join("cfg-test-solo-mysql.toml");
+    std::fs::write(&dir, bad).ok();
+    let cfg = load(Some(dir.to_str().unwrap_or_default())).unwrap_or_default();
+    let err = cfg
+        .validate()
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(
+        err.contains("mysql") && err.contains("已下线"),
+        "solo+mysql 必须显式拒绝（文案指明已下线）：{err}"
     );
 }
 

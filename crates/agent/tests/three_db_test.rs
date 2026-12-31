@@ -1,14 +1,12 @@
-//! 三库贯通：同一套语义在 SQLite/PostgreSQL/MySQL 上一致（设计 §6.2 测试矩阵）。
+//! 两库贯通：同一套语义在 SQLite/PostgreSQL 上一致（设计 §6.2 测试矩阵；MySQL 支持已下线）。
 //!
 //! 运行方式：
 //!   cargo test -p agent --test three_db_test                # SQLite（默认，随时可跑）
 //!   ADK_TEST_PG_DSN=postgres://… cargo test -p agent --test three_db_test -- --ignored
-//!   ADK_TEST_MYSQL_DSN=mysql://… cargo test -p agent --test three_db_test -- --ignored
 //!
 //! 本地容器矩阵（CI 同一拓扑，仓库根部）：
 //!   docker compose -f docker-compose.test.yml up -d --wait
 //!   ADK_TEST_PG_DSN='postgres://adk:adk@127.0.0.1:5432/adk_test' \
-//!   ADK_TEST_MYSQL_DSN='mysql://adk:adk@127.0.0.1:3306/adk_test' \
 //!   cargo test -p agent --test three_db_test -- --ignored
 //!
 //! 「步」语义对齐（Task 10 关注点）：`rewind` 的 target ordinal 与 `rewind_steps` 的
@@ -257,22 +255,4 @@ async fn postgres_semantics() {
     run_semantics(db)
         .await
         .unwrap_or_else(|e| panic!("PostgreSQL 语义断言失败: {e}"));
-}
-
-#[tokio::test]
-#[ignore = "需 ADK_TEST_MYSQL_DSN（CI 服务容器；本地 docker-compose.test.yml 可复现）"]
-async fn mysql_semantics() {
-    let Some(dsn) = container_dsn("ADK_TEST_MYSQL_DSN") else {
-        return; // 无 env：本地缺省跳过（#[ignore] 双保险，-- --ignored 也安全）
-    };
-    let cfg = config::DatabaseSection {
-        backend: "mysql".into(),
-        dsn,
-    };
-    let db = db_core::Database::connect(&cfg)
-        .await
-        .unwrap_or_else(|e| panic!("前置步骤失败（MySQL 连接）: {e}"));
-    run_semantics(db)
-        .await
-        .unwrap_or_else(|e| panic!("MySQL 语义断言失败: {e}"));
 }

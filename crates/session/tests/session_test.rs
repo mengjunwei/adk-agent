@@ -378,7 +378,7 @@ async fn update_settings_merges_object_keys() {
 
 #[tokio::test]
 async fn fork_truncates_long_title_within_column_limit() {
-    // 源标题超长时 fork 标题物化截断（VARCHAR(256)，MySQL/PG 严格模式不炸）
+    // 源标题超长时 fork 标题物化截断（VARCHAR(256)，PG 严格模式不炸）
     let (svc, tenant, team, owner, _ts, project, provider) = setup().await;
     let src = svc
         .create(

@@ -1,4 +1,4 @@
-//! 迁移 SQLite 全量测试（三库矩阵的本地段；MySQL/PG 见 matrix_test）。
+//! 迁移 SQLite 全量测试（两库矩阵的本地段；PG 见 matrix_test；MySQL 支持已下线）。
 use db_migration::{Migrator, migrate};
 use sea_orm::{ConnectionTrait, DatabaseConnection, Statement};
 use sea_orm_migration::MigratorTrait;
@@ -151,7 +151,7 @@ async fn sqlite_unique_index_and_composite_pk_present() {
     // 低成本抽查约束落库：approval_rules 五列唯一（规范 7/12）、session_events 复合主键。
     // 注：SQLite 不支持表内命名索引，sea_query 把 .index(..).unique() 归一为表级
     // CONSTRAINT <name> UNIQUE (...)——约束生效但索引名注册为 sqlite_autoindex_*，
-    // 故这里断言建表 SQL 文本含约束名与 UNIQUE（MySQL/PG 侧为真名索引/约束）。
+    // 故这里断言建表 SQL 文本含约束名与 UNIQUE（PG 侧为真名索引/约束）。
     let Ok(db) = db_core::Database::test_sqlite().await else {
         panic!("夹具失败")
     };
