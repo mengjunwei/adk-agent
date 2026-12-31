@@ -106,7 +106,7 @@ jobs:
         run: |
           cargo clippy -p db-migration -p db-core --features db-migration/mysql,db-migration/postgres -- -D warnings
           cargo test -p db-migration --features mysql,postgres
-          # DF-2：board 订阅 target 文本型 PG 回归（subscribe/notify 集成断言——防 db-matrix 再漏）
+          # DF-2：board 订阅 target 文本型 PG 回归（subscribe/notify 集成断言；PG 面，MySQL 已下线）
           cargo test -p board --features db-core/postgres,db-migration/postgres
       - name: SQLite 全量（无容器段）
         # lease crate 已随 SessionLease 直替框架 LeaseStore 删除（e93b732）——残留

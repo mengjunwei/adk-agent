@@ -152,10 +152,11 @@ fn subscription_table(backend: DatabaseBackend, table: &str) -> String {
     let id = uuid_column_type(backend);
     // DF-2 缺陷修复（QA P2-D F15）：target 列是频道名文本（kind=0，≤64 字符）或
     // 线程 root 帖 UUID 文本（kind=1，36 字符），与 board_channels.name 同型
-    // VARCHAR(64)。原按 uuid_column_type 建 PG uuid / MySQL BINARY(16)，频道名
-    // 写入必败（PG `column "target" is of type uuid but expression is of type text`；
-    // 通知查询 `uuid = text` 运算符缺失）——存量库由追加迁移
-    // m20261231_000002_board_target_text 修正列型（新装路径本处直建文本型）。
+    // VARCHAR(64)。原按 uuid_column_type 建 PG uuid，频道名写入必败（PG
+    // `column "target" is of type uuid but expression is of type text`；通知查询
+    // `uuid = text` 运算符缺失）——存量库由追加迁移 m20261231_000002_board_target_text
+    // 修正列型（新装路径本处直建文本型）；SQLite 动态类型把单测瞒过。
+    // MySQL 支持已按 owner 2026-12-31 裁定下线，DF-2 不留 MySQL 存量迁移臂。
     let target_type = target_column_type(backend);
     stmt(
         backend,
@@ -175,8 +176,8 @@ fn subscription_table(backend: DatabaseBackend, table: &str) -> String {
     )
 }
 
-/// 订阅目标列型：与 `board_channels.name` 同型（PG/MySQL VARCHAR(64)，SQLite TEXT
-/// 亲和——均文本域；MySQL 主键含 target 列，TEXT 不能直接作主键，故非 TEXT）。
+/// 订阅目标列型：与 `board_channels.name` 同型 VARCHAR(64)（PG `varchar(64)`；
+/// SQLite 为 TEXT 亲和——均文本域；MySQL 支持已按 owner 2026-12-31 裁定下线）。
 fn target_column_type(_backend: DatabaseBackend) -> &'static str {
     "VARCHAR(64)"
 }

@@ -9,7 +9,7 @@
 //! 本文件锁：① 新装路径 DDL 目标列为文本型（与 board_channels.name 同型）；
 //! ② 频道名文本 + 线程 UUID 文本在订阅/退订两表可写可按文本等值检索；
 //! ③ 追加迁移 m20261231_000002 `down` 单步可回滚（no-op）且 `up` 重放幂等；
-//! ④ PG/MySQL 修正语句的字面形态（纯函数出口与迁移体同源；真库矩阵见 matrix_test）。
+//! ④ PG 修正语句字面形态与 SQLite 空操作（纯函数出口与迁移体同源；真库矩阵见 matrix_test）。
 use db_migration::{Migrator, migrate};
 use sea_orm::{ConnectionTrait, Statement};
 use sea_orm_migration::MigratorTrait;
@@ -152,13 +152,6 @@ fn dialect_upgrade_statements_shape() {
             )],
             "PG 存量修正语句须为 ALTER COLUMN TYPE ... USING target::text"
         );
-        // MySQL：VARBINARY 扩宽 → 存量行归一化（kind=1 16 字节 UUID / kind=0 去补零）→ VARCHAR(64)
-        let my = upgrade_statements(DatabaseBackend::MySql, table);
-        assert_eq!(my.len(), 3, "MySQL 存量修正三步");
-        assert!(my[0].contains("MODIFY COLUMN target VARBINARY(64) NOT NULL"));
-        assert!(my[1].contains("WHEN target_kind = 1 AND OCTET_LENGTH(target) = 16"));
-        assert!(my[1].contains("CONVERT(TRIM(TRAILING 0x00 FROM target) USING utf8mb4)"));
-        assert!(my[2].contains("MODIFY COLUMN target VARCHAR(64) NOT NULL"));
         // SQLite：动态类型，空操作
         assert!(
             upgrade_statements(DatabaseBackend::Sqlite, table).is_empty(),
