@@ -159,6 +159,12 @@ pub async fn upload(
 }
 
 /// GET /api/plugins —— 跨团队聚合插件列表（成员团队集中具备 skill:manage 的团队）。
+///
+/// 口径登记（item 45 BE-2 / D-1，owner 拍板维持现状）：插件聚合是**管理面特例**——
+/// 只聚合成员团队中持 `skill:manage` 的团队（普通成员聚合面恒空），不对齐
+/// providers/skills/mcp-servers 的 member 口径；理由：插件属管理员域，UI 入口已由
+/// `skill:manage` 门控（`PluginsPage` 菜单/页门）。维持现状并归档、无行为变更；
+/// 设计依据：`E:/worker-targets/ownership-labeling/design.md` §2.3 / §5 D-1。
 pub async fn list_aggregate(State(state): State<AppState>, Auth(p): Auth) -> Response {
     if svc(&state).is_none() {
         return not_found();

@@ -31,6 +31,13 @@ pub struct ListQuery {
 /// 行内 teamId 已在 SessionDto（前端 join 团队名；单团队时前端隐藏归属标注——
 /// 数据驱动显隐，owner 裁定）。写路径 /api/sessions/{id} 本就跨团队（load_session_ctx
 /// 按会话行定位团队）——列表补齐后全局视图读面闭环。
+///
+/// 口径登记（item 45 BE-2 / D-2，owner 拍板维持现状）：会话聚合含跨团队 grant 臂，
+/// 其行 `teamId` 可能不在 `me.teams` 内——前端 join 不中统一回 `'—'`（'—' 语义 =
+/// 标注不可解析，防探测口径，不区分原因、不泄露越界行归属）；不在聚合端点回填
+/// teamName/tenantName（DTO 加字段须 bump PROTOCOL_VERSION，无必要）。维持现状并
+/// 归档、无行为变更；设计依据：`E:/worker-targets/ownership-labeling/design.md`
+/// §2.3 / §3.3 / §5 D-2。
 #[derive(serde::Deserialize, Default)]
 pub struct AggregateListQuery {
     pub mine_only: Option<bool>,

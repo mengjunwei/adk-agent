@@ -6,6 +6,9 @@
 // 档① 单团队单租户双旗标皆隐（不变量：多租户 ⟹ 至少两团队）；档② 单租户多团队
 // 显团队隐租户；档③ 多租户显租户+团队。'—' 统一语义 = 标注不可解析（join 不中 /
 // id 空），不区分原因（防探测口径，不向用户泄露越界行归属）。
+// 口径登记（item 45 BE-2 / D-2，owner 拍板维持现状）：sessions 聚合跨团队 grant 臂
+// 行 teamId 可能 ∉ me.teams——经本文件 join 不中回 '—'，聚合端点不回填
+// teamName/tenantName（避免 DTO 扩字段与 PROTOCOL_VERSION bump；design.md §3.3/§5）。
 import { useCallback } from 'react';
 import { useMe, type Me } from '@/auth/meStore';
 
