@@ -149,10 +149,12 @@ export interface ErrorItem {
   envelope: ErrorEnvelope;
 }
 
-/** 产物卡项（审计 P2）：artifact_created SSE 事件的流式承载。wire 事件现仅
- * {objectKey, digest}——文件名从 objectKey 末段派生、digest 短哈希展示；下载/
- * 预览端点（objectKey→UUID 归址）后端未提供，登记后端联动另行排期。事件不落
- * session_events（translate 无此行映射）——仅流式实时可见，回放缺席（登记限制）。 */
+/** 产物卡项（审计 P2 + 后端联动批 4）：实时/回放同源承载。
+ * - 实时：`artifact_created` SSE 事件落卡；
+ * - 回放：transcript ARTIFACT 行 meta（{path, digest, mime, size, fileId}）重建
+ *   同形项（回放行无 objectKey，filename 由 path 末段派生；fileId 缺席 = 旧行
+ *   回落纯展示卡）。
+ * 预览/下载通道统一走 /api/files/{id}（Bearer fetch blob——见 utils/useAttachmentBlob）。 */
 export interface ArtifactItem {
   kind: 'artifact';
   id: string;

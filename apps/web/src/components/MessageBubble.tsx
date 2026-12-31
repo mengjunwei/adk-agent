@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Markdown } from '@/components/markdown';
 import { ImageLightbox } from '@/components/ImageLightbox';
 import type { MessageAttachment, MessageItem } from '@/state/chat';
@@ -6,6 +6,7 @@ import { parseSubagentNotice } from '@/utils/subagentNotice';
 import { splitBoardInjected, type BoardEnvelope } from '@/utils/boardDigest';
 import { Icon, ICON_MAIL } from '@/components/icons';
 import { downloadNameOf, formatSize, isImageAttachment } from '@/utils/attachments';
+import { fetchFile, useAttachmentBlob } from '@/utils/useAttachmentBlob';
 import { normalizeStreamingNewlines } from '@/utils/markdown';
 import { copyText } from '@/utils/clipboard';
 import { msg } from '@/feedback';
@@ -248,53 +249,16 @@ function ClampedText(props: {
   );
 }
 
-/** /api/files/{id} Bearer 字节拉取（回放轻引用共用通道——ArtifactCard 同款形态）：
- * !ok（属主墙 403 / 不存在 404 / 能力缺席 4501 等）统一抛出，调用方各自落降级态。 */
-async function fetchFile(fileId: string): Promise<Response> {
-  const { tokenStore } = await import('@/auth/tokenStore');
-  const token = tokenStore.accessToken;
-  const res = await fetch(`/api/files/${fileId}`, {
-    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-  });
-  if (!res.ok) throw new Error(`GET /api/files/${fileId} → ${res.status}`);
-  return res;
-}
-
-/** 回放附件图片（期B B2 轻引用路径）：fileId 锚无本地 objectURL——经
- * /api/files/{id} Bearer fetch 重建 blob objectURL（ArtifactCard 同款通道），
- * 组件卸载 revoke 防泄漏。加载期渲染占位胶囊，失败回落纯展示胶囊（刷新回放
+/** 回放附件图片（期B B2 轻引用路径）：fileId 锚无本地 objectURL——经共享
+ * 字节通道 useAttachmentBlob（/api/files/{id} Bearer fetch → blob objectURL，
+ * 卸载 revoke）重建预览。加载期渲染占位胶囊，失败回落纯展示胶囊（刷新回放
  * 图片气泡修复的主渲染面）。 */
 function FetchedImageAttachment(props: {
   att: MessageAttachment;
   onZoom(att: MessageAttachment): void;
 }) {
   const { att } = props;
-  const [url, setUrl] = useState<string | null>(null);
-  const [failed, setFailed] = useState(false);
-  useEffect(() => {
-    // 常量捕获（窄化不入闭包——att.fileId 属性访问在 async 闭包内不收窄）
-    const fileId = att.fileId;
-    if (!fileId) return;
-    let alive = true;
-    void (async () => {
-      try {
-        const res = await fetchFile(fileId);
-        const blob = await res.blob();
-        if (alive) setUrl(URL.createObjectURL(blob));
-      } catch {
-        if (alive) setFailed(true);
-      }
-    })();
-    return () => {
-      alive = false;
-    };
-  }, [att.fileId]);
-  useEffect(
-    () => () => {
-      if (url) URL.revokeObjectURL(url);
-    },
-    [url],
-  );
+  const { url, failed } = useAttachmentBlob(att.fileId);
   if (url) {
     return (
       <button

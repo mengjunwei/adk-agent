@@ -71,6 +71,7 @@ import {
 } from '@/components/icons';
 import { createStreamingReveal } from '@/utils/streamingReveal';
 import { copyText } from '@/utils/clipboard';
+import { useAttachmentBlob } from '@/utils/useAttachmentBlob';
 import { msg } from '@/feedback';
 
 /** 幽灵图标钮（参照实现 Button ghost + icon-md：size-7 / rounded-lg / 图标 14px）。 */
@@ -121,6 +122,35 @@ const DRIVE_PATH = /^[a-zA-Z]:[\\/]/;
 const URL_SCHEME = /^[a-zA-Z][a-zA-Z\d+.-]*:/;
 const FILE_EXT = /\.[A-Za-z0-9]{1,8}$/;
 
+/* ── adk-attachment:// 内部 scheme（item 282 B-2，wire 零改动）──────────────
+ * 模型在正文写 `![标签](adk-attachment://<uuid>)`（与用户贴图 InlineData 的
+ * uri 同 scheme）。Streamdown 默认 rehype 链的 sanitize 只放行
+ * http/https/…/streamdown 协议——`adk-attachment:` 会被剥；故在链前预插件
+ * （rehypeFileHrefs）把 img[src] 改写为相对路径 `./__adk-attachment/<uuid>`
+ * 过 sanitize/harden（harden 归一为 `/__adk-attachment/<uuid>`），MdImage 再
+ * 识别该内部前缀走共享字节通道 useAttachmentBlob（Bearer fetch → blob URL）。
+ * 仅合法 UUID 才 fetch；其余形态（非 UUID 注入）改写为哨兵、不 fetch 不渲染图。 */
+const ATTACHMENT_SCHEME = 'adk-attachment://';
+const ATTACHMENT_SCHEME_RE = /^adk-attachment:\/\//i;
+/** 预插件改写用前缀（`./` 过 harden 的相对路径放行口） */
+const ATTACHMENT_REWRITE_PREFIX = './__adk-attachment/';
+/** harden 归一后的站内绝对形态（MdImage 识别用） */
+const ATTACHMENT_PROXY_PREFIX = '/__adk-attachment/';
+/** 非 UUID 形态的哨兵 token（识别为附件前缀但不 fetch → 可读占位） */
+const ATTACHMENT_INVALID_TOKEN = '__invalid__';
+const ATTACHMENT_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** img[src] 的内部附件前缀解析：命中返回 token（UUID 或哨兵），否则 null。 */
+function attachmentTokenOfSrc(src: string): string | null {
+  const prefix = src.startsWith(ATTACHMENT_PROXY_PREFIX)
+    ? ATTACHMENT_PROXY_PREFIX
+    : src.startsWith(ATTACHMENT_REWRITE_PREFIX)
+      ? ATTACHMENT_REWRITE_PREFIX
+      : null;
+  if (!prefix) return null;
+  return src.slice(prefix.length).split(/[?#]/)[0] ?? '';
+}
+
 /** react-markdown 会把地址里的反斜杠做百分号编码（`C:\x` → `C:%5Cx`）——判定
  *  按还原后的源文形态做（参照 iYt 的地址还原）。 */
 function decodeBackslashes(href: string): string {
@@ -155,13 +185,25 @@ function normalizeFileHref(href: string): string {
   return `./${href}`;
 }
 
-/** rehype 插件：跑在默认插件链（含 harden）之前，规整 a[href] / img[src]。 */
+/** rehype 插件：跑在默认插件链（含 sanitize/harden）之前，规整 a[href] /
+ *  img[src]；并把 img 的 adk-attachment:// 内部 scheme 改写为可过 sanitize 的
+ *  相对路径（仅 UUID 形态保留 token，其余落哨兵）。 */
 function rehypeFileHrefs() {
   const walk = (node: HastNode) => {
     const attr = node.tagName === 'a' ? 'href' : node.tagName === 'img' ? 'src' : null;
     const value = attr ? node.properties?.[attr] : undefined;
-    if (attr && typeof value === 'string' && isFileHref(value)) {
-      node.properties = { ...node.properties, [attr]: normalizeFileHref(value) };
+    if (attr && typeof value === 'string') {
+      if (node.tagName === 'img' && ATTACHMENT_SCHEME_RE.test(value)) {
+        const rest = value.slice(ATTACHMENT_SCHEME.length).trim();
+        node.properties = {
+          ...node.properties,
+          [attr]: `${ATTACHMENT_REWRITE_PREFIX}${
+            ATTACHMENT_UUID.test(rest) ? rest : ATTACHMENT_INVALID_TOKEN
+          }`,
+        };
+      } else if (isFileHref(value)) {
+        node.properties = { ...node.properties, [attr]: normalizeFileHref(value) };
+      }
     }
     node.children?.forEach(walk);
   };
@@ -648,6 +690,14 @@ function MdLink(props: ComponentProps<'a'> & ExtraProps) {
 }
 
 function MdImage(props: ComponentProps<'img'> & ExtraProps) {
+  const src = typeof props.src === 'string' ? props.src : '';
+  const token = src ? attachmentTokenOfSrc(src) : null;
+  if (token !== null) return <MdAttachmentImage {...props} token={token} />;
+  return <MdPlainImage {...props} />;
+}
+
+/** 普通 markdown 图片：缩放按钮 + ModalOverlay 预览（既有形态，不变）。 */
+function MdPlainImage(props: ComponentProps<'img'> & ExtraProps) {
   const { src, alt, className, ...rest } = domProps(props) as ComponentProps<'img'>;
   const [zoom, setZoom] = useState(false);
   const imgClass =
@@ -683,6 +733,82 @@ function MdImage(props: ComponentProps<'img'> & ExtraProps) {
         </ModalOverlay>
       ) : null}
     </>
+  );
+}
+
+/**
+ * adk-attachment:// 内联附件图（item 282 B-2）：token 经共享字节通道
+ * useAttachmentBlob 拉 `/api/files/{id}`（Bearer）→ blob URL → 复用普通图片的
+ * 缩放按钮 + ModalOverlay（md-image-preview）。仅合法 UUID 才 fetch；加载中
+ * 小占位（md-attachment-loading）；非法 token / fetch 失败（403 协作者墙等）
+ * 回落可读文本占位（md-attachment-failed）不破版。
+ */
+function MdAttachmentImage(props: ComponentProps<'img'> & ExtraProps & { token: string }) {
+  const { token, alt } = props;
+  const {
+    src: _src,
+    alt: _alt,
+    className,
+    token: _token,
+    ...rest
+  } = domProps(props) as ComponentProps<'img'> & { token?: string };
+  void _src;
+  void _alt;
+  void _token;
+  const valid = ATTACHMENT_UUID.test(token);
+  const { url, failed } = useAttachmentBlob(valid ? token : undefined);
+  const [zoom, setZoom] = useState(false);
+  const altText = alt ?? '';
+  const imgClass =
+    'h-auto max-h-90 max-w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] object-cover';
+  if (url) {
+    return (
+      <>
+        <button
+          type="button"
+          aria-label={`打开图片预览 ${altText}`}
+          data-markdown-image-trigger=""
+          className="my-4 block w-fit max-w-1/2 cursor-zoom-in overflow-hidden rounded-[var(--radius)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+          onClick={() => setZoom(true)}
+        >
+          <img
+            {...rest}
+            src={url}
+            alt={altText}
+            draggable={false}
+            loading="lazy"
+            data-streamdown="image"
+            data-testid="md-attachment-image"
+            className={className ? `${imgClass} ${className}` : imgClass}
+          />
+        </button>
+        {zoom ? (
+          <ModalOverlay label="图片预览" testId="md-image-preview" onClose={() => setZoom(false)}>
+            <img
+              src={url}
+              alt={altText}
+              data-testid="md-image-preview-img"
+              className="max-h-[85vh] max-w-[85vw] cursor-default rounded-[var(--radius)] object-contain shadow-[0_8px_40px_rgba(0,0,0,0.6)]"
+              onClick={(e) => e.stopPropagation()}
+            />
+          </ModalOverlay>
+        ) : null}
+      </>
+    );
+  }
+  const placeholderClass =
+    'inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--card)] px-2.5 py-1 text-xs text-[var(--text)]';
+  if (!valid || failed) {
+    return (
+      <span className={placeholderClass} data-testid="md-attachment-failed">
+        🖼 {altText || '附件图片'}（预览不可用）
+      </span>
+    );
+  }
+  return (
+    <span className={placeholderClass} data-testid="md-attachment-loading">
+      🖼 {altText || '附件图片'} 加载中…
+    </span>
   );
 }
 

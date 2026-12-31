@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { ImageLightbox } from '@/components/ImageLightbox';
+import { useAttachmentBlob } from '@/utils/useAttachmentBlob';
 import type { ArtifactItem } from '@/state/chat';
 
 /**
@@ -71,38 +72,11 @@ export function ArtifactCard(props: { item: ArtifactItem }) {
   const shortDigest = item.digest.slice(0, 12);
   const isImage = (item.mime ?? '').startsWith('image/');
   const hasFile = Boolean(item.fileId);
-  // 图片预览 objectURL（Bearer fetch → blob——img 标签带不了 Authorization 头；
-  // 组件卸载 revoke 防泄漏）。下载链接同 objectURL（当轮有效）
-  const [url, setUrl] = useState<string | null>(null);
+  // 图片预览 objectURL（共享通道 useAttachmentBlob：Bearer fetch → blob，卸载
+  // revoke；下载链接同 objectURL——失败静默回落纯展示卡）
+  const { url } = useAttachmentBlob(item.fileId);
   // 放大查看模态（item 282 A-2：共享 ImageLightbox——不再 target=_blank 开新标签）
   const [zoomed, setZoomed] = useState(false);
-  useEffect(() => {
-    if (!hasFile) return; // 无 fileId（旧事件形态）无下载/预览通道
-    let alive = true;
-    void (async () => {
-      try {
-        const { tokenStore } = await import('@/auth/tokenStore');
-        const token = tokenStore.accessToken;
-        const res = await fetch(`/api/files/${item.fileId}`, {
-          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-        });
-        if (!res.ok || !alive) return;
-        const blob = await res.blob();
-        if (alive) setUrl(URL.createObjectURL(blob));
-      } catch {
-        // 预览/下载通道失败静默——卡面回落纯展示（digest 锚仍在）
-      }
-    })();
-    return () => {
-      alive = false;
-    };
-  }, [hasFile, item.fileId]);
-  useEffect(
-    () => () => {
-      if (url) URL.revokeObjectURL(url);
-    },
-    [url],
-  );
   return (
     <div
       className="my-1.5 max-w-[88%] overflow-hidden rounded-[var(--radius)] border border-[var(--border)] border-l-[3px] border-l-[var(--accent)] bg-[var(--tool-bg)] text-sm [box-shadow:var(--shadow-sm),var(--edge-hi)]"

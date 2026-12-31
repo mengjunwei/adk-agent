@@ -1,7 +1,7 @@
 // Markdown 渲染组件测试（对齐参照实现 tW）：代码块工具面（只有换行 + 复制）、
 // 表格工具条、行内码 / 链接分流、流式 / 静态模式分流。
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Markdown } from '@/components/markdown';
 
 const CODE = '```ts\nconst a = 1;\nconst b = 2;\n```';
@@ -243,6 +243,107 @@ describe('Markdown 模式分流', () => {
     const { container } = render(<Markdown>{'**未闭合'}</Markdown>);
     expect(container.querySelector('strong')).toBeNull();
     expect(container.querySelector('p')?.textContent).toBe('**未闭合');
+  });
+});
+
+// ---- item 282 B-2：markdown adk-attachment://<uuid> 内部 scheme 内联附件图 ----
+
+describe('Markdown adk-attachment:// 内联附件图（item 282 B-2）', () => {
+  const UUID = '0f8fad5b-d9cb-469f-a165-70867728950e';
+  const ATT_MD = `产物见下图：\n\n![裁剪结果](adk-attachment://${UUID})\n`;
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('sanitize 改写锁：adk-attachment://<uuid> 不被 sanitizer 剥——经字节通道渲染 blob 图并可放大', async () => {
+    const blob = new Blob(['png-bytes'], { type: 'image/png' });
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, blob: () => Promise.resolve(blob) });
+    vi.stubGlobal('fetch', fetchMock);
+    const { container } = render(<Markdown>{ATT_MD}</Markdown>);
+    await waitFor(() => {
+      expect(screen.getByTestId('md-attachment-image')).toBeInTheDocument();
+    });
+    // 只对 UUID 形态 fetch `/api/files/{id}`
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith(`/api/files/${UUID}`, { headers: undefined });
+    const img = screen.getByTestId('md-attachment-image') as HTMLImageElement;
+    expect(img.getAttribute('src')).toContain('blob:');
+    expect(img).toHaveAttribute('alt', '裁剪结果');
+    // 未被 sanitize/harden 剥成 [blocked] 或空壳
+    expect(container.textContent).not.toContain('[blocked]');
+    expect(screen.queryByTestId('md-attachment-failed')).not.toBeInTheDocument();
+    // 点击开放大预览（复用 md-image-preview）；ESC 关闭
+    fireEvent.click(screen.getByRole('button', { name: '打开图片预览 裁剪结果' }));
+    const preview = screen.getByTestId('md-image-preview');
+    expect(preview.querySelector('[data-testid="md-image-preview-img"]')).toHaveAttribute(
+      'src',
+      img.getAttribute('src'),
+    );
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('md-image-preview')).not.toBeInTheDocument();
+  });
+
+  it('非 UUID 形态：不 fetch、不渲染图、可读占位不报错', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const { container } = render(
+      <Markdown>{'![坏图](adk-attachment://not-a-uuid) 与 ![路径](adk-attachment://../etc/passwd)'}</Markdown>,
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-testid="md-attachment-image"]')).toBeNull();
+    expect(container.querySelector('img')).toBeNull();
+    expect(screen.getAllByTestId('md-attachment-failed')).toHaveLength(2);
+    expect(screen.getByText(/坏图/)).toBeInTheDocument();
+    expect(container.textContent).not.toContain('[blocked]');
+  });
+
+  it('fetch 失败（403 协作者墙等）：回落可读文本占位，不渲染图不破版', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, blob: () => Promise.reject() }));
+    render(<Markdown>{ATT_MD}</Markdown>);
+    await waitFor(() => {
+      expect(screen.getByTestId('md-attachment-failed')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('md-attachment-failed')).toHaveTextContent('裁剪结果');
+    expect(screen.queryByTestId('md-attachment-image')).not.toBeInTheDocument();
+  });
+
+  it('回放一致：同一正文卸载后重挂重建图表（纯文本落库——静态/流式两态同源）', async () => {
+    const blob = new Blob(['png-bytes'], { type: 'image/png' });
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, blob: () => Promise.resolve(blob) });
+    vi.stubGlobal('fetch', fetchMock);
+    const first = render(<Markdown>{ATT_MD}</Markdown>);
+    await waitFor(() => {
+      expect(screen.getByTestId('md-attachment-image')).toBeInTheDocument();
+    });
+    const firstSrc = screen.getByTestId('md-attachment-image').getAttribute('src');
+    first.unmount();
+    // 回放 = 同一正文字符串重新渲染（无任何额外元数据）
+    render(<Markdown>{ATT_MD}</Markdown>);
+    await waitFor(() => {
+      expect(screen.getByTestId('md-attachment-image')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('md-attachment-image').getAttribute('src')).toBe(firstSrc);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    // 流式态同样可渲染（逐词浮现插件不吞图）
+    cleanup();
+    render(<Markdown streaming>{ATT_MD}</Markdown>);
+    await waitFor(() => {
+      expect(screen.getByTestId('md-attachment-image')).toBeInTheDocument();
+    });
+  });
+
+  it('普通外链图片保持既有形态（不走附件通道、不 fetch）', () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const { container } = render(<Markdown>{'![普通图](https://example.com/a.png)'}</Markdown>);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(container.querySelector('img[data-streamdown="image"]')).toHaveAttribute(
+      'src',
+      'https://example.com/a.png',
+    );
+    expect(screen.queryByTestId('md-attachment-image')).not.toBeInTheDocument();
   });
 });
 
