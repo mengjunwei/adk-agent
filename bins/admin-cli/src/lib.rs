@@ -387,7 +387,7 @@ pub async fn key_rotate(
 pub fn backup_guide() -> String {
     [
         "备份与恢复操作指引（V1 手工基线，§5.4）：",
-        "  业务 DB：SQLite 执行 `sqlite3 <db> \".backup backup.db\"`；MySQL 用 mysqldump --single-transaction；PG 用 pg_basebackup。每日全量 + WAL/归档日志。",
+        "  业务 DB：SQLite 执行 `sqlite3 <db> \".backup backup.db\"`；PG 用 pg_basebackup。每日全量 + WAL/归档日志。",
         "  对象存储：开启版本化桶或每日同步第二桶（含 audit 归档对象 archive/sessions/）。",
         "  节点 Raft 状态：定义为可丢弃重建（从集群快照 + 共享 DB 恢复，步骤见运维手册）。",
         "  恢复演练：restore-verify 将在新版本提供自动化校验；V1 以手工抽样回放验证 digest 为准。",
