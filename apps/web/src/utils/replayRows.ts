@@ -388,10 +388,7 @@ export function userAttachmentRefsOf(meta: unknown): UserAttachmentRef[] {
     const ann = asObject(o['annotations']);
     const fileId = ann ? str(ann['fileId']) : '';
     if (!fileId) continue;
-    const size =
-      typeof o['data'] === 'object' && o['data'] !== null && 'length' in (o['data'] as object)
-        ? Number((o['data'] as unknown[]).length ?? 0)
-        : 0;
+    const size = inlineDataByteLength(o['data']);
     out.push({
       fileId,
       mime,
@@ -400,6 +397,26 @@ export function userAttachmentRefsOf(meta: unknown): UserAttachmentRef[] {
     });
   }
   return out;
+}
+
+/**
+ * inline_data.data 字节数（C-3 治理双读，annotations.size 缺失时的回退口径）：
+ * - string（后端新行，标准 base64 文本）：解码长度 = floor(chars*3/4) − padding；
+ *   非法 base64（同 inlineImageOf 校验口径：空串/非 4 对齐/非法字符/异常 padding）
+ *   回退 0（对齐既有非数组 data 的容错语义）；
+ * - number[]（存量行）：原 data.length（沿用旧对象 length 回退口径，零语义漂移）；
+ * - 其余形态：0。
+ */
+function inlineDataByteLength(data: unknown): number {
+  if (typeof data === 'string') {
+    if (!isBase64Text(data)) return 0;
+    const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
+    return Math.floor((data.length * 3) / 4) - padding;
+  }
+  if (typeof data === 'object' && data !== null && 'length' in data) {
+    return Number((data as unknown[]).length ?? 0);
+  }
+  return 0;
 }
 
 /**

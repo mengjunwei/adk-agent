@@ -432,6 +432,101 @@ describe('userAttachmentRefsOf 附件轻引用（item 272 G2 泛化：不再限 
     expect(refs[1]).toMatchObject({ fileId: 'f-2', size: 5, kind: 3 });
   });
 
+  it('C-3 双读：data 为 base64 字符串时 size 回退=解码字节数（与同字节 number[] 一致）', () => {
+    const refs = userAttachmentRefsOf(
+      rowMeta([
+        {
+          mime_type: 'image/png',
+          data: 'iVBORw==', // 8 字符 / 2 padding → 4 字节
+          annotations: { fileId: 'f-str-1' },
+        },
+        {
+          mime_type: 'image/png',
+          data: 'iVBORw0KGgo=', // 12 字符 / 1 padding → 8 字节
+          annotations: { fileId: 'f-str-2' },
+        },
+        {
+          mime_type: 'application/pdf',
+          data: 'QUFB', // 4 字符 / 0 padding → 3 字节
+          annotations: { fileId: 'f-str-3' },
+        },
+        {
+          mime_type: 'image/png',
+          data: [137, 80, 78, 71, 13, 10, 26, 10], // number[] 存量：原 data.length
+          annotations: { fileId: 'f-arr' },
+        },
+      ]),
+    );
+    expect(refs).toHaveLength(4);
+    expect(refs[0]).toMatchObject({ fileId: 'f-str-1', size: 4, kind: 1 });
+    expect(refs[1]).toMatchObject({ fileId: 'f-str-2', size: 8, kind: 1 });
+    expect(refs[2]).toMatchObject({ fileId: 'f-str-3', size: 3, kind: 3 });
+    expect(refs[3]).toMatchObject({ fileId: 'f-arr', size: 8, kind: 1 });
+    // 字符串与同字节 number[] 双读 size 等价
+    const strRef = userAttachmentRefsOf(
+      rowMeta([{ mime_type: 'image/png', data: 'iVBORw==', annotations: { fileId: 'same' } }]),
+    );
+    const arrRef = userAttachmentRefsOf(
+      rowMeta([
+        {
+          mime_type: 'image/png',
+          data: [137, 80, 78, 71],
+          annotations: { fileId: 'same' },
+        },
+      ]),
+    );
+    expect(strRef[0]?.size).toBe(arrRef[0]?.size);
+  });
+
+  it('C-3 双读：大 base64 字符串（40000 字节）size=解码长度；异常字符串回退 0', () => {
+    const big = btoa('A'.repeat(40_000));
+    const refs = userAttachmentRefsOf(
+      rowMeta([{ mime_type: 'image/png', data: big, annotations: { fileId: 'f-big' } }]),
+    );
+    expect(refs[0]?.size).toBe(40_000);
+    // 与 number[] 大数组路径一致
+    const bigArr = userAttachmentRefsOf(
+      rowMeta([
+        {
+          mime_type: 'image/png',
+          data: Array.from({ length: 40_000 }, () => 65),
+          annotations: { fileId: 'f-big' },
+        },
+      ]),
+    );
+    expect(bigArr[0]?.size).toBe(refs[0]?.size);
+
+    // 异常字符串（空串/非 4 对齐/非法字符/异常 padding）回退 0（既有非数组 data 容错语义）
+    const bad = ['', 'abc', 'not base64!', '====', 'AB=C', 'A===', 'QQ', 'iVBORw==\n'];
+    const badRefs = userAttachmentRefsOf(
+      rowMeta(
+        bad.map((data, i) => ({
+          mime_type: 'image/png',
+          data,
+          annotations: { fileId: `f-bad-${i}` },
+        })),
+      ),
+    );
+    expect(badRefs.map((r) => r.size)).toEqual(bad.map(() => 0));
+
+    // annotations.size 显式存在时恒优先（不受字符串形态/合法性影响）
+    const explicit = userAttachmentRefsOf(
+      rowMeta([
+        { mime_type: 'image/png', data: 'iVBORw==', annotations: { fileId: 'f-a', size: 99 } },
+        { mime_type: 'image/png', data: 'bad', annotations: { fileId: 'f-b', size: 7 } },
+      ]),
+    );
+    expect(explicit.map((r) => r.size)).toEqual([99, 7]);
+    // 其余非 string/array 形态仍回退 0
+    const other = userAttachmentRefsOf(
+      rowMeta([
+        { mime_type: 'image/png', data: 42, annotations: { fileId: 'f-n' } },
+        { mime_type: 'image/png', annotations: { fileId: 'f-u' } },
+      ]),
+    );
+    expect(other.map((r) => r.size)).toEqual([0, 0]);
+  });
+
   it('无 fileId 锚的 part 跳过（存量行口径）；非 InlineData part 不误收', () => {
     expect(
       userAttachmentRefsOf(
