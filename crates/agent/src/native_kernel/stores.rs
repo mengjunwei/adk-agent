@@ -1501,7 +1501,7 @@ struct Directive {
 
 /// P2-B1/B2 回队指令载荷构造（供单测/内部驱动 `SliceRunStore` requeue 分支）：
 /// `wait` 围栏写已由 executor 在装配段完成（`Running→Waiting`、释放租约、
-/// `not_before=回队时刻`），finish 面只读回当前行原样返回。
+/// `not_before=回队时刻+poll_interval` 一拍后可认领），finish 面只读回当前行原样返回。
 pub fn requeue_directive_payload() -> Value {
     directive_value(json!({ "kind": "requeue" }))
 }
@@ -1709,7 +1709,7 @@ impl DurableRunStore for SliceRunStore {
             Some(d) if d.kind == "requeue" => {
                 // P2-B1/B2 回队（claim 后回队，设计 §2.1②/§2.2③）：`wait` 围栏写已由
                 // executor 在装配段以本 epoch 完成（Running→Waiting、release_lease、
-                // not_before=回队时刻）——本分支**只读回当前行原样返回，绝不再写**
+                // not_before=回队时刻+poll_interval）——本分支**只读回当前行原样返回，绝不再写**
                 // （state 已非 Running，任何写必撞 check_fence 成 LeaseLost 噪声）。
                 // 下一次 claim 走 claim_step 的 Waiting→`started=0` 分支
                 //（durable_transitions.rs:49-52）——**不烧 attempt**，与 EXHAUST 判死

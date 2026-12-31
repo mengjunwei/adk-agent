@@ -92,6 +92,8 @@ struct Rig {
     session: Uuid,
     /// 脚本假模型句柄（F1 回归：断言 board 通知载荷到达模型上下文）。
     llm: Arc<adk_model::ScriptedLlm>,
+    /// DF-1 回归：executor 配置的 poll_interval（回队 not_before=now+poll 的窗宽）。
+    poll_interval: Duration,
     fx: ClusterFixture,
 }
 
@@ -111,6 +113,23 @@ async fn rig_with_board(
     lease_store: Option<Arc<dyn LeaseStore>>,
     with_board: bool,
 ) -> (Rig, Option<Arc<board::BoardStore>>) {
+    rig_with_board_poll(
+        host_affinity,
+        self_node,
+        lease_store,
+        with_board,
+        Duration::from_millis(25),
+    )
+    .await
+}
+
+async fn rig_with_board_poll(
+    host_affinity: WorkspaceAffinity,
+    self_node: &str,
+    lease_store: Option<Arc<dyn LeaseStore>>,
+    with_board: bool,
+    poll_interval: Duration,
+) -> (Rig, Option<Arc<board::BoardStore>>) {
     let fx = ClusterFixture::new(build_registry(vec![])).await;
     let (tenant, _team, owner) = fx.add_tenant().await;
     let session = fx.session(tenant, owner).await;
@@ -121,7 +140,7 @@ async fn rig_with_board(
     let board = with_board.then(|| Arc::new(board::BoardStore::new(fx.db.clone())));
     let mut cfg = simple_cfg();
     cfg.node_identity = Some(self_node.to_string());
-    cfg.poll_interval = Duration::from_millis(25);
+    cfg.poll_interval = poll_interval;
     let stores = fx.stores().await;
     let slice_runs =
         Arc::new(SliceRunStore::new(stores.inner_runs.clone()).with_lease_ttl(cfg.lease_ttl));
@@ -162,6 +181,7 @@ async fn rig_with_board(
         owner,
         session,
         llm,
+        poll_interval: cfg.poll_interval,
         fx,
     };
     (rig, board)
@@ -233,6 +253,16 @@ async fn worker_finish(
         .unwrap_or_else(|e| panic!("worker finish: {e}"))
 }
 
+/// 等过 `not_before` 窗（DF-1 后回队行一拍内不可认领）：按剩余毫秒 sleep + 余量。
+async fn sleep_past_not_before(at: Option<chrono::DateTime<chrono::Utc>>) {
+    if let Some(at) = at {
+        let remain = (at - chrono::Utc::now()).num_milliseconds();
+        if remain > 0 {
+            tokio::time::sleep(Duration::from_millis(remain.unsigned_abs() + 20)).await;
+        }
+    }
+}
+
 /// ① 主线：非宿主节点 claim 后回队（attempt 不烧）→ 宿主失联 → 本地接管完成
 /// （全程 attempt=1：回队走 claim_step `Waiting→started=0`，与 EXHAUST 解耦）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -252,9 +282,11 @@ async fn affinity_requeue_to_fresh_host_then_local_takeover_attempt_preserved() 
     assert_eq!(record.attempt, 1, "Queued 首次 claim attempt=1");
 
     // 非宿主 claim → 回队指令（围栏 wait 已写：Waiting + attempt 不烧 + 租约释放）。
+    let t_before = chrono::Utc::now();
     let out = execute(&rig, &record.run_id)
         .await
         .unwrap_or_else(|e| panic!("回队腿 execute 报错: {e}"));
+    let t_after = chrono::Utc::now();
     assert_eq!(
         native_directive_kind(&out).as_deref(),
         Some("requeue"),
@@ -273,11 +305,29 @@ async fn affinity_requeue_to_fresh_host_then_local_takeover_attempt_preserved() 
         "回队绝不烧 attempt（claim_step started=0 口径）"
     );
     assert!(row.lease_owner.is_none(), "wait 必须释放租约行");
+    // DF-1：not_before=回队时刻+poll_interval（设计 §2.1②「一拍后可认领」）——
+    // 落在 [t_before+poll, t_after+poll] 窗内；严禁 not_before=now（同 worker
+    // claim 循环热循环）。
+    let not_before = row
+        .not_before
+        .unwrap_or_else(|| panic!("回队必须设 not_before（DF-1）"));
+    let poll = chrono::Duration::from_std(rig.poll_interval)
+        .unwrap_or_else(|_| panic!("poll_interval 转换失败"));
     assert!(
-        row.not_before.is_some_and(|at| at <= chrono::Utc::now()),
-        "not_before=回队时刻，一拍后即可认领"
+        not_before > t_before && not_before >= t_before + poll,
+        "DF-1：not_before 必须 = 回队时刻+poll_interval（> now），\
+         not_before={not_before} t_before={t_before} poll={:?}",
+        rig.poll_interval
+    );
+    assert!(
+        not_before <= t_after + poll,
+        "DF-1：not_before 不得超出回队窗（t_after+poll）：\
+         not_before={not_before} t_after={t_after} poll={:?}",
+        rig.poll_interval
     );
 
+    // DF-1：回队行一拍内不可认领——等过 not_before 窗后再 claim。
+    sleep_past_not_before(row.not_before).await;
     // 宿主失联（心跳过期 >30s）→ 本地接管完成（同一 run，attempt 不变）。
     set_node_heartbeat_age(&rig.db, &node_a, 120).await;
     let (record2, epoch2) = claim(&rig, "worker-node-b-again").await;
@@ -302,6 +352,104 @@ async fn affinity_requeue_to_fresh_host_then_local_takeover_attempt_preserved() 
     assert_eq!(
         row.attempt, 1,
         "全程 attempt=1（回队+接管零烧 attempt，EXHAUST 解耦）"
+    );
+    rig.fx.cleanup().await;
+}
+
+/// ③ DF-1 回归锁（QA P2-D 矩阵 F12-D1）：亲和回队 `not_before=now+poll_interval`
+/// ——回队后一拍内同 worker 再 claim 必须落空（禁止 `not_before=now` 热循环：
+/// 非宿主节点对已登记宿主项目 3ms 一拍、7.38s 内 lease_epoch 飙到 579）。
+/// 窗口内连续 claim 全 None（离线等价于 QA 真机「3 节点稳态 epoch 小值」：
+/// 窗口内零再认领 → lease_epoch 不涨），窗过期后恰一次认领成功且 attempt 不烧。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn affinity_requeue_not_before_delayed_by_poll_interval_no_hot_loop() {
+    let node_a = Uuid::now_v7().to_string();
+    let node_b = Uuid::now_v7().to_string();
+    let poll_interval = Duration::from_millis(300);
+    let (rig, _) = rig_with_board_poll(
+        WorkspaceAffinity::Host(node_a.clone()),
+        &node_b,
+        Some(Arc::new(adk_core::InMemoryLeaseStore::new())),
+        false,
+        poll_interval,
+    )
+    .await;
+    seed_node(&rig.db, &node_a, 0).await; // 宿主心跳新鲜
+
+    let _run_id = enqueue_run(&rig, "biz-df1-backoff").await;
+    let (record, epoch) = claim(&rig, "worker-node-b").await;
+    assert_eq!(record.attempt, 1);
+
+    let t_before = chrono::Utc::now();
+    let out = execute(&rig, &record.run_id)
+        .await
+        .unwrap_or_else(|e| panic!("回队腿 execute 报错: {e}"));
+    let t_after = chrono::Utc::now();
+    assert_eq!(
+        native_directive_kind(&out).as_deref(),
+        Some("requeue"),
+        "非宿主 claim 必须返回回队指令：{out}"
+    );
+    let _ = worker_finish(&rig, &record.run_id, epoch, &out).await;
+    let row = rig
+        .slice_runs
+        .get(&record.run_id)
+        .await
+        .unwrap_or_else(|e| panic!("get: {e}"))
+        .unwrap_or_else(|| panic!("run 行缺失"));
+    assert_eq!(row.state, RunState::Waiting);
+    let not_before = row
+        .not_before
+        .unwrap_or_else(|| panic!("回队必须设 not_before（DF-1）"));
+    let poll =
+        chrono::Duration::from_std(poll_interval).unwrap_or_else(|_| panic!("poll 转换失败"));
+    assert!(
+        not_before >= t_before + poll && not_before <= t_after + poll,
+        "DF-1：not_before 必须 = 回队时刻+poll_interval：\
+         not_before={not_before} t_before={t_before} t_after={t_after} poll={poll:?}"
+    );
+
+    // 窗口内热循环探针：同 worker 立即连续 claim 全落空——还原 not_before=now
+    // 时首探即 Some（红：热循环 + epoch 飙升）。
+    let mut attempts_in_window = 0u32;
+    while chrono::Utc::now() + chrono::Duration::milliseconds(40) < not_before {
+        let claimed = rig
+            .slice_runs
+            .claim(&rig.queue, "worker-node-b-hot", Duration::from_secs(60))
+            .await
+            .unwrap_or_else(|e| panic!("claim: {e}"));
+        assert!(
+            claimed.is_none(),
+            "DF-1：not_before 窗内不得被再认领（一拍后可认领）：{claimed:?}"
+        );
+        attempts_in_window += 1;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        attempts_in_window > 0,
+        "窗口内探针至少跑过一次（poll_interval={poll_interval:?} 足够宽）"
+    );
+    // 窗口内零认领 → lease_epoch 不涨（热循环否定）。
+    let cur = rig
+        .slice_runs
+        .get(&record.run_id)
+        .await
+        .unwrap_or_else(|e| panic!("get: {e}"))
+        .unwrap_or_else(|| panic!("run 行缺失"));
+    assert_eq!(
+        cur.lease_epoch, epoch,
+        "DF-1：窗口内 lease_epoch 不得上涨（零再认领=零热循环）"
+    );
+    assert_eq!(cur.attempt, 1, "窗口内零 attempt 消耗");
+
+    // 窗过期后可认领：恰一次认领成功，attempt 不烧（Waiting→started=0）、epoch+1。
+    sleep_past_not_before(Some(not_before)).await;
+    let (record2, epoch2) = claim(&rig, "worker-node-b-again").await;
+    assert_eq!(record2.run_id, record.run_id, "窗过期后同一 run 可再认领");
+    assert_eq!(
+        (record2.attempt, epoch2),
+        (1, epoch + 1),
+        "一拍后认领：attempt 不烧、epoch 仅 +1（非热循环）"
     );
     rig.fx.cleanup().await;
 }
@@ -504,6 +652,15 @@ async fn affinity_requeue_preserves_drained_board_pending() {
         1,
         "回队轮绝不得消费 board 通知（F1：drain 先于判定链=通知恒失）"
     );
+
+    // DF-1：回队行 not_before=now+poll_interval——等过一拍窗再认领。
+    let row = rig
+        .slice_runs
+        .get(&record.run_id)
+        .await
+        .unwrap_or_else(|e| panic!("get: {e}"))
+        .unwrap_or_else(|| panic!("run 行缺失"));
+    sleep_past_not_before(row.not_before).await;
 
     // 宿主失联 → 本节点接管完成：通知 drain 恰一次且载荷到达模型上下文。
     set_node_heartbeat_age(&rig.db, &node_a, 120).await;
