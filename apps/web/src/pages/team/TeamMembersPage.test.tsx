@@ -6,7 +6,7 @@ import { TeamMembersPage } from '@/pages/team/TeamMembersPage';
 import { makeMeFixture, makeMultiTenantMe, orgError, pickSelectOption, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
 import { tokenStore } from '@/auth/tokenStore';
 
-const PARAMS = { path: '/teams/:teamId/members', route: '/teams/tm-1/members' };
+const PARAMS = { path: '/members', route: '/members?teamId=tm-1' };
 
 const ROLES = [
   { id: 'r-1', code: 'team_admin', name: '团队管理员', scope: 2, builtin: true, menuPerms: [], resourcePerms: [] },

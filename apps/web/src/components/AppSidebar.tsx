@@ -115,10 +115,11 @@ export function AppSidebar(props: {
   const { collapsed, drawerOpen, onToggleCollapsed, onCloseDrawer } = props;
   const location = useLocation();
   const { theme, toggle: toggleTheme } = useTheme();
-  const { me, currentTenant, currentTeam } = usePerm();
+  const { me, currentTenant } = usePerm();
 
   // 组织管理菜单（A1 Task 5.1）：由注册表按 menu 码过滤渲染；无任何可见项不占位。
-  const adminMenus: MenuNode[] = visibleMenus(me, currentTenant?.id ?? null, currentTeam?.id ?? null);
+  // FE-5：团队域路径平路径化（无 teamId 占位），visibleMenus 只消费租户上下文 id。
+  const adminMenus: MenuNode[] = visibleMenus(me, currentTenant?.id ?? null);
   const isMenuActive = (m: MenuNode): boolean => m.path != null && location.pathname === m.path;
 
   return (

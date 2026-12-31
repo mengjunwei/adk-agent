@@ -1,9 +1,10 @@
 // 菜单注册表（A1 Task 5.1 / spec §7）：静态声明 key/perm/scope/path/label/children。
-// 侧栏导航由 visibleMenus(me, tenantId, teamId) 渲染；路由用 <RequirePerm> 守卫；
+// 侧栏导航由 visibleMenus(me, tenantId) 渲染；路由用 <RequirePermRoute> 守卫；
 // 页内按钮用 usePerm().can。平台节点看 isPlatformAdmin；租户节点看当前租户权限码；
 // 团队节点看任一团队持码并集（item 45 FE-2：聚合读端点本服务成员集语义，入口不再
 // 系 currentTeam——canAnyTeamPerm 单源，与路由/按钮守卫两链对齐）。
-// path 的 :tenantId / :teamId 占位按当前上下文替换。
+// path 的 :tenantId 占位按租户上下文替换；团队域节点（FE-5/D-4 平路径化）已无
+// :teamId 占位——聚合读面路径不再携带团队语境。
 import { canAnyTeamPerm } from '@/auth/meStore';
 import type { Me } from '@/auth/meStore';
 
@@ -12,7 +13,7 @@ export type MenuScope = 'platform' | 'tenant' | 'team';
 export interface MenuNode {
   key: string;
   label: string;
-  /** 路由模板：:tenantId / :teamId 占位由 visibleMenus 按当前上下文替换 */
+  /** 路由模板：:tenantId 占位由 visibleMenus 按租户上下文替换（团队域已平路径无占位） */
   path?: string;
   perm: string;
   /** 任一命中即可见（cortex 合并入口 perm 数组同款语义）；缺省按 perm 单码判定 */
@@ -21,10 +22,9 @@ export interface MenuNode {
   children?: MenuNode[];
   /**
    * GLOBALVIEW 跨团队聚合读面标记（QA-DEF-P3-GLOBALVIEW 同名口径）：标示本节点
-   * 数据面为跨团队聚合读端点（path 无 :teamId 语境语义）。item 45 FE-2 后团队域
-   * 可见性已统一为并集判码（任一团队持码 ∪ 平台管理员 ∪ fail-open，见
-   * canAnyTeamPerm）——本字段不再参与判定，保留为聚合读面标记供 P3 路由平路径
-   * 化（D-4）识别 path 去参面。
+   * 数据面为跨团队聚合读端点。item 45 FE-2 后团队域可见性已统一为并集判码（任一
+   * 团队持码 ∪ 平台管理员 ∪ fail-open，见 canAnyTeamPerm）——本字段不参与判定；
+   * FE-5 后团队域 path 全部平路径化（无 :teamId 占位），本字段保留为聚合读面标记。
    */
   aggregate?: boolean;
 }
@@ -45,22 +45,22 @@ export const MENUS: MenuNode[] = [
   { key: 'auditLogs', label: '审计日志', path: '/tenants/:tenantId/audit-logs', perm: 'audit:read', scope: 'tenant' },
   { key: 'rules', label: '规则管理', path: '/tenants/:tenantId/rules', perm: 'rules:manage', scope: 'tenant' },
   { key: 'schedules', label: '定时任务', path: '/tenants/:tenantId/schedules', perm: 'scheduler:manage', scope: 'tenant' },
-  // 团队域（当前团队合并权限码）
-  { key: 'teamMembers', label: '团队成员', path: '/teams/:teamId/members', perm: 'menu:team_members', scope: 'team' },
+  // 团队域（任一团队合并权限码并集；FE-5 平路径化——路径无 :teamId 占位）
+  { key: 'teamMembers', label: '团队成员', path: '/members', perm: 'menu:team_members', scope: 'team' },
   // FE2：skill/MCP + W-NEW-13 插件三页并一入口（cortex 形态借面：单页聚合 tab——
-  // /teams/:teamId/capabilities 内嵌原三页，旧三路由 redirect 保深链）。permAny=
+  // /capabilities 内嵌原三页，旧团队域路由 redirect 保深链）。permAny=
   // 任一命中即见入口（cortex route perm 数组同款）；页内 tab 无码者由各页自身
   // 接口 fail-closed 兜底。代表 perm 取 skill:read（注册表形状断言锚）
   {
     key: 'capabilities',
     label: '能力管理',
-    path: '/teams/:teamId/capabilities',
+    path: '/capabilities',
     perm: 'skill:read',
     permAny: ['skill:read', 'mcp:read', 'skill:manage'],
     scope: 'team',
   },
-  { key: 'providers', label: '模型供应商', path: '/teams/:teamId/providers', perm: 'provider:read', scope: 'team' },
-  { key: 'projects', label: '项目管理', path: '/teams/:teamId/projects', perm: 'menu:projects', scope: 'team' },
+  { key: 'providers', label: '模型供应商', path: '/providers', perm: 'provider:read', scope: 'team' },
+  { key: 'projects', label: '项目管理', path: '/projects', perm: 'menu:projects', scope: 'team' },
 ];
 
 /** 节点判定码集：permAny 任一命中语义（缺省回落 [perm] 单码）。 */
@@ -75,12 +75,13 @@ function tenantPermsOf(me: Me | null, tenantId: string | null): ReadonlySet<stri
 }
 
 /**
- * 按权限码过滤出可见菜单，并把路径占位替换为当前上下文 id。
+ * 按权限码过滤出可见菜单，并把路径 :tenantId 占位替换为租户上下文 id。
  * 租户节点在无对应租户上下文时整体不可见；团队节点（item 45 FE-2）按任一团队
  * 持码并集判码——不系当前团队上下文（canAnyTeamPerm：并集 ∪ 平台管理员 ∪
- * fail-open），无团队上下文时入口同样成立。
+ * fail-open），无团队上下文时入口同样成立；FE-5 平路径化后团队域 path 已无
+ * :teamId 占位（不再消费 teamId 参数）。
  */
-export function visibleMenus(me: Me | null, tenantId: string | null, teamId: string | null): MenuNode[] {
+export function visibleMenus(me: Me | null, tenantId: string | null): MenuNode[] {
   const tenantPerms = tenantPermsOf(me, tenantId);
   return MENUS.flatMap((node) => {
     const ok =
@@ -93,9 +94,7 @@ export function visibleMenus(me: Me | null, tenantId: string | null, teamId: str
             // 会话入口既有口径
             canAnyTeamPerm(me, codesOf(node));
     if (!ok) return [];
-    const path = node.path
-      ?.replace(':tenantId', tenantId ?? '')
-      .replace(':teamId', teamId ?? '');
+    const path = node.path?.replace(':tenantId', tenantId ?? '');
     return [{ ...node, path }];
   });
 }

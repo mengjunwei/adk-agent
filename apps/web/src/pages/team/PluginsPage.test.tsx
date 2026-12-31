@@ -51,12 +51,12 @@ const PERMS = ['skill:manage'];
 function renderPage(client: unknown) {
   return render(
     <ApiClientProvider client={client as ApiClient}>
-      <MemoryRouter initialEntries={['/teams/tm-1/plugins']}>
+      <MemoryRouter initialEntries={['/capabilities']}>
         <ConfigProvider autoInsertSpaceInButton={false}>
           <AntdApp>
             <FeedbackBinder />
             <Routes>
-              <Route path="/teams/:teamId/plugins" element={<PluginsPage />} />
+              <Route path="/capabilities" element={<PluginsPage />} />
               <Route path="/login" element={<div>登录页</div>} />
             </Routes>
           </AntdApp>

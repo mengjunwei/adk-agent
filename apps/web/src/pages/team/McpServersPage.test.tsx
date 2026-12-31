@@ -13,12 +13,12 @@ import { makeMeFixture, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
 function renderPage(client: unknown) {
   return render(
     <ApiClientProvider client={client as ApiClient}>
-      <MemoryRouter initialEntries={['/teams/tm-1/mcp-servers']}>
+      <MemoryRouter initialEntries={['/capabilities']}>
         <ConfigProvider autoInsertSpaceInButton={false}>
           <AntdApp>
             <FeedbackBinder />
             <Routes>
-          <Route path="/teams/:teamId/mcp-servers" element={<McpServersPage />} />
+          <Route path="/capabilities" element={<McpServersPage />} />
           <Route path="/login" element={<div>登录页</div>} />
             </Routes>
           </AntdApp>

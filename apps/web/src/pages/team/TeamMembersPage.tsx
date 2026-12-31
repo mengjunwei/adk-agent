@@ -4,7 +4,7 @@
 // 4705 团队成员必须是租户成员——服务端消息透出。
 // 批5-1 表单内原生 select 保留（批5-2 随 Form 迁移换 antd Select）。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useParams } from 'react-router';
+import { Link, useSearchParams } from 'react-router';
 import { Alert, Button, Form, Input, Modal, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
@@ -21,7 +21,7 @@ import { formatTime } from '@/utils/format';
 
 export function TeamMembersPage() {
   const client = useApi();
-  const { teamId } = useParams<{ teamId: string }>();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { me, refresh } = useMe();
   const { currentTenant } = usePerm();
   const [members, setMembers] = useState<MemberDto[] | null>(null);
@@ -38,8 +38,17 @@ export function TeamMembersPage() {
   const [roleEditForm] = Form.useForm<{ roleId: string }>();
   const [removing, setRemoving] = useState<MemberDto | null>(null);
 
-  // 页面路由只有 teamId：所属租户优先从 me.teams 反查，回退当前租户上下文
-  const tenantId = me?.teams.find((t) => t.id === teamId)?.tenantId ?? currentTenant?.id ?? null;
+  // 团队语境（item 45 FE-5 平路径化 / D-4）：路由不再携带 teamId 参——?teamId=
+  // 显式选团队（旧 /teams/:teamId/members redirect 携带该 query 保深链）；缺省
+  // 回落首个持 menu:team_members 码的团队 → 首个团队（多团队页内选择器切换）。
+  const teams = me?.teams ?? [];
+  const queryTeamId = searchParams.get('teamId');
+  const teamId =
+    queryTeamId != null && teams.some((t) => t.id === queryTeamId)
+      ? queryTeamId
+      : (teams.find((t) => t.perms.includes('menu:team_members'))?.id ?? teams[0]?.id ?? null);
+  // 所属租户优先从 me.teams 反查，回退当前租户上下文
+  const tenantId = teams.find((t) => t.id === teamId)?.tenantId ?? currentTenant?.id ?? null;
   // 租户列三档显隐（item 45 FE-1 单源化：定域页行同租户——显式体现行内归宿，
   // 行值=页面级租户（teamId 反查），名称经 me.tenants join）
   const { multiTenant } = useOwnershipView();
@@ -273,6 +282,21 @@ export function TeamMembersPage() {
                 placeholder="搜索成员、用户名或角色…"
                 style={{ width: 224 }}
               />
+              {teams.length > 1 ? (
+                // FE-5 平路径化：团队语境由页内显式选择器承载（多团队才渲染；
+                // 选择写入 ?teamId= 保持刷新/分享一致）
+                <Select
+                  aria-label="选择团队"
+                  className="min-w-36"
+                  virtual={false}
+                  value={teamId ?? undefined}
+                  onChange={(v: string) => setSearchParams({ teamId: v }, { replace: true })}
+                  options={teams.map((t) => ({
+                    value: t.id,
+                    label: multiTenant ? `${t.tenantName} / ${t.name}` : t.name,
+                  }))}
+                />
+              ) : null}
               <Tag color="processing">共 {members?.length ?? 0} 人</Tag>
             </>
           }
