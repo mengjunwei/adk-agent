@@ -145,6 +145,14 @@ describe('MessageBubble 用户气泡附件区', () => {
     expect(screen.queryByTestId('attachment-lightbox')).not.toBeInTheDocument();
   });
 
+  it('共享 ImageLightbox：ESC 同样关闭（item 282 A-2 抽共享组件后的回归锁）', () => {
+    render(<MessageBubble item={msg({ role: 'user', text: '看图', attachments: [IMG] })} />);
+    fireEvent.click(screen.getByRole('button', { name: '放大查看 截图.png' }));
+    expect(screen.getByTestId('attachment-lightbox')).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('attachment-lightbox')).not.toBeInTheDocument();
+  });
+
   it('文档附件渲染文件胶囊（文件名+大小），不出缩略图', () => {
     render(<MessageBubble item={msg({ role: 'user', text: '见附件', attachments: [DOC] })} />);
     expect(screen.getByTestId('attachment-capsule').textContent).toContain('报告.pdf');
