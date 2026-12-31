@@ -116,3 +116,44 @@ describe('McpServersPage（FE2 · 团队强绑定）', () => {
     await waitFor(() => expect(deleteMcpServer).toHaveBeenCalledWith('tm-1', 'mc-1'));
   });
 });
+
+describe('McpServersPage FE-6 写钮并集判码 + 行级码行内锚（不系 currentTeam）', () => {
+  beforeEach(() => {
+    resetMe();
+    resetFeedback();
+  });
+
+  function twoTeamMe(first: string[], second: string[]) {
+    const base = makeMeFixture({ teamPerms: first });
+    return {
+      ...base,
+      teams: [
+        { ...base.teams[0]!, perms: [...first] },
+        { ...base.teams[0]!, id: 'tm-2', name: '团队二', perms: [...second] },
+      ],
+    };
+  }
+
+  it('首团队缺 mcp:manage、次团队持码 → 页头新建钮渲染；行级写钮按行内团队码（tm-1 行隐、tm-2 行显）', async () => {
+    await setupMe(twoTeamMe(['mcp:read'], ['mcp:read', 'mcp:manage']));
+    renderPage({
+      listAllMcpServers: vi.fn().mockResolvedValue([
+        { ...SERVERS[0]!, id: 'mc-1', teamId: 'tm-1' },
+        { ...SERVERS[0]!, id: 'mc-2', teamId: 'tm-2', slug: 'websearch', displayName: '网页搜索' },
+      ]),
+    });
+    await waitFor(() => expect(screen.getByText('网页搜索')).toBeInTheDocument());
+    // 页头写钮并集口径：次团队持 mcp:manage 即渲染
+    expect(screen.getAllByRole('button', { name: '新建 MCP' }).length).toBeGreaterThanOrEqual(1);
+    // 行级写钮锚行内团队：仅 tm-2 行（持码）出现探测钮
+    expect(screen.getAllByRole('button', { name: '探测连通性' })).toHaveLength(1);
+  });
+
+  it('两团队皆缺 mcp:manage → 页头新建钮不渲染（fail-closed 负例）', async () => {
+    await setupMe(twoTeamMe(['mcp:read'], ['mcp:read']));
+    renderPage({ listAllMcpServers: vi.fn().mockResolvedValue(SERVERS) });
+    await waitFor(() => expect(screen.getByText('文件系统服务')).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: '新建 MCP' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '探测连通性' })).not.toBeInTheDocument();
+  });
+});

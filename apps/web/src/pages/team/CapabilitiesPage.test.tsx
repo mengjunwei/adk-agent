@@ -21,7 +21,7 @@ function makeClient(): unknown {
   return {
     listAllSkills: vi.fn().mockResolvedValue([]),
     listAllMcpServers: vi.fn().mockResolvedValue([]),
-    listPlugins: vi.fn().mockResolvedValue([]),
+    listAllPlugins: vi.fn().mockResolvedValue([]),
   };
 }
 

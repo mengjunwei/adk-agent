@@ -112,10 +112,10 @@ describe('PluginsPage（插件管理 · W-NEW-13 批 1 管理面）', () => {
     localStorage.clear();
   });
 
-  it('渲染列表：displayName 主显+name mono 小字/来源 tag/状态 tag，数据走团队端点 listPlugins', async () => {
+  it('渲染列表：displayName 主显+name mono 小字/来源 tag/状态 tag，数据走聚合端点 listAllPlugins', async () => {
     await setupMe(makeMeFixture({ teamPerms: PERMS }));
-    const listPlugins = vi.fn().mockResolvedValue(PLUGINS);
-    renderPage(makeClient({ listPlugins }));
+    const listAllPlugins = vi.fn().mockResolvedValue(PLUGINS);
+    renderPage(makeClient({ listAllPlugins }));
     await waitFor(() => expect(screen.getByText('评审专家')).toBeInTheDocument());
     // 主列 displayName 优先 + name mono 小字辅助
     expect(screen.getByText('review-expert')).toBeInTheDocument();
@@ -125,23 +125,23 @@ describe('PluginsPage（插件管理 · W-NEW-13 批 1 管理面）', () => {
     // 状态 tag + 操作列启停钮同文本（tag 启用/停用 + pl-2 行钮「启用」）→ 计数版
     expect(screen.getAllByText('启用').length).toBeGreaterThanOrEqual(2);
     expect(screen.getAllByText('停用').length).toBeGreaterThanOrEqual(2);
-    expect(listPlugins).toHaveBeenCalledWith('tm-1');
+    expect(listAllPlugins).toHaveBeenCalledWith();
   });
 
   it('无团队上下文：聚合空态引导（FE-4 切换器表述退役）+ 不发请求（FE2 隔离口径）', async () => {
     resetMe();
-    const listPlugins = vi.fn();
-    renderPage(makeClient({ listPlugins }));
+    const listAllPlugins = vi.fn();
+    renderPage(makeClient({ listAllPlugins }));
     expect(await screen.findByText('暂无可访问的团队')).toBeInTheDocument();
     expect(screen.getByText('插件按所属团队聚合展示，加入团队后即可在此管理')).toBeInTheDocument();
     // 旧「顶部切换器」表述不得残留（切换器已退役）
     expect(screen.queryByText(/顶部切换器/)).not.toBeInTheDocument();
-    expect(listPlugins).not.toHaveBeenCalled();
+    expect(listAllPlugins).not.toHaveBeenCalled();
   });
 
   it('过滤：关键词+状态+来源 AND 叠加', async () => {
     await setupMe(makeMeFixture({ teamPerms: PERMS }));
-    renderPage(makeClient({ listPlugins: vi.fn().mockResolvedValue(PLUGINS) }));
+    renderPage(makeClient({ listAllPlugins: vi.fn().mockResolvedValue(PLUGINS) }));
     await waitFor(() => expect(screen.getByText('评审专家')).toBeInTheDocument());
     // 关键词命中一个
     await userEvent.type(screen.getByPlaceholderText('搜索显示名、名称或描述…'), '评审');
@@ -180,8 +180,8 @@ describe('PluginsPage（插件管理 · W-NEW-13 批 1 管理面）', () => {
       hasMcp: true,
       replaced: true,
     });
-    const listPlugins = vi.fn().mockResolvedValue([]);
-    renderPage(makeClient({ listPlugins, uploadPlugin }));
+    const listAllPlugins = vi.fn().mockResolvedValue([]);
+    renderPage(makeClient({ listAllPlugins, uploadPlugin }));
     await userEvent.click(screen.getAllByRole('button', { name: '安装插件' })[0]!);
     const file = new File([new Uint8Array([1, 2, 3])], 'plugin.zip', { type: 'application/zip' });
     const input = document.querySelector('input[type="file"]') as HTMLInputElement;
@@ -203,13 +203,13 @@ describe('PluginsPage（插件管理 · W-NEW-13 批 1 管理面）', () => {
     expect(sent.name).toBe('plugin.zip');
     expect(opts).toEqual({ replace: true });
     expect(await screen.findByText(/已安装 3 个技能、2 个 MCP/)).toBeInTheDocument();
-    await waitFor(() => expect(listPlugins.mock.calls.length).toBeGreaterThanOrEqual(2));
+    await waitFor(() => expect(listAllPlugins.mock.calls.length).toBeGreaterThanOrEqual(2));
   });
 
   it('启停：行「停用」钮 PATCH body {enabled:false}', async () => {
     await setupMe(makeMeFixture({ teamPerms: PERMS }));
     const setPluginStatus = vi.fn().mockResolvedValue({ status: 0 });
-    renderPage(makeClient({ listPlugins: vi.fn().mockResolvedValue(PLUGINS), setPluginStatus }));
+    renderPage(makeClient({ listAllPlugins: vi.fn().mockResolvedValue(PLUGINS), setPluginStatus }));
     await waitFor(() => expect(screen.getByText('评审专家')).toBeInTheDocument());
     // 偶发家族收口（遮罩时序）：Table loading 退场比行钮入 DOM 晚一帧（Spin 反相只落 effect），等可点再点
     await clickWhenReady(() => screen.getByRole('button', { name: '停用' }));
@@ -219,7 +219,7 @@ describe('PluginsPage（插件管理 · W-NEW-13 批 1 管理面）', () => {
   it('卸载：确认弹窗后 DELETE', async () => {
     await setupMe(makeMeFixture({ teamPerms: PERMS }));
     const deletePlugin = vi.fn().mockResolvedValue(undefined);
-    renderPage(makeClient({ listPlugins: vi.fn().mockResolvedValue(PLUGINS), deletePlugin }));
+    renderPage(makeClient({ listAllPlugins: vi.fn().mockResolvedValue(PLUGINS), deletePlugin }));
     await waitFor(() => expect(screen.getByText('评审专家')).toBeInTheDocument());
     await clickWhenReady(() => screen.getAllByRole('button', { name: '卸载' })[0]!);
     expect(screen.getByText(/将硬删其携带技能、归属 MCP 与存储目录/)).toBeInTheDocument();
@@ -229,7 +229,7 @@ describe('PluginsPage（插件管理 · W-NEW-13 批 1 管理面）', () => {
 
   it('无 skill:manage 码：操作列空 + 安装钮不在（只读形态）', async () => {
     await setupMe(makeMeFixture({ teamPerms: ['skill:read'] }));
-    renderPage(makeClient({ listPlugins: vi.fn().mockResolvedValue(PLUGINS) }));
+    renderPage(makeClient({ listAllPlugins: vi.fn().mockResolvedValue(PLUGINS) }));
     await waitFor(() => expect(screen.getByText('评审专家')).toBeInTheDocument());
     expect(screen.queryByRole('button', { name: '安装插件' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '卸载' })).not.toBeInTheDocument();
@@ -261,8 +261,8 @@ describe('PluginsPage 归属列三档+行内 join（E 件二阶段）', () => {
 
   it('档① 多租户+多团队：租户列与所属团队列都在，租户列按行 teamId join 取名', async () => {
     await setupMe(makeTwoTeamsMe('two-tenants'));
-    const listPlugins = vi.fn().mockResolvedValue([row('pl-1', 'tm-1', '评审专家')]);
-    renderPage(makeClient({ listPlugins }));
+    const listAllPlugins = vi.fn().mockResolvedValue([row('pl-1', 'tm-1', '评审专家')]);
+    renderPage(makeClient({ listAllPlugins }));
     await waitFor(() => expect(screen.getByText('评审专家')).toBeInTheDocument());
     expect(screen.getByRole('columnheader', { name: '所属团队' })).toBeInTheDocument();
     expect(screen.getByRole('columnheader', { name: '租户' })).toBeInTheDocument();
@@ -273,8 +273,8 @@ describe('PluginsPage 归属列三档+行内 join（E 件二阶段）', () => {
 
   it('档② 单租户+多团队：所属团队列在、租户列隐', async () => {
     await setupMe(makeTwoTeamsMe('one-tenant'));
-    const listPlugins = vi.fn().mockResolvedValue([row('pl-1', 'tm-1', '评审专家')]);
-    renderPage(makeClient({ listPlugins }));
+    const listAllPlugins = vi.fn().mockResolvedValue([row('pl-1', 'tm-1', '评审专家')]);
+    renderPage(makeClient({ listAllPlugins }));
     await waitFor(() => expect(screen.getByText('评审专家')).toBeInTheDocument());
     expect(screen.getByRole('columnheader', { name: '所属团队' })).toBeInTheDocument();
     expect(screen.queryByRole('columnheader', { name: '租户' })).not.toBeInTheDocument();
@@ -282,20 +282,64 @@ describe('PluginsPage 归属列三档+行内 join（E 件二阶段）', () => {
 
   it('档③ 单租户+单团队：所属团队列与租户列都隐', async () => {
     await setupMe(makeMeFixture({ teamPerms: PERMS }));
-    const listPlugins = vi.fn().mockResolvedValue([row('pl-1', 'tm-1', '评审专家')]);
-    renderPage(makeClient({ listPlugins }));
+    const listAllPlugins = vi.fn().mockResolvedValue([row('pl-1', 'tm-1', '评审专家')]);
+    renderPage(makeClient({ listAllPlugins }));
     await waitFor(() => expect(screen.getByText('评审专家')).toBeInTheDocument());
     expect(screen.queryByRole('columnheader', { name: '所属团队' })).not.toBeInTheDocument();
     expect(screen.queryByRole('columnheader', { name: '租户' })).not.toBeInTheDocument();
   });
 
-  it('失真回归：行 teamId≠currentTeam 时列显行内团队名，不串 currentTeam 名', async () => {
+  it('失真回归：聚合行 teamId 与首个团队不同时列显行内团队名，不串首团队名（FE-6：无 currentTeam 语境）', async () => {
     await setupMe(makeTwoTeamsMe('one-tenant'));
-    // 数据面按 currentTeam(tm-1) 拉、行 teamId 标 tm-2（陈旧/聚合形态）——列必须显行内「团队二」
-    const listPlugins = vi.fn().mockResolvedValue([row('pl-1', 'tm-2', '评审专家')]);
-    renderPage(makeClient({ listPlugins }));
+    // 聚合数据面返回跨团队行（tm-2 团队二）——列必须显行内「团队二」，不得回落首团队「团队一」
+    const listAllPlugins = vi.fn().mockResolvedValue([row('pl-1', 'tm-2', '评审专家')]);
+    renderPage(makeClient({ listAllPlugins }));
     await waitFor(() => expect(screen.getByText('评审专家')).toBeInTheDocument());
     expect(screen.getByText('团队二')).toBeInTheDocument();
     expect(screen.queryByText('团队一')).not.toBeInTheDocument();
+  });
+});
+
+describe('PluginsPage FE-6 写钮并集判码 + 行级写钮行内锚（不系 currentTeam）', () => {
+  beforeEach(() => {
+    resetMe();
+    resetFeedback();
+    localStorage.clear();
+  });
+
+  function twoTeamMe(first: string[], second: string[]): Me {
+    const base = makeMeFixture({ teamPerms: first });
+    return {
+      ...base,
+      teams: [
+        { ...base.teams[0]!, perms: [...first] },
+        { ...base.teams[0]!, id: 'tm-2', name: '团队二', perms: [...second] },
+      ],
+    };
+  }
+
+  it('首团队缺 skill:manage、次团队持码 → 安装钮渲染（并集）；行操作按行内团队码（tm-1 行隐、tm-2 行显）', async () => {
+    await setupMe(twoTeamMe(['skill:read'], ['skill:read', 'skill:manage']));
+    renderPage(
+      makeClient({
+        listAllPlugins: vi.fn().mockResolvedValue([
+          { ...PLUGINS[0]!, id: 'pl-1', teamId: 'tm-1' },
+          { ...PLUGINS[0]!, id: 'pl-2', teamId: 'tm-2', name: 'deploy-pack', displayName: '部署包' },
+        ]),
+      }),
+    );
+    await waitFor(() => expect(screen.getByText('部署包')).toBeInTheDocument());
+    expect(screen.getAllByRole('button', { name: '安装插件' }).length).toBeGreaterThanOrEqual(1);
+    // 仅 tm-2 行（持 skill:manage）出现操作列「详情/启停/卸载」
+    expect(screen.getAllByRole('button', { name: '卸载' })).toHaveLength(1);
+    expect(screen.getAllByRole('button', { name: '详情' })).toHaveLength(1);
+  });
+
+  it('两团队皆缺 skill:manage → 安装钮与行操作均不渲染（fail-closed 负例）', async () => {
+    await setupMe(twoTeamMe(['skill:read'], ['skill:read']));
+    renderPage(makeClient({ listAllPlugins: vi.fn().mockResolvedValue(PLUGINS) }));
+    await waitFor(() => expect(screen.getByText('评审专家')).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: '安装插件' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '卸载' })).not.toBeInTheDocument();
   });
 });

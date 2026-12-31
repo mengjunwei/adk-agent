@@ -188,7 +188,7 @@ describe('技能/插件压缩包上传前端交互', () => {
 
   it('PluginsPage：上传 zip 插件成功展示技能/MCP 数量摘要并刷新', async () => {
     await setupMe(makeMeFixture({ teamPerms: PERMS }));
-    const listPlugins = vi.fn().mockResolvedValue([]);
+    const listAllPlugins = vi.fn().mockResolvedValue([]);
     const uploadPlugin = vi.fn().mockResolvedValue({
       id: 'pl-9',
       name: 'zip-plug',
@@ -200,7 +200,7 @@ describe('技能/插件压缩包上传前端交互', () => {
       hasMcp: true,
       replaced: false,
     });
-    renderAt('plugins', { listPlugins, uploadPlugin });
+    renderAt('plugins', { listAllPlugins, uploadPlugin });
     await userEvent.click(screen.getAllByRole('button', { name: '安装插件' })[0]!);
     expect(screen.getByText('上传插件压缩包')).toBeInTheDocument();
     pickFileInDialog('bundle.zip');
@@ -210,7 +210,7 @@ describe('技能/插件压缩包上传前端交互', () => {
     expect(uploadPlugin.mock.calls[0]?.[0]).toBe('tm-1');
     expect(uploadPlugin.mock.calls[0]?.[2]).toEqual({ replace: false });
     expect(await screen.findByText(/已安装 2 个技能、1 个 MCP/)).toBeInTheDocument();
-    await waitFor(() => expect(listPlugins.mock.calls.length).toBeGreaterThanOrEqual(2));
+    await waitFor(() => expect(listAllPlugins.mock.calls.length).toBeGreaterThanOrEqual(2));
   });
 
   it('ApiClient：uploadSkillArchive / uploadPlugin 用 FormData 且不手设 JSON Content-Type', async () => {

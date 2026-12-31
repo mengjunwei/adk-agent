@@ -389,3 +389,47 @@ describe('SessionsPage（会话管理页 · 导航重设计形态①）', () => 
     await waitFor(() => expect(screen.getByText('聊天页')).toBeInTheDocument());
   });
 });
+
+describe('SessionsPage FE-6 页内写钮并集判码（不系 currentTeam）', () => {
+  beforeEach(() => {
+    resetMe();
+    resetFeedback();
+    localStorage.clear();
+  });
+
+  /** 双团队夹具：首团队/次团队权限集可分离（误杀修复锚形状）。 */
+  function twoTeamMe(first: string[], second: string[]): Me {
+    const base = makeMeFixture({ teamPerms: first });
+    return {
+      ...base,
+      teams: [
+        { ...base.teams[0]!, perms: [...first] },
+        { ...base.teams[0]!, id: 'tm-2', name: '团队二', perms: [...second] },
+      ],
+    };
+  }
+
+  it('首团队缺 session:create、次团队持码 → 新建会话钮仍渲染（并集口径）', async () => {
+    await setupMe(twoTeamMe(['session:read'], ['session:create', 'session:read']));
+    renderPage(
+      makeClient({
+        listAllSessions: vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
+        listAllProjects: vi.fn().mockResolvedValue({ items: [] }),
+      }),
+    );
+    await waitFor(() => expect(screen.getByText('暂无会话')).toBeInTheDocument());
+    expect(screen.getAllByRole('button', { name: '新建会话' }).length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('两团队皆缺 session:create → 新建会话钮不渲染（fail-closed 负例）', async () => {
+    await setupMe(twoTeamMe(['session:read'], ['session:read']));
+    renderPage(
+      makeClient({
+        listAllSessions: vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
+        listAllProjects: vi.fn().mockResolvedValue({ items: [] }),
+      }),
+    );
+    await waitFor(() => expect(screen.getByText('暂无会话')).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: '新建会话' })).not.toBeInTheDocument();
+  });
+});

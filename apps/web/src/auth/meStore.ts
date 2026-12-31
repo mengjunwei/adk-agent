@@ -2,12 +2,17 @@
 //
 // 数据源：GET /api/auth/me（spec §5.3 MeDto——tenants[].perms 为租户作用域权限集、
 // teams[].perms 为合并后的团队作用域权限集；前端菜单/路由/按钮显隐唯一依据）。
-// 当前租户 / 团队存 localStorage（spec §7）；切租户后 current_team 跟随
-// （原团队不属于新租户时回落新租户第一个团队，无团队则置空）。
+//
+// item 45 FE-6（D-3 拍板：语境整体退役）：组织上下文切换器退役后，持久化的
+// currentTenant/currentTeam 语境（原 localStorage adk.orgCtx + setTenant/setTeam）
+// 已无任何消费方——团队域改为聚合读面并集判码（canAnyTeamPerm）与平路径路由，
+// 本 store 只保留 me/loading 与权限判定；adk.orgCtx 不再读写，历史残留键在
+// fetchMe/clearMe 一次性迁移清除（死租户自愈链 noteDeadScope 原样保留：清
+// adk.last* 死 id 缓存 + 防抖重拉 /me，me 投影刷新即收敛）。
 //
 // 契约降级：main 现状 /api/auth/me 仍为 phase3 形状 {userId, tenantId, username,
-// isAdmin}（MeDto 属后端 Task 4.4）——parseMe 识别旧形状并降级为「无租户/团队上下文、
-// 平台菜单按 isAdmin 映射」的最小 Me，待后端升级后自动走 MeDto 分支。
+// isAdmin}（MeDto 属后端 Task 4.4）——parseMe 识别旧形状并降级为「无租户/团队
+// 上下文、平台菜单按 isAdmin 映射」的最小 Me，待后端升级后自动走 MeDto 分支。
 import { useCallback, useSyncExternalStore } from 'react';
 import { useApi, type ApiClient } from '@/api/context';
 import type { MeDto, MeTeam, MeTenant } from '@/api/types';
@@ -18,59 +23,33 @@ export type PermScopeName = 'platform' | 'tenant' | 'team';
 
 export interface PermContext {
   me: Me | null;
-  currentTenant: MeTenant | null;
-  currentTeam: MeTeam | null;
-  setTenant(id: string): void;
-  setTeam(id: string): void;
   can(code: string, scope: PermScopeName): boolean;
   /** 团队域并集判码（GLOBALVIEW aggregate 口径）：任一团队持任一码 ∪ 平台管理员 ∪ fail-open */
   canAnyTeam(codes: ReadonlyArray<string>): boolean;
-  teamPerms: ReadonlySet<string>;
-  tenantPerms: ReadonlySet<string>;
 }
 
 export interface MeState {
   me: Me | null;
   loading: boolean;
-  tenantId: string | null;
-  teamId: string | null;
 }
 
 // ---- 模块级 store ----
 
-const ORG_CTX_KEY = 'adk.orgCtx';
+/** 已退役的组织语境键（item 45 FE-6/D-3）：不再读写；历史残留由 fetchMe/clearMe
+ * 迁移清除（无消费方，直接丢弃——团队域已聚合/平路径，租户域锚首个租户）。 */
+const LEGACY_ORG_CTX_KEY = 'adk.orgCtx';
 
-interface StoredCtx {
-  tenantId: string | null;
-  teamId: string | null;
-}
-
-function readStoredCtx(): StoredCtx {
+function clearLegacyOrgCtx(): void {
   try {
-    const raw = localStorage.getItem(ORG_CTX_KEY);
-    if (!raw) return { tenantId: null, teamId: null };
-    const parsed = JSON.parse(raw) as Partial<StoredCtx>;
-    return {
-      tenantId: typeof parsed.tenantId === 'string' ? parsed.tenantId : null,
-      teamId: typeof parsed.teamId === 'string' ? parsed.teamId : null,
-    };
+    localStorage.removeItem(LEGACY_ORG_CTX_KEY);
   } catch {
-    return { tenantId: null, teamId: null };
-  }
-}
-
-function writeCtx(ctx: StoredCtx): void {
-  try {
-    localStorage.setItem(ORG_CTX_KEY, JSON.stringify(ctx));
-  } catch {
-    // localStorage 不可用：仅本次会话内生效
+    // localStorage 不可用：跳过迁移清理（该键本就不再被读取）
   }
 }
 
 let state: MeState = {
   me: null,
   loading: false,
-  ...readStoredCtx(),
 };
 
 const listeners = new Set<() => void>();
@@ -87,27 +66,6 @@ function subscribe(listener: () => void): () => void {
 
 function getSnapshot(): MeState {
   return state;
-}
-
-function firstTenantOf(me: Me, tenantId: string | null): MeTenant | null {
-  return me.tenants.find((t) => t.id === tenantId) ?? me.tenants[0] ?? null;
-}
-
-function firstTeamOf(me: Me, tenantId: string | null, teamId: string | null): MeTeam | null {
-  const ofTenant = tenantId == null ? me.teams : me.teams.filter((t) => t.tenantId === tenantId);
-  return ofTenant.find((t) => t.id === teamId) ?? ofTenant[0] ?? null;
-}
-
-/** me 装载 / 上下文变化后归一 localStorage 残留 ctx：无效引用回落第一个可用项。 */
-function normalizeCtx(me: Me, tenantId: string | null, teamId: string | null): StoredCtx {
-  const tenant = firstTenantOf(me, tenantId);
-  const team = firstTeamOf(me, tenant?.id ?? null, teamId);
-  // team 必须挂在当前租户下（current_team 跟随租户）
-  const teamOk = team != null && tenant != null && team.tenantId === tenant.id;
-  return {
-    tenantId: tenant?.id ?? null,
-    teamId: teamOk ? team.id : null,
-  };
 }
 
 // ---- MeDto 解析（MeDto 形状校验 + phase3 旧形状降级）----
@@ -182,7 +140,7 @@ export function parseMe(raw: unknown): Me | null {
   return null;
 }
 
-// ---- 拉取与切换 ----
+// ---- 拉取与清理 ----
 
 /** 拉 /api/auth/me 并装载（幂等；登录后与刷新页面各调一次）。 */
 export async function fetchMe(client: ApiClient): Promise<void> {
@@ -192,9 +150,9 @@ export async function fetchMe(client: ApiClient): Promise<void> {
     const raw = await client.getMe();
     const me = parseMe(raw);
     if (me) {
-      const ctx = normalizeCtx(me, state.tenantId, state.teamId);
-      setState({ me, tenantId: ctx.tenantId, teamId: ctx.teamId, loading: false });
-      writeCtx(ctx);
+      // FE-6 迁移：装载成功即清除已退役的 adk.orgCtx 残留键（不再读取其内容）
+      clearLegacyOrgCtx();
+      setState({ me, loading: false });
     } else {
       setState({ loading: false });
     }
@@ -204,18 +162,19 @@ export async function fetchMe(client: ApiClient): Promise<void> {
   }
 }
 
-/** 登出清理：me 与上下文归零（localStorage 保留无害——下次装载按 me 归一）。 */
+/** 登出清理：me 归零 + 清已退役 orgCtx 残留键。 */
 export function clearMe(): void {
-  setState({ me: null, tenantId: null, teamId: null });
+  clearLegacyOrgCtx();
+  setState({ me: null });
 }
 
 // ---- 死租户自愈（批③缺陷配套：404+3002 防探测合并语义的 meStore 封装面）----
 //
 // 成员侧租户/团队/会话域端点在所属租户被停用/删除后返回 HTTP 404 + code=3002（无
 // 新码）。baseClient（client.ts）中央响应链探测到该形态后经 noteDeadScope 通知本
-// 模块：清 adk.last* 死 id 缓存键 + 防抖重拉 /me——死租户已从 me 投影消失，
-// normalizeCtx 将当前租户/团队回落首个存活项（orgCtx 残留引用随之归一）。原请求
-// 不重试（重试只会再次 404），调用方照常收到 ApiError 自行呈现。
+// 模块：清 adk.last* 死 id 缓存键 + 防抖重拉 /me——死租户已从 me 投影消失，刷新
+// 后的 me 即收敛（遗留 adk.orgCtx 键由 fetchMe 迁移清理兜底）。原请求不重试（重试
+// 只会再次 404），调用方照常收到 ApiError 自行呈现。
 //
 // 防抖语义：一次失败风暴（并发多请求同时 3002）只刷一次 /me——排队中/在途期间的
 // 后续通知全部合并；在途完成后若仍有积压通知，再补一轮（不发散：/me 属认证域，
@@ -228,7 +187,8 @@ let deadScopeInFlight = false;
 let deadScopePending = false;
 
 /** 清 last 系缓存键（adk.last* 前缀、值为裸字符串 id）：值等于死 id 的键整体移除，
- * 其余键保留（非本次死域的残留不动）。orgCtx 不在此列——它由 normalizeCtx 归一。 */
+ * 其余键保留（非本次死域的残留不动）。orgCtx 已随 FE-6 退役（不在本列；残留键由
+ * fetchMe 迁移清理）。 */
 function clearLastKeysFor(deadId: string | null): void {
   if (!deadId) return;
   try {
@@ -241,7 +201,7 @@ function clearLastKeysFor(deadId: string | null): void {
     }
     for (const k of doomed) localStorage.removeItem(k);
   } catch {
-    // localStorage 不可用：跳过缓存清理（上下文归一仍由 fetchMe 兜住）
+    // localStorage 不可用：跳过缓存清理（me 刷新仍由 fetchMe 兜住）
   }
 }
 
@@ -307,37 +267,17 @@ export function canAnyTeamPerm(me: Me | null, codes: ReadonlyArray<string>): boo
 }
 
 /**
- * 权限上下文钩子：当前租户/团队、切换器动作、权限判定。
+ * 权限上下文钩子：me 与权限判定（item 45 FE-6：currentTenant/currentTeam 语境
+ * 与 setTenant/setTeam 已整体退役——不再暴露组织上下文对象）。
  * can 判定与 spec §3.3 判定链一致：平台码看 isPlatformAdmin（无隐式旁路）；
- * 租户码看当前租户权限集；团队码看当前团队合并权限集（服务端已合并租户级角色码）。
+ * 租户码看首个租户权限集（无租户切换语境后的稳定回落，等价原 normalizeCtx 首帧）；
+ * 团队码走并集判码（canAnyTeamPerm，与菜单/路由/按钮同源）。
  * 异常态（cortex 模式 6 fail-open）：该域码源未下发（tenants/teams 为空且 me 已装载）
  * 时租户/团队码不设闸——后端强制兜底，见 can 内注释。
  */
 export function usePerm(): PermContext {
   const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
-  const { me, tenantId, teamId } = snapshot;
-
-  const currentTenant = me ? firstTenantOf(me, tenantId) : null;
-  const currentTeam = me ? firstTeamOf(me, currentTenant?.id ?? null, teamId) : null;
-
-  const setTenant = useCallback((id: string) => {
-    const cur = state.me;
-    if (!cur) return;
-    // current_team 跟随租户：原团队不属于新租户时回落新租户第一个团队（无则空）
-    const nextTenant = firstTenantOf(cur, id);
-    const team = firstTeamOf(cur, nextTenant?.id ?? null, state.teamId);
-    const teamOk = team != null && nextTenant != null && team.tenantId === nextTenant.id;
-    setState({ tenantId: nextTenant?.id ?? null, teamId: teamOk ? team.id : null });
-    writeCtx({ tenantId: nextTenant?.id ?? null, teamId: teamOk ? team.id : null });
-  }, []);
-
-  const setTeam = useCallback((id: string) => {
-    setState({ teamId: id });
-    writeCtx({ tenantId: state.tenantId, teamId: id });
-  }, []);
-
-  const tenantPerms = new Set(currentTenant?.perms ?? []);
-  const teamPerms = new Set(currentTeam?.perms ?? []);
+  const { me } = snapshot;
 
   const can = useCallback(
     (code: string, scope: PermScopeName): boolean => {
@@ -349,25 +289,19 @@ export function usePerm(): PermContext {
       // 后端 require_perm / 资源端点强制 403 兜底、错误条可读——避免误报「功能消失」。
       if (scope === 'tenant') {
         if (me != null && me.tenants.length === 0) return true;
-        return currentTenant?.perms.includes(code) ?? false;
+        return me?.tenants[0]?.perms.includes(code) ?? false;
       }
-      if (me != null && me.teams.length === 0 && me.tenants.length === 0) return true;
-      return currentTeam?.perms.includes(code) ?? false;
+      // 团队域：并集判码（FE-2 起与 RequirePerm permAny 同源；FE-6 后无 currentTeam 锚）
+      return canAnyTeamPerm(me, [code]);
     },
-    [me, currentTenant, currentTeam],
+    [me],
   );
 
   const canAnyTeam = useCallback((codes: ReadonlyArray<string>) => canAnyTeamPerm(me, codes), [me]);
 
   return {
     me,
-    currentTenant,
-    currentTeam,
-    setTenant,
-    setTeam,
     can,
     canAnyTeam,
-    teamPerms,
-    tenantPerms,
   };
 }

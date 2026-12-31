@@ -341,7 +341,9 @@ export function SessionsPage() {
             </>
           }
           right={
-            <RequirePerm code="session:create" scope="team">
+            // item 45 FE-6 收口：页内写钮并集判码（任一团队持 session:create，不系
+            // 团队上下文；显式选团队在弹窗内完成，服务端实闸兜底）
+            <RequirePerm permAny={['session:create']}>
               <Button type="primary" onClick={openCreate}>
                 新建会话
               </Button>
@@ -377,7 +379,7 @@ export function SessionsPage() {
                   }
                   action={
                     !keyword && hasTeams ? (
-                      <RequirePerm code="session:create" scope="team">
+                      <RequirePerm permAny={['session:create']}>
                         <Button type="primary" onClick={openCreate}>
                           新建会话
                         </Button>

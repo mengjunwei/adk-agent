@@ -90,16 +90,16 @@ const NO_AUTH_PATHS = new Set(['/api/auth/login', '/api/auth/refresh']);
 //
 // 所属租户被停用/删除后，成员侧租户/团队/会话域端点统一返回 HTTP 404 + code=3002
 // （防探测合并语义，无新码）。命中后交 meStore.noteDeadScope 自愈：即时清死 id 的
-// adk.last* 缓存键 + 防抖（一次风暴一次）重拉 /me——死租户已从 me 投影消失，
-// normalizeCtx 将当前租户/团队回落首个存活项。原请求不重试（重试只会再次 404），
-// 错误照常以 ApiError 抛给调用方呈现。
+// adk.last* 缓存键 + 防抖（一次风暴一次）重拉 /me——死租户已从 me 投影消失，刷新
+// 即收敛（item 45 FE-6 起无 currentTeam/currentTenant 语境可回落）。原请求不重试
+// （重试只会再次 404），错误照常以 ApiError 抛给调用方呈现。
 // 注：client→meStore 为模块环（meStore→context→client），两侧引用均为运行时延迟
 // 调用（提升函数声明/钩子体内引用），ESM 求值序安全；直连而非桥接，避免装配遗漏。
 const DEAD_SCOPE_STATUS = 404;
 const DEAD_SCOPE_CODE = 3002;
 
 /** 从成员域路径提取死 id（/api/teams/{id}/... 、/api/tenants/{id}/...）；聚合端点
- * （/api/sessions 等）路径无 id 返回 null（仅刷 /me，缓存清理由 orgCtx 归一兜住）。
+ * （/api/sessions 等）路径无 id 返回 null（仅刷 /me；orgCtx 已随 FE-6 退役）。
  * 路径 id 由前端以原始值拼入（无 encode），与 localStorage 存储值直接全等比对。 */
 function deadScopeIdOf(path: string): string | null {
   const m = /\/api\/(?:teams|tenants)\/([^/?#]+)/.exec(path);
