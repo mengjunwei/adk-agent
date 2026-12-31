@@ -34,10 +34,14 @@ async fn plugin_link_migration_preserves_existing_rows_and_unique_index() {
     let db = db_core::Database::test_sqlite()
         .await
         .unwrap_or_else(|e| panic!("sqlite: {e}"));
-    let total = Migrator::migrations().len() as u32;
-    // 本迁移（m20261225_000001_plugin_archive_link，链上第 20 个）之前一步——
-    // 尾部追加的后续迁移（item229 P1 projects.workspace 等）不改变本测试的「迁前」锚点
-    Migrator::up(db.conn(), Some(total - 2))
+    // 迁到「本迁移之前一步」：按迁移名动态定位链位（相对步数锚——尾部追加迁移
+    // 不改变「止于本迁移之前」；原 `total - 2` 相对尾锚在 P2-C1 workspace_
+    // checkpoints 追加后偏位，改按名定位自维护）。
+    let pos = Migrator::migrations()
+        .iter()
+        .position(|m| m.name() == "m20261225_000001_plugin_archive_link")
+        .unwrap_or_else(|| panic!("plugin_archive_link 迁移不在链上"));
+    Migrator::up(db.conn(), Some(pos as u32))
         .await
         .unwrap_or_else(|e| panic!("迁到前版失败: {e:?}"));
     assert!(!has_col(&db, "skills", "plugin_id").await);
@@ -111,9 +115,10 @@ async fn plugin_link_migration_preserves_existing_rows_and_unique_index() {
     )
     .await;
 
-    // down 两版 + 再 up 往返（尾部追加的 item229 projects.workspace 迁移一并回滚——
-    // 本测试锚定 plugin_id 列结构，回滚深度须覆盖到本迁移）
-    Migrator::down(db.conn(), Some(2))
+    // down 三版 + 再 up 往返（尾部追加的 item229 projects.workspace 与 P2-C1
+    // workspace_checkpoints 迁移一并回滚——本测试锚定 plugin_id 列结构，回滚
+    // 深度须覆盖到本迁移）
+    Migrator::down(db.conn(), Some(3))
         .await
         .unwrap_or_else(|e| panic!("down 失败: {e:?}"));
     assert!(!has_col(&db, "skills", "plugin_id").await);

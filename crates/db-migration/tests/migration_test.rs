@@ -111,10 +111,11 @@ async fn applied_migration_version_recorded() {
     // 硬删裁定追加 m20261220_000001_hard_delete_policy 更新为 18；
     // 归属标注批追加 m20261220_000002_team_attribution 更新为 19；
     // 技能/插件压缩包安装来源列追加 m20261225_000001_plugin_archive_link 更新为 20；
-    // item229 P1 worktree 基座追加 m20261229_000001_project_workspace 更新为 21
+    // item229 P1 worktree 基座追加 m20261229_000001_project_workspace 更新为 21；
+    // P2-C1 检查点指针表追加 m20261231_000001_workspace_checkpoints 更新为 22
     assert_eq!(
-        applied, 21,
-        "恰好二十一个已应用版本（m20250101_000001_init + m20261206_000001_goals + \
+        applied, 22,
+        "恰好二十二个已应用版本（m20250101_000001_init + m20261206_000001_goals + \
          m20251206_000002_board + m20261206_000003_subagent + m20261206_000004_skill + \
          m20261206_000005_subagent_fork + m20261208_000001_approval_pending + \
          m20261208_000002_goal_time + m20261210_000001_event_kind_range + \
@@ -126,7 +127,8 @@ async fn applied_migration_version_recorded() {
          m20261219_000003_tenant_management + \
          m20261220_000001_hard_delete_policy + \
          m20261220_000002_team_attribution + m20261225_000001_plugin_archive_link + \
-         m20261229_000001_project_workspace）"
+         m20261229_000001_project_workspace + \
+         m20261231_000001_workspace_checkpoints）"
     );
 }
 

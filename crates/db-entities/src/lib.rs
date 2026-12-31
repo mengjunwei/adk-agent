@@ -31,6 +31,7 @@ pub mod teams;
 pub mod tenants;
 pub mod user_identities;
 pub mod users;
+pub mod workspace_checkpoints;
 
 /// 测试夹具（feature "test-support"）：组织父行的最小插入，见模块文档。
 #[cfg(feature = "test-support")]
