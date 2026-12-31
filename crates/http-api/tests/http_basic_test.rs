@@ -366,6 +366,27 @@ async fn static_dir_cache_headers_by_path_shape() {
         cache_control(&resp).is_none(),
         "非 html/非 assets 路径不注入 Cache-Control"
     );
+    // 2xx 门控：/assets/* 未命中落 404 信封——不得注入 immutable 长缓存（信封
+    // 自带 no-store 原样保留）。
+    let resp = get("/assets/app-missing.js").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        cache_control(&resp).as_deref(),
+        Some("no-store"),
+        "assets 404 信封应为 no-store，不得注入 immutable 长缓存"
+    );
+    assert!(
+        !cache_control(&resp)
+            .unwrap_or_default()
+            .contains("immutable"),
+        "assets 404 不得带 immutable"
+    );
+    let json = body_json(resp).await;
+    assert_eq!(
+        json["code"],
+        util::ErrorCode::RESOURCE_NOT_FOUND,
+        "assets 未命中仍走统一 404 信封"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 

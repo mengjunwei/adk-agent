@@ -9,7 +9,8 @@
 //!
 //! 缓存头（item 282 P2 追加）：ServeDir 默认不输出 Cache-Control/ETag——浏览器
 //! 启发式缓存旧 index.html 会继续指向已撤下的旧 bundle（发版后白屏/旧版）。
-//! 策略按路径分两档（其余路径不动，保持既有静态响应形态）：
+//! 策略按路径分两档（其余路径不动，保持既有静态响应形态），且**仅 2xx 成功响应
+//! 注入**（404 信封等错误响应不得带长缓存）：
 //! - `/` 与 `*.html`：`Cache-Control: no-cache`——每次使用前回源校验（新
 //!   index.html 立即生效）；
 //! - `/assets/*`（Vite 内容哈希文件名）：`Cache-Control: public, max-age=31536000,
@@ -32,10 +33,13 @@ fn cache_control_for(path: &str) -> Option<&'static str> {
 }
 
 /// 静态响应缓存头中间件（须包在 ServeDir 外层：请求路径在 Next 消费前取出）。
+/// 仅 2xx 成功响应注入——`/assets/*` 未命中时落 404 信封，不得带 immutable
+/// 长缓存（否则错误响应会被当作资源内容长期缓存）。
 async fn apply_cache_headers(req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
     let mut resp = next.run(req).await;
-    if let Some(value) = cache_control_for(&path)
+    if resp.status().is_success()
+        && let Some(value) = cache_control_for(&path)
         && let Ok(header) = HeaderValue::from_str(value)
     {
         resp.headers_mut().insert(CACHE_CONTROL, header);

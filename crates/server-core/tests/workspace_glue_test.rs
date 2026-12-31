@@ -1802,7 +1802,6 @@ async fn checkpoint_materialize_skipped_when_marker_matches_pointer() {
 #[cfg(all(feature = "vision", feature = "attachments"))]
 #[tokio::test]
 async fn vision_edit_artifact_lands_in_session_worktree_tool_results() {
-    use adk_core::Tool as _;
     use adk_core::{CallbackContext, Content, ReadonlyContext, ToolContext, Toolset};
     use server_core::vision_tools::{VisionToolDeps, register_vision_tools};
 
