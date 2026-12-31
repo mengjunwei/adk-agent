@@ -10,10 +10,13 @@
 //! - 目录组织对齐终版设计两层五根：项目主仓 `{data}/projects/{pid}`（调用方传入）、
 //!   会话 worktree `{root}/{pid}/{sid}`（root=`{data}/worktrees`）——两根分离
 //!   （worktree 目录若在主仓工作树内会被主线 `add -A` 吞进 git）。
+//! - P2-C1 集群检查点（`checkpoint`，集群批次 2 设计 §2.3）：主仓文件树 tar
+//!   打包/恢复（manifest 身份链 + zip-slip 防线）——非 cortex 移植面，本仓新增。
 //!
 //! 本 crate 全部为**同步** git/文件 IO——调用方负责 `spawn_blocking`（acquire
 //! 锁内可 await spawn_blocking，勿直接阻塞 async 执行器）。
 
+mod checkpoint;
 mod finish;
 mod git;
 mod harvest;
@@ -27,6 +30,10 @@ use std::time::SystemTime;
 use util::AppError;
 use util::AppResult;
 
+pub use checkpoint::{
+    CheckpointManifest, MANIFEST_ENTRY, MANIFEST_VERSION, pack_main_repo_to_tar, read_manifest,
+    restore_main_repo_from_tar, tar_digest_hex, verify_manifest_identity,
+};
 pub use finish::{ReportsPolicy, ReportsPrune, commit_main_changes, prune_reports};
 pub use git::ensure_git_available;
 
