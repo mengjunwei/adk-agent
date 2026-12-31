@@ -597,11 +597,14 @@ pub(crate) async fn build_domain_services(
         let artifacts = artifacts.clone().unwrap_or_else(|| {
             panic!("vision 工具集依赖 attachments 能力（feature attachments 必须在场）")
         });
-        Some(Arc::new(vision_tools::VisionToolDeps::new(
-            artifacts,
-            resolver.clone(),
-            db.as_ref().clone(),
-        )))
+        Some(Arc::new(
+            vision_tools::VisionToolDeps::new(artifacts, resolver.clone(), db.as_ref().clone())
+                // item 282 B-1：编辑产物落会话 worktree 的 .tool-results/{sid}/
+                // 相对副本——与 BinaryArtifactTool 五注入点同锚（workspace glue）。
+                .with_root_resolver(
+                    Arc::clone(&workspace_glue) as Arc<dyn tools::SessionRootResolver>
+                ),
+        ))
     } else {
         None
     };

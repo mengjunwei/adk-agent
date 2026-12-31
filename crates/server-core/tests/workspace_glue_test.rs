@@ -1792,3 +1792,184 @@ async fn checkpoint_materialize_skipped_when_marker_matches_pointer() {
         "标记当前形态下 acquire 直通（零物化）"
     );
 }
+
+// ── item 282 B-1 装配面：vision 编辑产物落会话 worktree .tool-results/{sid}/ ──
+// 装配点 server-core lib.rs 以 workspace_glue（SessionRootResolver）注入
+// VisionToolDeps::with_root_resolver——本测以同一真 glue 解析器走一次
+// register_vision_tools 注册的 vision_crop，验证相对 path 指向真实 worktree 内
+// 的 .tool-results/{sid}/ 且落盘字节为 PNG。vision feature 门控（默认面不编）。
+
+#[cfg(all(feature = "vision", feature = "attachments"))]
+#[tokio::test]
+async fn vision_edit_artifact_lands_in_session_worktree_tool_results() {
+    use adk_core::Tool as _;
+    use adk_core::{CallbackContext, Content, ReadonlyContext, ToolContext, Toolset};
+    use server_core::vision_tools::{VisionToolDeps, register_vision_tools};
+
+    workspace::ensure_git_available().unwrap_or_else(|e| panic!("git 自检失败: {e}"));
+    let fx = fixture().await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    let sid_str = sid.to_string();
+    acquire(&fx.glue, &sid_str).await;
+
+    struct KProvider;
+    impl util::crypto::KeyProvider for KProvider {
+        fn master_key(&self) -> util::AppResult<[u8; 32]> {
+            Ok([7u8; 32])
+        }
+    }
+    struct TestCtx {
+        app: String,
+        user: String,
+        session: String,
+    }
+    impl ReadonlyContext for TestCtx {
+        fn invocation_id(&self) -> &str {
+            "t"
+        }
+        fn agent_name(&self) -> &str {
+            "t"
+        }
+        fn user_id(&self) -> &str {
+            &self.user
+        }
+        fn app_name(&self) -> &str {
+            &self.app
+        }
+        fn session_id(&self) -> &str {
+            &self.session
+        }
+        fn branch(&self) -> &str {
+            ""
+        }
+        fn user_content(&self) -> &Content {
+            static EMPTY: std::sync::OnceLock<Content> = std::sync::OnceLock::new();
+            EMPTY.get_or_init(|| Content::new("user"))
+        }
+    }
+    impl CallbackContext for TestCtx {
+        fn artifacts(&self) -> Option<Arc<dyn adk_core::Artifacts>> {
+            None
+        }
+    }
+    #[async_trait::async_trait]
+    impl ToolContext for TestCtx {
+        fn function_call_id(&self) -> &str {
+            "t-call"
+        }
+        fn actions(&self) -> adk_core::EventActions {
+            adk_core::EventActions::default()
+        }
+        fn set_actions(&self, _actions: adk_core::EventActions) {}
+        async fn search_memory(
+            &self,
+            _query: &str,
+        ) -> adk_core::Result<Vec<adk_core::MemoryEntry>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let storage = transcript::storage::ObjectStorage::new(&config::StorageSection {
+        backend: "local".into(),
+        endpoint: fx.root.join("vision-obj").to_string_lossy().into_owned(),
+        bucket: String::new(),
+        ..Default::default()
+    })
+    .unwrap_or_else(|e| panic!("storage: {e}"));
+    let artifacts = Arc::new(attachments::artifact::ArtifactService::new(
+        storage,
+        fx.db.as_ref().clone(),
+    ));
+    let model_resolver = Arc::new(llm::ModelResolver::new(Arc::new(llm::DbModelSource::new(
+        fx.db.as_ref().clone(),
+        Arc::new(KProvider),
+    ))));
+    // 装配同款注入：workspace_glue 即 SessionRootResolver。
+    let deps = Arc::new(
+        VisionToolDeps::new(
+            Arc::clone(&artifacts),
+            model_resolver,
+            fx.db.as_ref().clone(),
+        )
+        .with_root_resolver(resolver(&fx.glue)),
+    );
+    let mut reg = tools::ToolRegistry::new().with_name("vision-assembly");
+    register_vision_tools(&mut reg, Arc::clone(&deps));
+
+    let rctx: Arc<dyn ReadonlyContext> = Arc::new(TestCtx {
+        app: fx.tenant.to_string(),
+        user: fx.owner.to_string(),
+        session: sid_str.clone(),
+    });
+    let tools = reg
+        .tools(rctx)
+        .await
+        .unwrap_or_else(|e| panic!("枚举注册工具失败: {e}"));
+    let crop = tools
+        .into_iter()
+        .find(|t| t.name() == "vision_crop")
+        .unwrap_or_else(|| panic!("vision_crop 应已注册"));
+    let ctx: Arc<dyn ToolContext> = Arc::new(TestCtx {
+        app: fx.tenant.to_string(),
+        user: fx.owner.to_string(),
+        session: sid_str.clone(),
+    });
+
+    // 源图 8×6 PNG 上传（附件行绑会话）。
+    let mut buf = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(8, 6, image::Rgba([1, 2, 3, 255]))
+        .write_to(&mut buf, image::ImageFormat::Png)
+        .unwrap_or_else(|e| panic!("png 编码: {e}"));
+    let ack = artifacts
+        .store(fx.tenant, fx.owner, Some(sid), "src.png", buf.into_inner())
+        .await
+        .unwrap_or_else(|e| panic!("上传: {e}"));
+    let out = crop
+        .execute(
+            ctx,
+            serde_json::json!({
+                "fileId": ack.id,
+                "bbox": { "x0": 0.0, "y0": 0.0, "x1": 4.0, "y1": 6.0 },
+            }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("crop 执行: {e}"));
+
+    let filename = out["filename"].as_str().unwrap_or_default();
+    let rel = out
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| panic!("装配后应产出相对 path: {out}"));
+    assert_eq!(
+        rel,
+        format!(".tool-results/{sid}/{filename}"),
+        "path 应为 .tool-results/{{sid}}/ 相对形态: {rel}"
+    );
+    let wt = wt_dir(&fx, fx.project, sid);
+    let abs = wt.join(rel);
+    assert!(
+        abs.is_file(),
+        "工作区副本应落真实 worktree 内: {}",
+        abs.display()
+    );
+    let bytes = std::fs::read(&abs).unwrap_or_else(|e| panic!("读副本: {e}"));
+    assert!(
+        bytes.starts_with(&[0x89, b'P', b'N', b'G']),
+        "工作区副本应为 PNG 字节"
+    );
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .unwrap_or_else(|e| panic!("格式: {e}"))
+        .into_dimensions()
+        .unwrap_or_else(|e| panic!("dims: {e}"));
+    assert_eq!((w, h), (4, 6), "工作区副本应为裁剪后 4×6 PNG");
+    assert!(
+        out["markdown"]
+            .as_str()
+            .is_some_and(|m| m.contains("adk-attachment://")),
+        "响应应带 markdown 内嵌字段: {out}"
+    );
+
+    hook(&fx.glue).release(&sid_str);
+}
