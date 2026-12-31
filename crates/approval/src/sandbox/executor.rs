@@ -67,9 +67,9 @@ pub struct SandboxShellExecutor {
     /// read_only=主仓+legacy）；None/未解析回落固定根集合。逐调用解析——
     /// 同进程多会话各写各的 worktree，互不越界。
     roots_resolver: Option<std::sync::Arc<dyn tools::SessionRootResolver>>,
-    /// 沙箱临时目录（item229 D1 修复）： confined 子进程的 TMP/TEMP 与授权面
-    /// 用的小专用目录——替代整棵 `%TEMP%` 根的授权（受限令牌授权经
-    /// SetNamedSecurityInfoW 写继承 ACE，代价 ∝ 授权子树规模且每 exec 重写
+    /// 沙箱临时目录（item229 D1 修复）： confined 子进程的 TMP/TEMP（Unix 加
+    /// TMPDIR）与授权面用的小专用目录——替代整棵 `%TEMP%` 根的授权（受限令牌
+    /// 授权经 SetNamedSecurityInfoW 写继承 ACE，代价 ∝ 授权子树规模且每 exec 重写
     /// 传播无 skip；`%TEMP%` 根在大临时树机器上是每 exec 秒级到分钟级的
     /// 楔死源）。缺省 = `%TEMP%/adk-sandbox-tmp`（小专用目录，随用随建）。
     sandbox_temp_dir: PathBuf,
@@ -112,8 +112,8 @@ impl SandboxShellExecutor {
         self
     }
 
-    /// 覆盖沙箱临时目录（item229 D1 修复面）： confined 子进程 TMP/TEMP 与
-    /// 授权面用它（小专用目录——勿指向 `%TEMP%` 根等大树，见字段注）。
+    /// 覆盖沙箱临时目录（item229 D1 修复面）： confined 子进程 TMP/TEMP（Unix
+    /// 加 TMPDIR）与授权面用它（小专用目录——勿指向 `%TEMP%` 根等大树，见字段注）。
     pub fn with_sandbox_temp_dir(mut self, dir: PathBuf) -> Self {
         self.sandbox_temp_dir = dir;
         self
@@ -626,7 +626,8 @@ fn build_fs_policy(
         }
     }
     // 编译器临时文件走小专用沙箱临时目录（D1 修复：不授 `%TEMP%` 根——同机制
-    // 下大树授权即楔死源）；子进程 TMP/TEMP 由执行链覆写指向同一目录。
+    // 下大树授权即楔死源）；子进程 TMP/TEMP/TMPDIR 由执行链覆写指向同一目录
+    // （Unix 补 TMPDIR——见 temp_env_overrides）。
     let temp_canon =
         std::fs::canonicalize(sandbox_temp).unwrap_or_else(|_| sandbox_temp.to_path_buf());
     let temp_covered = roots.writable.iter().any(|w| temp_canon.starts_with(w));
@@ -652,13 +653,23 @@ fn ensure_sandbox_temp(dir: &Path) -> PathBuf {
     }
 }
 
-/// confined 子进程 TMP/TEMP 覆写（指向沙箱临时目录——与授权面同一小目录）。
+/// confined 子进程 TMP/TEMP（Unix 加 TMPDIR）覆写（指向沙箱临时目录——与授权面
+/// 同一小目录）。Unix 侧必须一并覆写 TMPDIR：mktemp/gcc/cargo 等工具优先读
+/// TMPDIR 而非 TMP/TEMP，不覆写则继承宿主值（Linux 节点 env TMPDIR=
+/// `<legacy>/.sandbox-tmp`，而 D1 收窄后授权面是其下小专用
+/// `.sandbox-tmp/adk-sandbox-tmp`）→ 子进程按宿主 TMPDIR 写临时文件落在授权面
+/// 外（沙箱内临时 root 丢弃/宿主不可见，受限挂载下即 access denied——D1 伴随
+/// 回归，DF-3 同族）。Windows 侧临时目录键只认 TEMP/TMP（minimal_env 白名单
+/// 同口径），不额外下发 TMPDIR。
 fn temp_env_overrides(sandbox_temp: &Path) -> Vec<(String, String)> {
     let text = sandbox_temp.to_string_lossy().into_owned();
-    vec![
-        ("TEMP".to_string(), text.clone()),
-        ("TMP".to_string(), text),
-    ]
+    #[cfg(target_os = "windows")]
+    const KEYS: &[&str] = &["TEMP", "TMP"];
+    #[cfg(not(target_os = "windows"))]
+    const KEYS: &[&str] = &["TEMP", "TMP", "TMPDIR"];
+    KEYS.iter()
+        .map(|key| ((*key).to_string(), text.clone()))
+        .collect()
 }
 
 /// Windows `label_low` 权限前置准备（盘根子目录路径敏感失败根因修复）。
@@ -1088,7 +1099,9 @@ impl SandboxShellExecutor {
 
 #[cfg(test)]
 mod tests {
-    use super::{PIPE_READ_CAP, SandboxShellExecutor, minimal_env, resolve_cwd};
+    use super::{
+        PIPE_READ_CAP, SandboxShellExecutor, minimal_env, resolve_cwd, temp_env_overrides,
+    };
     use adk_sandbox::sandbox::AccessMode;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -1161,6 +1174,31 @@ mod tests {
             env.keys()
         );
         let _ = PIPE_READ_CAP;
+    }
+
+    /// DF-3 同族回归锁：子进程临时目录环境变量必须全部指向已授权的小专用沙箱
+    /// 临时目录——Unix 侧 TMPDIR 与 TEMP/TMP 同覆写（不覆写则继承宿主 TMPDIR，
+    /// D1 窄化后节点 TMPDIR=<legacy>/.sandbox-tmp 落在授权面外，写入不落已授权
+    /// 目录）；Windows 侧只认 TEMP/TMP（minimal_env 白名单同口径）。
+    #[test]
+    fn temp_env_overrides_points_temp_vars_at_sandbox_temp() {
+        let probe = std::path::Path::new("/tmp/adk-sandbox-tmp-probe");
+        let vars = temp_env_overrides(probe);
+        let value_of = |key: &str| vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+        assert_eq!(value_of("TEMP"), Some("/tmp/adk-sandbox-tmp-probe"));
+        assert_eq!(value_of("TMP"), Some("/tmp/adk-sandbox-tmp-probe"));
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(
+            value_of("TMPDIR"),
+            Some("/tmp/adk-sandbox-tmp-probe"),
+            "Unix 子进程 TMPDIR 必须覆写指向已授权沙箱临时目录（禁止继承宿主 TMPDIR）"
+        );
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            value_of("TMPDIR"),
+            None,
+            "Windows 临时目录键只认 TEMP/TMP（minimal_env 白名单同口径）"
+        );
     }
 
     #[test]
