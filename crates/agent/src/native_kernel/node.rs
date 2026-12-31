@@ -417,7 +417,7 @@ fn tenant_id_from_record(run: &adk_core::RunRecord) -> Uuid {
 /// ① 审批停靠（park 分支先写 `AwaitingApproval` checkpoint 再 `wait(None)`——
 ///    **not_before=None**）；
 /// ② P2-B 回队（亲和回队/租约等待超限重排，**checkpoint 原样保留**：fresh
-///    claim=None、恢复 claim=Session/…，not_before=回队时刻 Some）；
+///    claim=None、恢复 claim=Session/…，not_before=回队时刻+poll_interval Some）；
 /// ③ P2-B2 审批恢复轮被租约等待超限重排（评审 F2：checkpoint 仍
 ///    `AwaitingApproval`，但 wait 带 not_before=Some——**有它即回队形态**，绝不
 ///    发 Held：approve 已消费、卡已收口，重复 Held 会让前端复开已决卡）。

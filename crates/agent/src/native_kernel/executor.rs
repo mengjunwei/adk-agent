@@ -1158,9 +1158,20 @@ impl NativeExecutor {
         if let Some(directive) = self.pre_wait_cancel_refresh(&record.run_id, epoch).await? {
             return Ok(Some(directive));
         }
+        // DF-1：`not_before` 必须是 `now + poll_interval`（设计 §2.1②「可认领性
+        // 一拍后恢复」）——`Some(now)` 会让同一 worker 的 claim 循环（无 idle
+        // sleep）立即再认领：非宿主节点面对已登记宿主项目的 run 退化成热循环
+        // （实测 3ms 一拍、lease_epoch 7.38s 内飙至 579、单 run 日志 ~579 行）。
+        // 与 B2 租约 REQUEUE_BACKOFF 的 `now + backoff` 同形。
+        let requeue_after = chrono::Duration::from_std(self.config.poll_interval)
+            .unwrap_or_else(|_| chrono::Duration::milliseconds(200));
         match self
             .slice_runs
-            .wait(&record.run_id, epoch, Some(chrono::Utc::now()))
+            .wait(
+                &record.run_id,
+                epoch,
+                Some(chrono::Utc::now() + requeue_after),
+            )
             .await
         {
             Ok(()) => {
