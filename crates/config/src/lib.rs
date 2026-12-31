@@ -143,6 +143,13 @@ pub struct HaSection {
     /// `prune` 的 SQL 无 queue 过滤会误删，故绝不调用它。下限 3600（1 小时）：
     /// 过短会误删仍在排障/回放窗口内的终态行。
     pub native_kernel_finished_retain_secs: u64,
+    /// P2-B2 工作区租约 TTL（秒，D-B2-2 owner 裁定缺省 300=cortex 生产缺省）：
+    /// `workspace-project:{pid}` 全集群同项目互斥域的基础 TTL（共享 `adk_leases`，
+    /// 零新表）；guard 未及 release 的崩溃窗内按本值过期自愈。QA 接管轮可调快。
+    pub workspace_lease_ttl_secs: u64,
+    /// P2-B2 工作区租约心跳续租周期（秒，D-B2-2 缺省 60）：独立 task renew，
+    /// 撞 stale epoch 即 LeaseLost 收口（分区间假死检测窗口 ≈ 本值）。
+    pub workspace_lease_heartbeat_secs: u64,
 }
 
 impl Default for HaSection {
@@ -157,6 +164,8 @@ impl Default for HaSection {
             native_steer_reclaim_secs: 30,
             native_kernel_reconcile_interval_secs: 5,
             native_kernel_finished_retain_secs: 7 * 24 * 3600,
+            workspace_lease_ttl_secs: 300,
+            workspace_lease_heartbeat_secs: 60,
         }
     }
 }
@@ -206,6 +215,24 @@ impl HaSection {
             return Err(AppError::Invalid(format!(
                 "[ha] native_kernel_finished_retain_secs 必须 ≥ 3600（终态 run 行保留期下限 1 小时），实际 {}",
                 self.native_kernel_finished_retain_secs
+            )));
+        }
+        if self.workspace_lease_ttl_secs < 10 {
+            return Err(AppError::Invalid(format!(
+                "[ha] workspace_lease_ttl_secs 必须 ≥ 10（工作区租约互斥域 TTL 下限），实际 {}",
+                self.workspace_lease_ttl_secs
+            )));
+        }
+        if self.workspace_lease_heartbeat_secs < 1 {
+            return Err(AppError::Invalid(format!(
+                "[ha] workspace_lease_heartbeat_secs 必须 ≥ 1（工作区租约心跳下限），实际 {}",
+                self.workspace_lease_heartbeat_secs
+            )));
+        }
+        if self.workspace_lease_heartbeat_secs * 2 >= self.workspace_lease_ttl_secs {
+            return Err(AppError::Invalid(format!(
+                "[ha] workspace_lease_heartbeat_secs（{}）必须显著小于 workspace_lease_ttl_secs（{}）——心跳周期逼近 TTL 时分区间假死窗口失真",
+                self.workspace_lease_heartbeat_secs, self.workspace_lease_ttl_secs
             )));
         }
         Ok(())

@@ -14,6 +14,20 @@
 //! - release 在 attempt 退出恒调（RAII——run_attempt 内 Drop guard 承担，含
 //!   panic/取消安全退出路径）。
 
+/// P2-B1 节点亲和读面（设计 §2.1②「宿主登记零新表」的查询侧）：会话工作区在
+/// 本节点的安置形态——executor 的 claim 后回队判定消费（claim 后回队形态）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceAffinity {
+    /// 本节点已有该会话 worktree（`{data}/worktrees/{pid}/{sid}` 在盘）——本地
+    /// 执行零物化，亲和的最优命中（绝不回队）。
+    Local,
+    /// 登记宿主节点（`projects.workspace` JSON `host_node`，cluster 装配注入的
+    /// 节点 UUID 字符串）——宿主健在（nodes 表心跳新鲜）则非宿主节点回队让位。
+    Host(String),
+    /// 无登记（建新前/写面缺席）——本地接管（建新分支）。
+    Unregistered,
+}
+
 /// 无人值守/attended 两链共用的 run 工作区钩子。
 #[async_trait::async_trait]
 pub trait RunWorkspace: Send + Sync {
@@ -35,4 +49,12 @@ pub trait RunWorkspace: Send + Sync {
 
     /// attempt 退出释放在飞计数（同步内存操作——Drop guard 可直接调，幂等）。
     fn release(&self, session_id: &str);
+
+    /// P2-B1 亲和读面（claim 后回队判定的查询侧；默认 `Unregistered`——测试
+    /// fake/未升级实现直通本地接管，零行为）。**只读**：不得在判定路径建新/写
+    /// 元数据（写面在 acquire，判定与建新分离防误物化）。
+    async fn workspace_affinity(&self, session_id: &str) -> WorkspaceAffinity {
+        let _ = session_id;
+        WorkspaceAffinity::Unregistered
+    }
 }

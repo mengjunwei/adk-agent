@@ -24,6 +24,7 @@ mod executor;
 mod fence;
 mod node;
 mod stores;
+mod workspace_lease;
 
 pub use admission::{
     NativeAdmissionGate, native_policy_supports_approvals, session_admits_native_policy,
@@ -42,7 +43,8 @@ pub use node::{
 };
 pub use stores::{
     HeldResponseVerdict, LeaseTrackInner, NativeStores, SliceRunStore, SteerInboxStore,
-    classify_held_call_response, park_directive_payload,
+    classify_held_call_response, native_directive_kind, park_directive_payload,
+    requeue_directive_payload,
 };
 
 use std::fmt;
@@ -122,6 +124,17 @@ pub struct NativeKernelConfig {
     /// switch），开启时 build_agent 注册反思注入插件。装配侧覆盖赋值
     ///（`NativeKernelConfig::from(&HaSection)` 看不到顶层段，见 server-core 装配）。
     pub retry_reflect: config::RetryReflectSection,
+    /// P2-B1/B2 集群节点身份（cluster 装配注入节点 UUID 字符串；solo/测试 None
+    /// = 亲和判定与工作区租约整域跳过——单进程在飞计数已保证串行，设计 §2.2⑤）。
+    /// 双消费：① B1 亲和判定（宿主=本节点即本地执行，绝不回队）；② B2 工作区
+    /// 租约 owner（`workspace-project:{pid}` 的持有者标识）。
+    pub node_identity: Option<String>,
+    /// P2-B2 工作区租约 TTL（D-B2-2 owner 裁定缺省 300s=cortex 生产缺省）。
+    /// guard Drop 未及 release 的崩溃窗内租约按本值过期自愈。
+    pub workspace_lease_ttl: Duration,
+    /// P2-B2 工作区租约心跳续租周期（D-B2-2 缺省 60s；独立 task，stale epoch
+    /// 即 LeaseLost 收口）。
+    pub workspace_lease_heartbeat: Duration,
 }
 
 impl Default for NativeKernelConfig {
@@ -139,6 +152,9 @@ impl Default for NativeKernelConfig {
             reconcile_interval: Duration::from_secs(5),
             finished_retain: Duration::from_secs(7 * 24 * 3600),
             retry_reflect: config::RetryReflectSection::default(),
+            node_identity: None,
+            workspace_lease_ttl: Duration::from_secs(300),
+            workspace_lease_heartbeat: Duration::from_secs(60),
         }
     }
 }
@@ -153,6 +169,10 @@ impl From<&config::HaSection> for NativeKernelConfig {
                 ha.native_kernel_reconcile_interval_secs.max(1),
             ),
             finished_retain: Duration::from_secs(ha.native_kernel_finished_retain_secs.max(3600)),
+            workspace_lease_ttl: Duration::from_secs(ha.workspace_lease_ttl_secs.max(1)),
+            workspace_lease_heartbeat: Duration::from_secs(
+                ha.workspace_lease_heartbeat_secs.max(1),
+            ),
             ..Self::default()
         }
     }

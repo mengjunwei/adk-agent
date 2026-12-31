@@ -164,6 +164,10 @@ pub async fn serve_cluster(
         storage.clone(),
         lease_store_for_write_lock,
         shutdown.clone(),
+        // P2-B1/B2：集群节点身份（本节点 UUID）——workspace_glue 宿主登记写面
+        // （projects.workspace host_node）与 native executor 亲和判定/工作区租约
+        // owner（worker_id 嵌节点身份，设计 §2.1①）共用。
+        Some(self_node_uuid.to_string()),
     )
     .await?;
     // 集群执行面会话门（延后构造：鉴权前置需要 ds.auth——拦截面在放行前先验

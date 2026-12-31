@@ -80,14 +80,20 @@ pub struct WorkspaceGlue {
     /// pid → 上次收历史时刻（P3③ 配额触发器的到期判定面；进程内存态——重启即
     /// 丢，首轮维护恒收历史，保守方向）。配额关时零消费（既有每轮必收语义）。
     last_harvest: std::sync::Mutex<HashMap<String, std::time::Instant>>,
+    /// P2-B1/B2 集群节点身份（cluster 装配注入节点 UUID 字符串；solo/测试 None
+    /// ——host_node 写面与亲和读面随之静默跳过，零行为直通）。
+    node_identity: Option<String>,
 }
 
 impl WorkspaceGlue {
-    /// 由配置构造（serve 装配段；测试直接传临时目录）。
+    /// 由配置构造（serve 装配段；测试直接传临时目录）。`node_identity` = cluster
+    /// 装配注入的节点 UUID 字符串（None = solo/测试——host_node 写面与 P2-B1
+    /// 亲和读面静默跳过）。
     pub fn new(
         cfg: config::WorkspaceSection,
         data_dir: PathBuf,
         db: db_core::Database,
+        node_identity: Option<String>,
     ) -> AppResult<Arc<Self>> {
         // 绝对化（WorktreeManager 要求绝对根；canonicalize 需目录在——先行实体化）。
         // **刻意不 canonicalize**：Windows 下 canonicalize 产出 verbatim 形态
@@ -113,6 +119,7 @@ impl WorkspaceGlue {
             proj_cache: std::sync::Mutex::new(HashMap::new()),
             state: std::sync::Mutex::new(HashMap::new()),
             last_harvest: std::sync::Mutex::new(HashMap::new()),
+            node_identity,
         }))
     }
 
@@ -206,14 +213,28 @@ impl WorkspaceGlue {
             .clone()
     }
 
-    /// provision 状态 best-effort 落盘（建新路径：主仓首次就绪后；失败仅 warn——
-    /// 列是元数据非行为依据，P4 集群 claim 才升级为占位事实源）。
+    /// provision 状态 + **宿主登记**落盘（建新路径：主仓首次就绪后；失败仅 warn
+    /// ——列是元数据非行为依据，**P2-B1 起升级为亲和宿主登记的事实源**：设计
+    /// §2.1①「宿主登记零新表」——原 lease_owner 前缀映射随 finish release_lease
+    /// 失效（run_store.rs:137 非 Running 行 lease_owner 置 NULL），主仓建新节点
+    /// 身份落 `projects.workspace` JSON `host_node` 是唯一的持久宿主证据；B1 回队
+    /// 判定消费（活性仍以 nodes 表心跳新鲜度为准）。失败仅 warn：判定面 fail-open
+    /// 回落本地接管，零阻断）。
     async fn mark_provisioned(&self, pid: Uuid) {
-        let meta = serde_json::json!({
+        let mut meta = serde_json::json!({
             "kind": "managed",
             "state": "ready",
             "provisioned_at": chrono::Utc::now().to_rfc3339(),
         });
+        if let Some(node) = &self.node_identity
+            && let Some(obj) = meta.as_object_mut()
+        {
+            obj.insert("host_node".into(), serde_json::Value::String(node.clone()));
+            obj.insert(
+                "host_since".into(),
+                serde_json::Value::String(chrono::Utc::now().to_rfc3339()),
+            );
+        }
         let active = db_entities::projects::ActiveModel {
             id: sea_orm::Set(pid),
             workspace: sea_orm::Set(Some(meta)),
@@ -803,6 +824,44 @@ impl agent::RunWorkspace for WorkspaceGlue {
 
     fn release(&self, session_id: &str) {
         WorkspaceGlue::release(self, session_id);
+    }
+
+    /// P2-B1 亲和读面（executor claim 后回队判定的查询侧，设计 §2.1②）：只读
+    /// 三态——本节点 worktree 在盘 → `Local`（零物化命中，绝不回队）；否则读
+    /// `projects.workspace` JSON 的 `host_node` 登记（写面=`mark_provisioned`
+    /// 建新路径，P2-B1 升级为宿主登记事实源）→ `Host`/`Unregistered`。读失败
+    /// fail-open 返回 Unregistered（本地接管方向，零阻断）。
+    async fn workspace_affinity(&self, session_id: &str) -> agent::WorkspaceAffinity {
+        let Some(sid) = Self::normalize_sid(session_id) else {
+            return agent::WorkspaceAffinity::Unregistered;
+        };
+        let pid = match self.resolve_project(sid).await {
+            Ok(pid) => pid,
+            Err(_) => return agent::WorkspaceAffinity::Unregistered,
+        };
+        let pid_str = pid.to_string();
+        if self
+            .worktree_dir(&pid_str, &sid.to_string())
+            .join(".git")
+            .exists()
+        {
+            return agent::WorkspaceAffinity::Local;
+        }
+        let row = match db_entities::projects::Entity::find_by_id(pid)
+            .one(self.db.conn())
+            .await
+        {
+            Ok(row) => row,
+            Err(_) => return agent::WorkspaceAffinity::Unregistered,
+        };
+        let Some(host) = row.and_then(|r| r.workspace).and_then(|meta| {
+            meta.get("host_node")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+        }) else {
+            return agent::WorkspaceAffinity::Unregistered;
+        };
+        agent::WorkspaceAffinity::Host(host)
     }
 }
 
