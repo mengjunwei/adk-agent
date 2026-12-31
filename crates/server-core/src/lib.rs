@@ -492,6 +492,9 @@ pub(crate) async fn build_domain_services(
             data_dir,
             db.as_ref().clone(),
             node_identity.clone(),
+            // P2-C1 检查点对象存储句柄（与 transcript/附件同 bucket——检查点落点
+            // workspace-checkpoints/ 前缀；行为随 node_identity cluster 门控）
+            storage.clone(),
         )?;
         glue.spawn_maintenance(shutdown.clone());
         glue

@@ -57,4 +57,26 @@ pub trait RunWorkspace: Send + Sync {
         let _ = session_id;
         WorkspaceAffinity::Unregistered
     }
+
+    /// P2-C1 终态检查点上传（集群批次 2 设计 §2.3⑦，冲突矩阵集成点 1/2/3）：
+    /// **终态序 = finish 七步之后、终态事件写入之前**（checkpoint 才能捕获回写后
+    /// 的共享区；禁 on_finish sink 落检查点——finish 后落检查点的崩溃窗=「终态
+    /// 已写无检查点」无恢复路径，规格禁此序）。挂点在 run_attempt 收尾段。
+    ///
+    /// - `lease_epoch` = 工作区租约世代（围栏锚）：指针 CAS 只进不退的比较键
+    ///   （zombie 旧世代晚到恒拒——机制模型=框架 check_fence 同构）；实现方内部
+    ///   先对象存储 put 后指针 CAS（先 S3 后指针——崩溃窗指针 stale=安全方向）。
+    /// - 失败语义由调用方分路径：成功路径 Err = retryable 重排（上传重试由下一
+    ///   attempt 承担）；取消/终态失败路径 Err = 降级 warn 不阻断（RPO 退化上一轮）。
+    /// - 默认 no-op（测试 fake/未升级实现直通——检查点是 cluster 门控域，
+    ///   `node_identity` 缺席形态整域零行为）。
+    async fn upload_checkpoint(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        lease_epoch: u64,
+    ) -> util::AppResult<()> {
+        let _ = (session_id, run_id, lease_epoch);
+        Ok(())
+    }
 }

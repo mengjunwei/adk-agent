@@ -22,6 +22,7 @@ mod m20261220_000001_hard_delete_policy;
 mod m20261220_000002_team_attribution;
 mod m20261225_000001_plugin_archive_link;
 mod m20261229_000001_project_workspace;
+mod m20261231_000001_workspace_checkpoints;
 
 use sea_orm_migration::MigratorTrait;
 use util::{AppError, AppResult};
@@ -64,6 +65,9 @@ impl MigratorTrait for Migrator {
             // item229 P1 worktree 基座：projects.workspace 工作区 provision 元数据列
             // （单向追加、零存量回填——主仓惰性 ensure，NULL=未 provision）
             Box::new(m20261229_000001_project_workspace::Migration),
+            // P2-C1 检查点指针表：workspace_checkpoints 一行/project（epoch 围栏
+            // CAS 只进不退的载体——先 S3 put 后指针 CAS 写序的指针面）
+            Box::new(m20261231_000001_workspace_checkpoints::Migration),
         ]
     }
 }
