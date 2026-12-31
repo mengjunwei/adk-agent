@@ -5,6 +5,9 @@
 // ≤100MB（显式选团队+记忆上次）；详情 V1 查看弹窗显元数据（技能/MCP 名单后端
 // detail 未展开——如实申报）；更新端点后端 V1 无（操作列不设更新钮）。安装后能力
 // 不物化（cortex 路线：原地读，env 不落库）。
+// 口径登记（item 45 BE-2 / D-1，owner 拍板维持现状）：插件聚合 GET /api/plugins 是
+// 管理面特例——后端只聚合持 skill:manage 的团队（普通成员聚合面恒空），本页入口
+// 已由 skill:manage 门控；不对齐其他五域 member 口径（design.md §2.3 / §5）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
 import { Alert, Button, Checkbox, Modal, Select, Table, Tag, Upload } from 'antd';
