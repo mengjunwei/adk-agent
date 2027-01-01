@@ -50,10 +50,10 @@ pub const CAPABILITY_VISION: &str = "vision";
 pub const CAPABILITY_APPROVAL_FULL_ACCESS: &str = "approval_full_access";
 
 pub use dto::{
-    ApprovalDecision, AskAnswerRequest, CapabilityReport, Envelope, EventDto, GoalSnapshot,
-    LoginRequest, McpServerDto, McpServerUpsert, ModelCapabilities, ModelDto, ModelUpsert, Page,
-    PairingCode, ProbeResult, ProviderDto, ProviderUpsert, RunMessage, RunRequest, SessionDto,
-    SessionPatch, SessionSettings, SkillDto, SteerRequest, SubagentDiffStats, SubagentSnapshot,
-    TokenPair, UploadAck,
+    ApprovalDecision, AskAnswerRequest, AttachmentDto, CapabilityReport, Envelope, EventDto,
+    GoalSnapshot, LoginRequest, McpServerDto, McpServerUpsert, ModelCapabilities, ModelDto,
+    ModelUpsert, Page, PairingCode, ProbeResult, ProviderDto, ProviderUpsert, RunMessage,
+    RunRequest, SessionDto, SessionPatch, SessionSettings, SkillDto, SteerRequest,
+    SubagentDiffStats, SubagentSnapshot, TokenPair, UploadAck,
 };
 pub use sse::{RUN_HELD_REASON, SseEvent};

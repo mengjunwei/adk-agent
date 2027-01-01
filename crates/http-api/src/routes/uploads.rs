@@ -12,8 +12,49 @@ use crate::state::{AppState, Auth};
 
 /// 会话可读判定 Future（G6 协作者读）：`load_session_ctx(...).can_read()` 单源
 /// 判定的返回形态（类型别名避免闭包返回类型展开）。
-type SessionReadFuture =
+pub(crate) type SessionReadFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = util::AppResult<bool>> + Send>>;
+
+/// 会话可读判定闭包工厂（item 316 G7 B-5 抽公共）：`get_file`（G6 协作者读）、
+/// S1 附件库协作臂 Arm C 与 S2 会话附件候选过滤共用——判定单源
+/// `load_session_ctx(...).can_read()`（与会话读端点完全同权，不复制权限规则、
+/// 不弱化为「同团队成员」近似）。请求内 `HashMap` 缓存同一会话 id 的判定结果
+/// （Arm C 多候选行常问同一会话，省重复 DB 往返；只缓存成功结果，错误继续上抛）；
+/// 缓存仅活于本闭包/单次请求，撤销/租户停用下一次请求即生效。
+pub(crate) fn session_read_check(
+    state: &AppState,
+    principal: &auth::authn::AuthPrincipal,
+) -> impl Fn(Uuid) -> SessionReadFuture + Send + Sync + 'static {
+    let state = state.clone();
+    let principal = principal.clone();
+    let cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<Uuid, bool>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    move |sid: Uuid| -> SessionReadFuture {
+        // 同步快路径：命中请求内缓存直接返回（不让锁 guard 跨 await）
+        let cached = cache.lock().ok().and_then(|m| m.get(&sid).copied());
+        if let Some(v) = cached {
+            return Box::pin(async move { Ok(v) });
+        }
+        let state = state.clone();
+        let principal = principal.clone();
+        let cache = std::sync::Arc::clone(&cache);
+        Box::pin(async move {
+            let result = match crate::context::load_session_ctx(&state, &principal, sid).await {
+                Ok(sctx) => Ok(sctx.can_read()),
+                // 归属会话行已删/租户终态/团队不可达：按不可读处理（外层统一
+                // 403 收口，不借归属解析泄露会话存在性）。
+                Err(util::AppError::NotFound) => Ok(false),
+                Err(e) => Err(e),
+            };
+            if let Ok(v) = result
+                && let Ok(mut m) = cache.lock()
+            {
+                m.insert(sid, v);
+            }
+            result
+        })
+    }
+}
 
 /// 上传（组织基座 Task 4.4：路由 /api/teams/{team_id}/uploads）——归属租户自
 /// 路径团队反查；门控 `session:create`（附件属会话流程）。
@@ -40,7 +81,15 @@ pub async fn upload(State(state): State<AppState>, ctx: TeamCtx, mut mp: Multipa
             }
         };
         return match artifacts
-            .store(ctx.tenant_id, ctx.principal.user_id, None, &filename, data)
+            .store_with_origin(
+                attachments::artifact::ORIGIN_UPLOAD,
+                Some(ctx.team_id),
+                ctx.tenant_id,
+                ctx.principal.user_id,
+                None,
+                &filename,
+                data,
+            )
             .await
         {
             Ok(dto) => ok_json(dto),
@@ -64,22 +113,8 @@ pub async fn get_file(
     // 仅当其为「附件归属会话的可读者」放行——归属会话解析在 attachments 域
     //（session_id 直取 ∨ session_events codec 行可信锚反查），可读判定走既有
     // 会话读权限单源 load_session_ctx(...).can_read()（与会话读端点同权，不在
-    // 本路由复制/弱化任何权限规则）。
-    let check_state = state.clone();
-    let check_p = p.clone();
-    let session_read_check = move |sid: Uuid| -> SessionReadFuture {
-        let state = check_state.clone();
-        let principal = check_p.clone();
-        Box::pin(async move {
-            match crate::context::load_session_ctx(&state, &principal, sid).await {
-                Ok(sctx) => Ok(sctx.can_read()),
-                // 归属会话行已删/租户终态/团队不可达：按不可读处理（外层统一
-                // 403 收口，不借归属解析泄露会话存在性）。
-                Err(util::AppError::NotFound) => Ok(false),
-                Err(e) => Err(e),
-            }
-        })
-    };
+    // 本路由复制/弱化任何权限规则）。闭包工厂与 S1/S2 列表共用（single source）。
+    let session_read_check = session_read_check(&state, &p);
     match artifacts
         .read_with_filename_for_session_reader(
             p.user_id,

@@ -615,20 +615,21 @@ async fn read_in_session_with_filename_shares_auth_and_returns_object_name() {
         .unwrap_or_else(|e| panic!("上传失败: {e}"));
     let id = Uuid::parse_str(&dto.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
 
-    // 属主直读：字节/mime/文件名（sanitize 空白→'_' + normalize_key 小写）
+    // 属主直读：字节/mime/展示名（item 316 G7 D-316-10：展示名优先 display_name
+    // ——sanitize 空白→'_'、大小写保真；NULL 存量行才回落小写 key 末段）
     let (got, mime, filename) = svc
         .read_in_session_with_filename(owner, false, id, owner, true)
         .await
         .unwrap_or_else(|e| panic!("属主带名读应放行: {e}"));
     assert_eq!(got, bytes);
     assert_eq!(mime, "image/png");
-    assert_eq!(filename, "report_final.png");
+    assert_eq!(filename, "Report_Final.PNG");
     // D5 协作者 + 会话写权放行；无写权拒绝
     let (_, _, name_d5) = svc
         .read_in_session_with_filename(collab, false, id, owner, true)
         .await
         .unwrap_or_else(|e| panic!("D5 代操作带名读应放行: {e}"));
-    assert_eq!(name_d5, "report_final.png");
+    assert_eq!(name_d5, "Report_Final.PNG");
     assert!(
         svc.read_in_session_with_filename(collab, false, id, owner, false)
             .await
@@ -648,7 +649,7 @@ async fn read_in_session_with_filename_shares_auth_and_returns_object_name() {
         .read_in_session_with_filename(third, false, id, owner, true)
         .await
         .unwrap_or_else(|e| panic!("D5 会话可写协作者带名读应放行: {e}"));
-    assert_eq!(name_collab, "report_final.png");
+    assert_eq!(name_collab, "Report_Final.PNG");
     // 反向：会话属主读第三方上传的附件仍拒绝（不给枚举放大面）
     let third_file = svc
         .store(tenant, third, None, "third.bin", b"x".to_vec())
@@ -729,8 +730,8 @@ async fn upload_key_neutralizes_device_name_segment() {
         .unwrap_or_else(|e| panic!("带名读失败: {e}"));
     assert_eq!(bytes, b"device-name-bytes");
     assert_eq!(
-        filename, "_conin$.txt",
-        "展示名 = 对象 key 末段（设备名已前置 _）"
+        filename, "_CONIN$.txt",
+        "展示名 = display_name（设备名已前置 _、大小写保真；item 316 G7 D-316-10）"
     );
 }
 
@@ -1190,5 +1191,601 @@ async fn session_reader_read_ignores_non_user_and_non_message_rows() {
         calls.load(Ordering::SeqCst),
         0,
         "非 USER MESSAGE 行不进候选"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// item 316 G7（T-1）：origin/display_name/team_id 落库 + is_readable_by 单源 +
+// G2 非图锚 / STEER 扫描 / 绑定短路
+// ---------------------------------------------------------------------------
+
+/// T-1：`store_with_origin` 三列落库（origin/team_id/display_name 保大小写、空白折 '_'）；
+/// `store` 薄包装默认 origin=1（ORIGIN_UPLOAD）；`capture_workspace_file` 写 origin=3。
+#[tokio::test]
+async fn store_with_origin_persists_three_columns_and_store_defaults_upload() {
+    use attachments::artifact::{ORIGIN_UPLOAD, ORIGIN_VISION_ARTIFACT, ORIGIN_WORKSPACE_ARTIFACT};
+    use sea_orm::EntityTrait;
+    let (svc, tenant, owner, db, team) = setup_full().await;
+
+    let ack = svc
+        .store_with_origin(
+            ORIGIN_VISION_ARTIFACT,
+            Some(team),
+            tenant,
+            owner,
+            None,
+            "My Report.PNG",
+            b"\x89PNG\r\n\x1a\norigin".to_vec(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("store_with_origin 失败: {e}"));
+    let id = Uuid::parse_str(&ack.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
+    let row = db_entities::attachments::Entity::find_by_id(id)
+        .one(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查行失败: {e}"))
+        .unwrap_or_else(|| panic!("行应存在"));
+    assert_eq!(row.origin, ORIGIN_VISION_ARTIFACT, "origin 写入");
+    assert_eq!(row.team_id, Some(team), "team_id 写入");
+    assert_eq!(
+        row.display_name.as_deref(),
+        Some("My_Report.PNG"),
+        "display_name = sanitize 后原名（大小写保真、空白折 '_'）"
+    );
+    assert!(
+        row.object_key.contains("/my_report.png"),
+        "对象 key 仍小写化（normalize_key 既有口径）：{}",
+        row.object_key
+    );
+
+    // store 薄包装：默认 ORIGIN_UPLOAD、team_id NULL
+    let ack2 = svc
+        .store(
+            tenant,
+            owner,
+            None,
+            "plain.png",
+            b"\x89PNG\r\n\x1a\nx".to_vec(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("store 失败: {e}"));
+    let id2 = Uuid::parse_str(&ack2.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
+    let row2 = db_entities::attachments::Entity::find_by_id(id2)
+        .one(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查行失败: {e}"))
+        .unwrap_or_else(|| panic!("行应存在"));
+    assert_eq!(row2.origin, ORIGIN_UPLOAD, "store 默认 origin=1");
+    assert_eq!(row2.team_id, None, "store 默认 team_id NULL");
+    assert_eq!(row2.display_name.as_deref(), Some("plain.png"));
+
+    // 工作区产物抄送（B-3）：origin=3
+    let root = std::env::temp_dir().join(format!("adk-g7-ws-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("建目录失败: {e}"));
+    std::fs::write(root.join("out.txt"), b"workspace artifact")
+        .unwrap_or_else(|e| panic!("写工作区文件失败: {e}"));
+    let ack3 = svc
+        .capture_workspace_file(tenant, owner, None, root.as_path(), "out.txt")
+        .await
+        .unwrap_or_else(|e| panic!("capture_workspace_file 失败: {e}"));
+    let id3 = Uuid::parse_str(&ack3.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
+    let row3 = db_entities::attachments::Entity::find_by_id(id3)
+        .one(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查行失败: {e}"))
+        .unwrap_or_else(|| panic!("行应存在"));
+    assert_eq!(
+        row3.origin, ORIGIN_WORKSPACE_ARTIFACT,
+        "工作区抄送 origin=3"
+    );
+}
+
+/// T-1：读路径展示名优先 `display_name`（D-316-10）；display_name 为 NULL 的存量行
+/// 回落对象 key 末段（小写）。
+#[tokio::test]
+async fn read_with_filename_prefers_display_name_and_falls_back_to_key_segment() {
+    use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel};
+    let (svc, tenant, owner, db, _team) = setup_full().await;
+    let ack = svc
+        .store(
+            tenant,
+            owner,
+            None,
+            "My Photo.PNG",
+            b"\x89PNG\r\n\x1a\ndn".to_vec(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("上传失败: {e}"));
+    let id = Uuid::parse_str(&ack.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
+    let (_, _, filename) = svc
+        .read_with_filename(owner, false, id)
+        .await
+        .unwrap_or_else(|e| panic!("读失败: {e}"));
+    assert_eq!(
+        filename, "My_Photo.PNG",
+        "展示名优先 display_name（大小写保真）"
+    );
+
+    // 模拟存量行 display_name=NULL → 回落对象 key 末段（小写）
+    let row = db_entities::attachments::Entity::find_by_id(id)
+        .one(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查行失败: {e}"))
+        .unwrap_or_else(|| panic!("行应存在"));
+    let mut am = row.into_active_model();
+    am.display_name = sea_orm::Set(None);
+    am.update(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("置空 display_name 失败: {e}"));
+    let (_, _, fallback) = svc
+        .read_with_filename(owner, false, id)
+        .await
+        .unwrap_or_else(|e| panic!("读失败: {e}"));
+    assert_eq!(fallback, "my_photo.png", "NULL 回落 key 末段（小写）");
+}
+
+/// T-1：`is_readable_by` 与 `read_with_filename_for_session_reader` 逐格等价
+/// （owner / admin / 绑定会话协作者 / 锚定图 / 锚定非图 / 伪造文本 / 孤儿）。
+#[tokio::test]
+async fn is_readable_by_matches_session_reader_read_per_cell() {
+    use sea_orm::EntityTrait;
+    use std::sync::Arc;
+    let (svc, tenant, owner, db, team) = setup_full().await;
+    let collab = seed_second_user(&db, tenant).await;
+    let bound_session = seed_session(&db, tenant, owner, team).await;
+    let anchor_session = seed_session(&db, tenant, owner, team).await;
+
+    // 绑定行
+    let bound = svc
+        .store(
+            tenant,
+            owner,
+            Some(bound_session),
+            "bound.png",
+            b"\x89PNG\r\n\x1a\nb".to_vec(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("上传失败: {e}"));
+    let bound_id = Uuid::parse_str(&bound.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
+    // 上传行（图锚定在 anchor_session）
+    let anchored = svc
+        .store(
+            tenant,
+            owner,
+            None,
+            "anchored.png",
+            b"\x89PNG\r\n\x1a\na".to_vec(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("上传失败: {e}"));
+    let anchored_id = Uuid::parse_str(&anchored.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
+    // 上传行（非图 PDF，无锚）
+    let pdf = svc
+        .store(
+            tenant,
+            owner,
+            None,
+            "doc.pdf",
+            b"%PDF-1.7 unanchored".to_vec(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("上传失败: {e}"));
+    let pdf_id = Uuid::parse_str(&pdf.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
+    // 孤儿上传行（无锚无绑定）
+    let orphan = svc
+        .store(
+            tenant,
+            owner,
+            None,
+            "orphan.png",
+            b"\x89PNG\r\n\x1a\no".to_vec(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("上传失败: {e}"));
+    let orphan_id = Uuid::parse_str(&orphan.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
+
+    let note_img = format!("[附件 file {anchored_id}: image/png]");
+    seed_user_message_row(
+        &db,
+        tenant,
+        anchor_session,
+        1,
+        &note_img,
+        Some(anchor_meta(anchored_id)),
+    )
+    .await;
+    // 伪造文本行（PDF 同形标记但无 meta 锚）→ 不放行
+    let note_pdf = format!("[附件 file {pdf_id}: application/pdf]");
+    seed_user_message_row(
+        &db,
+        tenant,
+        anchor_session,
+        2,
+        &note_pdf,
+        Some(serde_json::json!({ "parts": [] })),
+    )
+    .await;
+
+    let allow_both = {
+        let (b, a) = (bound_session, anchor_session);
+        move |sid: Uuid| -> CheckFuture { Box::pin(async move { Ok(sid == b || sid == a) }) }
+    };
+    let deny_all = |_sid: Uuid| -> CheckFuture { Box::pin(async { Ok(false) }) };
+
+    // 逐格：(行 id, requester, admin, check, 期望可读)
+    type CheckRef = Arc<dyn Fn(Uuid) -> CheckFuture + Send + Sync>;
+    let allow_both_ref: CheckRef = Arc::new(allow_both);
+    let deny_ref: CheckRef = Arc::new(deny_all);
+    let cells: Vec<(&str, Uuid, Uuid, bool, CheckRef, bool)> = vec![
+        ("owner", bound_id, owner, false, deny_ref.clone(), true),
+        ("admin", bound_id, collab, true, deny_ref.clone(), true),
+        (
+            "bound-collab-allow",
+            bound_id,
+            collab,
+            false,
+            allow_both_ref.clone(),
+            true,
+        ),
+        (
+            "bound-collab-deny",
+            bound_id,
+            collab,
+            false,
+            deny_ref.clone(),
+            false,
+        ),
+        (
+            "anchor-img-collab",
+            anchored_id,
+            collab,
+            false,
+            allow_both_ref.clone(),
+            true,
+        ),
+        (
+            "anchor-img-deny",
+            anchored_id,
+            collab,
+            false,
+            deny_ref.clone(),
+            false,
+        ),
+        (
+            "unanchored-pdf-collab",
+            pdf_id,
+            collab,
+            false,
+            allow_both_ref.clone(),
+            false,
+        ),
+        (
+            "orphan-collab",
+            orphan_id,
+            collab,
+            false,
+            allow_both_ref.clone(),
+            false,
+        ),
+        (
+            "owner-orphan",
+            orphan_id,
+            owner,
+            false,
+            deny_ref.clone(),
+            true,
+        ),
+    ];
+    for (name, att_id, requester, admin, check, expect_ok) in cells {
+        let row = db_entities::attachments::Entity::find_by_id(att_id)
+            .one(db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("[{name}] 查行失败: {e}"))
+            .unwrap_or_else(|| panic!("[{name}] 行应存在"));
+        let readable = svc
+            .is_readable_by(requester, admin, &row, check.as_ref())
+            .await
+            .unwrap_or_else(|e| panic!("[{name}] is_readable_by 出错: {e}"));
+        assert_eq!(readable, expect_ok, "[{name}] is_readable_by 判定");
+        let read_res = svc
+            .read_with_filename_for_session_reader(requester, admin, att_id, check.as_ref())
+            .await;
+        assert_eq!(
+            read_res.is_ok(),
+            expect_ok,
+            "[{name}] read_with_filename_for_session_reader 与 is_readable_by 必须逐格等价"
+        );
+    }
+}
+
+/// T-1/G2：非图 InlineData 锚（meta `{mime_type, data, annotations.fileId}`）命中；
+/// `functionResponse.inline_data[]` 顶层无 mime_type/data 形态不命中。
+#[tokio::test]
+async fn non_image_inline_anchor_hits_and_function_response_shape_does_not() {
+    let (svc, tenant, owner, db, team) = setup_full().await;
+    let collab = seed_second_user(&db, tenant).await;
+    let session_id = seed_session(&db, tenant, owner, team).await;
+    let pdf = svc
+        .store(tenant, owner, None, "doc.pdf", b"%PDF-1.7 g2".to_vec())
+        .await
+        .unwrap_or_else(|e| panic!("上传失败: {e}"));
+    let pdf_id = Uuid::parse_str(&pdf.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
+    let note = format!("[附件 file {pdf_id}: application/pdf]");
+    let non_image_meta = serde_json::json!({
+        "parts": [{
+            "mime_type": "application/pdf",
+            "data": "JVBERi0=",
+            "annotations": {
+                "fileId": pdf_id.to_string(),
+                "mime": "application/pdf",
+                "size": 11,
+                "digest": "00"
+            }
+        }]
+    });
+
+    // ① 只有 functionResponse 包裹形态（顶层无 mime_type/data）→ 不命中
+    let fr_meta = serde_json::json!({
+        "parts": [{
+            "functionResponse": {
+                "name": "tool",
+                "response": { "inline_data": [{
+                    "mime_type": "application/pdf",
+                    "data": "JVBERi0=",
+                    "annotations": { "fileId": pdf_id.to_string() }
+                }] }
+            }
+        }]
+    });
+    seed_user_message_row(&db, tenant, session_id, 1, &note, Some(fr_meta)).await;
+    let allow = move |sid: Uuid| -> CheckFuture { Box::pin(async move { Ok(sid == session_id) }) };
+    let readable = svc
+        .is_readable_by(collab, false, &row_of(&db, pdf_id).await, &allow)
+        .await
+        .unwrap_or_else(|e| panic!("is_readable_by 出错: {e}"));
+    assert!(!readable, "functionResponse.inline_data 顶层形态不构成归属");
+
+    // ② 非图 InlineData 锚形态（G2）→ 命中
+    seed_user_message_row(&db, tenant, session_id, 2, &note, Some(non_image_meta)).await;
+    let readable = svc
+        .is_readable_by(collab, false, &row_of(&db, pdf_id).await, &allow)
+        .await
+        .unwrap_or_else(|e| panic!("is_readable_by 出错: {e}"));
+    assert!(readable, "非图 InlineData 锚命中 → 会话可读者放行（G2）");
+}
+
+async fn row_of(db: &db_core::Database, id: Uuid) -> db_entities::attachments::Model {
+    use sea_orm::EntityTrait;
+    db_entities::attachments::Entity::find_by_id(id)
+        .one(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查行失败: {e}"))
+        .unwrap_or_else(|| panic!("行应存在"))
+}
+
+/// T-1/G2-b：`session_ids_of_row` kind 扫描扩为 MESSAGE ∪ STEER（ANCHOR_SCAN_KINDS）；
+/// STEER 行锚命中；非 USER 的 STEER 行不命中；**绑定短路**：绑定不可读会话时
+/// 即使锚在可读会话也不叠加（读路径 403，与列表不变式一致）。
+#[tokio::test]
+async fn session_ids_scan_steer_rows_and_binding_short_circuits() {
+    let (svc, tenant, owner, db, team) = setup_full().await;
+    let collab = seed_second_user(&db, tenant).await;
+    let steer_session = seed_session(&db, tenant, owner, team).await;
+    let bound_session = seed_session(&db, tenant, owner, team).await;
+    let readable_session = seed_session(&db, tenant, owner, team).await;
+
+    // STEER + USER 行锚（G2-b）→ 命中
+    let steer_att = svc
+        .store(tenant, owner, None, "steer.pdf", b"%PDF-1.7 steer".to_vec())
+        .await
+        .unwrap_or_else(|e| panic!("上传失败: {e}"));
+    let steer_id = Uuid::parse_str(&steer_att.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
+    let steer_meta = serde_json::json!({
+        "parts": [{
+            "mime_type": "application/pdf",
+            "data": "JVBERi0=",
+            "annotations": { "fileId": steer_id.to_string(), "mime": "application/pdf", "size": 13 }
+        }]
+    });
+    seed_event_row(
+        &db,
+        tenant,
+        steer_session,
+        1,
+        transcript::EventKind::STEER,
+        transcript::EventRole::USER,
+        &format!("[附件 file {steer_id}: application/pdf]"),
+        Some(steer_meta),
+    )
+    .await;
+    let allow_steer =
+        move |sid: Uuid| -> CheckFuture { Box::pin(async move { Ok(sid == steer_session) }) };
+    let readable = svc
+        .is_readable_by(collab, false, &row_of(&db, steer_id).await, &allow_steer)
+        .await
+        .unwrap_or_else(|e| panic!("is_readable_by 出错: {e}"));
+    assert!(readable, "STEER USER 行锚命中 → 会话可读者放行（G2-b）");
+
+    // 非 USER 的 STEER 行（role=ASSISTANT）→ 不命中
+    let steer_att2 = svc
+        .store(
+            tenant,
+            owner,
+            None,
+            "steer2.pdf",
+            b"%PDF-1.7 steer2".to_vec(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("上传失败: {e}"));
+    let steer_id2 = Uuid::parse_str(&steer_att2.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
+    let steer_meta2 = serde_json::json!({
+        "parts": [{
+            "mime_type": "application/pdf",
+            "data": "JVBERi0=",
+            "annotations": { "fileId": steer_id2.to_string(), "mime": "application/pdf", "size": 14 }
+        }]
+    });
+    seed_event_row(
+        &db,
+        tenant,
+        steer_session,
+        2,
+        transcript::EventKind::STEER,
+        transcript::EventRole::ASSISTANT,
+        &format!("[附件 file {steer_id2}: application/pdf]"),
+        Some(steer_meta2),
+    )
+    .await;
+    let readable = svc
+        .is_readable_by(collab, false, &row_of(&db, steer_id2).await, &allow_steer)
+        .await
+        .unwrap_or_else(|e| panic!("is_readable_by 出错: {e}"));
+    assert!(!readable, "非 USER 的 STEER 行不命中");
+
+    // 绑定短路：绑定到不可读 bound_session，锚写在可读 readable_session
+    let bound_att = svc
+        .store(
+            tenant,
+            owner,
+            Some(bound_session),
+            "bound.pdf",
+            b"%PDF-1.7 bound".to_vec(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("上传失败: {e}"));
+    let bound_id = Uuid::parse_str(&bound_att.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
+    let bound_meta = serde_json::json!({
+        "parts": [{
+            "mime_type": "application/pdf",
+            "data": "JVBERi0=",
+            "annotations": { "fileId": bound_id.to_string(), "mime": "application/pdf", "size": 13 }
+        }]
+    });
+    seed_event_row(
+        &db,
+        tenant,
+        readable_session,
+        1,
+        transcript::EventKind::MESSAGE,
+        transcript::EventRole::USER,
+        &format!("[附件 file {bound_id}: application/pdf]"),
+        Some(bound_meta),
+    )
+    .await;
+    let allow_readable_only =
+        move |sid: Uuid| -> CheckFuture { Box::pin(async move { Ok(sid == readable_session) }) };
+    let readable = svc
+        .is_readable_by(
+            collab,
+            false,
+            &row_of(&db, bound_id).await,
+            &allow_readable_only,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("is_readable_by 出错: {e}"));
+    assert!(
+        !readable,
+        "绑定短路：session_id 非空只返回绑定会话，不叠加锚（读路径 403 同口径）"
+    );
+    let err = svc
+        .read_with_filename_for_session_reader(collab, false, bound_id, &allow_readable_only)
+        .await;
+    assert!(
+        matches!(&err, Err(util::AppError::Forbidden)),
+        "绑定不可读会话 + 锚在可读会话 → 读路径 403：{err:?}"
+    );
+}
+
+/// 夹具：任意 kind/role 的 session_events 行。
+#[allow(clippy::too_many_arguments)]
+async fn seed_event_row(
+    db: &db_core::Database,
+    tenant: Uuid,
+    session_id: Uuid,
+    ordinal: i64,
+    kind: i16,
+    role: i16,
+    text: &str,
+    meta: Option<serde_json::Value>,
+) {
+    use sea_orm::ActiveModelTrait;
+    db_entities::session_events::ActiveModel {
+        session_id: sea_orm::Set(session_id),
+        tenant_id: sea_orm::Set(tenant),
+        ordinal: sea_orm::Set(ordinal),
+        kind: sea_orm::Set(kind),
+        role: sea_orm::Set(Some(role)),
+        agent_path: sea_orm::Set(String::new()),
+        text: sea_orm::Set(Some(text.to_string())),
+        content_ref: sea_orm::Set(None),
+        content_digest: sea_orm::Set(None),
+        meta: sea_orm::Set(meta),
+        input_tokens: sea_orm::Set(None),
+        output_tokens: sea_orm::Set(None),
+        created_at: sea_orm::Set(chrono::Utc::now()),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 session_events 行失败: {e}"));
+}
+
+/// T-1：`is_associated_with_readable_session`（CollabArm 关联判定）——属主行须
+/// 命中可读归属会话才 true（**不含属主直通短路**）；孤儿/不可读会话 → false。
+#[tokio::test]
+async fn associated_with_readable_session_requires_readable_anchor() {
+    let (svc, tenant, owner, db, team) = setup_full().await;
+    let session_id = seed_session(&db, tenant, owner, team).await;
+    let anchored = svc
+        .store(
+            tenant,
+            owner,
+            None,
+            "assoc.png",
+            b"\x89PNG\r\n\x1a\nassoc".to_vec(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("上传失败: {e}"));
+    let anchored_id = Uuid::parse_str(&anchored.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
+    seed_user_message_row(
+        &db,
+        tenant,
+        session_id,
+        1,
+        &format!("[附件 file {anchored_id}: image/png]"),
+        Some(anchor_meta(anchored_id)),
+    )
+    .await;
+    let allow = move |sid: Uuid| -> CheckFuture { Box::pin(async move { Ok(sid == session_id) }) };
+    let deny = |_sid: Uuid| -> CheckFuture { Box::pin(async { Ok(false) }) };
+    let row = row_of(&db, anchored_id).await;
+    assert!(
+        svc.is_associated_with_readable_session(&row, &allow)
+            .await
+            .unwrap_or_else(|e| panic!("判定出错: {e}")),
+        "锚定于可读会话 → CollabArm 成立"
+    );
+    assert!(
+        !svc.is_associated_with_readable_session(&row, &deny)
+            .await
+            .unwrap_or_else(|e| panic!("判定出错: {e}")),
+        "归属会话不可读 → CollabArm 不成立（属主直通不参与本判定）"
+    );
+    // 孤儿（无锚无绑定）→ 无归属会话 → false
+    let orphan = svc
+        .store(
+            tenant,
+            owner,
+            None,
+            "orphan-assoc.png",
+            b"\x89PNG\r\n\x1a\norphan".to_vec(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("上传失败: {e}"));
+    let orphan_id = Uuid::parse_str(&orphan.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
+    assert!(
+        !svc.is_associated_with_readable_session(&row_of(&db, orphan_id).await, &allow)
+            .await
+            .unwrap_or_else(|e| panic!("判定出错: {e}")),
+        "孤儿无归属会话 → false"
     );
 }

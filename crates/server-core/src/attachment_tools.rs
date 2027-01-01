@@ -244,8 +244,9 @@ fn ext_for_mime(mime: &str) -> &'static str {
     }
 }
 
-/// 默认文件名（`path` 省略/空白时）：附件对象 key 末段（上传时已 sanitize 且
-/// 小写）再经本工具消毒——消毒为空则回落 `attachment-{fileId}`；无扩展名时
+/// 默认文件名（`path` 省略/空白时）：附件展示名（item 316 G7 D-316-10：
+/// `display_name` 优先、保大小写且上传时已 sanitize；存量 NULL 行回落对象 key
+/// 末段小写）再经本工具消毒——消毒为空则回落 `attachment-{fileId}`；无扩展名时
 /// 按 mime 补默认后缀。
 fn default_file_name(original: &str, file_id: &Uuid, mime: &str) -> String {
     let base = sanitize_file_segment(original).unwrap_or_else(|| format!("attachment-{file_id}"));
@@ -664,8 +665,8 @@ mod tests {
         save_tool_declares_schema_and_guidance().await;
     }
 
-    /// 正链：本人附件 → 默认文件名（对象 key 末段 sanitize+小写）落 `.tool-results/{sid}/`，
-    /// 响应 path 相对/`/` 分隔/可读回字节一致；note 明示禁止面。
+    /// 正链：本人附件 → 默认文件名（展示名 `display_name` 优先、保大小写、sanitize）
+    /// 落 `.tool-results/{sid}/`，响应 path 相对/`/` 分隔/可读回字节一致；note 明示禁止面。
     async fn save_writes_bytes_and_returns_relative_path() {
         let fx = fixture().await;
         let png = png_bytes();
@@ -682,14 +683,14 @@ mod tests {
         let rel = out["path"].as_str().unwrap_or_default();
         assert_eq!(
             rel,
-            format!(".tool-results/{sid}/my_report.png"),
-            "默认路径应为 .tool-results/{{session}}/{{附件原名(K→小写消毒)}}: {out}"
+            format!(".tool-results/{sid}/My_Report.PNG"),
+            "默认路径应为 .tool-results/{{session}}/{{附件展示名(display_name 保大小写 sanitize)}}: {out}"
         );
         assert!(
             !rel.contains('\\') && !rel.starts_with('/') && !rel.contains(':'),
             "path 必须相对且 / 分隔: {rel}"
         );
-        assert_eq!(out["filename"], "my_report.png", "filename 为末段: {out}");
+        assert_eq!(out["filename"], "My_Report.PNG", "filename 为展示名: {out}");
         assert_eq!(out["mime"], "image/png", "mime 取自附件行: {out}");
         assert_eq!(
             out["size"].as_u64(),
@@ -832,17 +833,18 @@ mod tests {
     }
 
     /// O2/O6：上传文件名含 Windows 保留设备名形态 → 上传侧消毒（与工具侧单源）
-    /// 已前置 `_`，工具默认文件名保持原样（不双写 `__`——与显式 path 消毒结果
-    /// 同一形态；旧上传副本不处理设备名时这里会得到未前置的裸设备名）。
+    /// 已前置 `_`，工具默认文件名取展示名（`display_name` 保大小写）保持原样（不
+    /// 双写 `__`——与显式 path 消毒结果同一形态；旧上传副本不处理设备名时这里
+    /// 会得到未前置的裸设备名）。
     async fn save_default_name_keeps_device_name_neutralized_upload_key() {
         let fx = fixture().await;
         let tool = save_attachment_to_workspace_tool(fx.deps());
         let sid = fx.session.to_string();
         for (upload_name, content, expected) in [
-            ("CONIN$.txt", b"text-bytes".to_vec(), "_conin$.txt"),
+            ("CONIN$.txt", b"text-bytes".to_vec(), "_CONIN$.txt"),
             ("clock$.log", b"log-bytes".to_vec(), "_clock$.log"),
-            ("COM¹.png", png_bytes(), "_com¹.png"),
-            ("CONOUT$", png_bytes(), "_conout$.png"),
+            ("COM¹.png", png_bytes(), "_COM¹.png"),
+            ("CONOUT$", png_bytes(), "_CONOUT$.png"),
         ] {
             let ack = fx
                 .artifacts

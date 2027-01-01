@@ -115,10 +115,10 @@ async fn plugin_link_migration_preserves_existing_rows_and_unique_index() {
     )
     .await;
 
-    // down 四版 + 再 up 往返（尾部追加的 item229 projects.workspace、P2-C1
-    // workspace_checkpoints 与 DF-2 board_target_text 迁移一并回滚——本测试锚定
-    // plugin_id 列结构，回滚深度须覆盖到本迁移）
-    Migrator::down(db.conn(), Some(4))
+    // down 五版 + 再 up 往返（尾部追加的 item229 projects.workspace、P2-C1
+    // workspace_checkpoints、DF-2 board_target_text 与 item316 G7 attachment_library
+    // 迁移一并回滚——本测试锚定 plugin_id 列结构，回滚深度须覆盖到本迁移）
+    Migrator::down(db.conn(), Some(5))
         .await
         .unwrap_or_else(|e| panic!("down 失败: {e:?}"));
     assert!(!has_col(&db, "skills", "plugin_id").await);

@@ -17,6 +17,25 @@ pub mod adk_adapter;
 
 pub const MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
 
+// ---- 来源类型（origin，item 316 G7；迁移 m20270101_000001 `attachments.origin`） ----
+
+/// 存量行（迁移 DEFAULT）。
+pub const ORIGIN_UNKNOWN: i16 = 0;
+/// HTTP 上传（uploads 路由）。
+pub const ORIGIN_UPLOAD: i16 = 1;
+/// vision 编辑产物（`store_edited`）。
+pub const ORIGIN_VISION_ARTIFACT: i16 = 2;
+/// 工作区产物抄送（write/edit 产物桥 `capture_workspace_file`）。
+pub const ORIGIN_WORKSPACE_ARTIFACT: i16 = 3;
+/// 框架适配桥 save（`adk_adapter`）。
+pub const ORIGIN_FRAMEWORK_ARTIFACT: i16 = 4;
+
+/// 附件→会话关联反查的 event kind 扫描面单源（item 316 G2-b）：
+/// `session_ids_of_row` 与 S1/S2 候选扫描共用同一常量——判据单源，防枚举面与
+/// 放行面漂移。G2 起 = MESSAGE ∪ STEER（steer 附件与 run 附件同权）。
+pub const ANCHOR_SCAN_KINDS: [i16; 2] =
+    [transcript::EventKind::MESSAGE, transcript::EventKind::STEER];
+
 fn now_utc() -> sea_orm::prelude::DateTimeUtc {
     chrono::Utc::now()
 }
@@ -55,6 +74,17 @@ fn filename_of_object_key(object_key: &str) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or("file")
         .to_string()
+}
+
+/// 展示名单源（item 316 G7 D-316-10）：`display_name` 非空优先（上传时 sanitize
+/// 后保大小写），否则回落对象 key 末段（存量/未回填行）。读路径
+/// Content-Disposition 与 S1/S2 列表 DTO 共用本函数——展示名与下载名一致。
+pub fn display_name_of(m: &db_entities::attachments::Model) -> String {
+    m.display_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| filename_of_object_key(&m.object_key))
 }
 
 /// 会话可读判定回调（item 282 G6 协作者读）：入参 = 附件归属会话 id，返回该
@@ -153,8 +183,39 @@ impl ArtifactService {
     /// 上传落储：20MB 上限 → sniff → 对象写入 → attachments 行（sha256 digest 落库）。
     /// 超限以 `ObjectStore` 变体承载消息——4501 精确分段归 http-api::error_map 对上传
     /// 端点的局部改判（ARTIFACT_TOO_LARGE + HTTP 413，Task 11），域 crate 不做字符串分段。
+    ///
+    /// 薄包装（item 316 G7）：等价 `store_with_origin(ORIGIN_UPLOAD, None, …)`——
+    /// 既有测试/调用面零破坏；四个真实写点切 [`Self::store_with_origin`] 显式写
+    /// origin/team_id（B-3）。
     pub async fn store(
         &self,
+        tenant_id: Uuid,
+        owner_user_id: Uuid,
+        session_id: Option<Uuid>,
+        filename: &str,
+        data: Vec<u8>,
+    ) -> AppResult<wire::dto::UploadAck> {
+        self.store_with_origin(
+            ORIGIN_UPLOAD,
+            None,
+            tenant_id,
+            owner_user_id,
+            session_id,
+            filename,
+            data,
+        )
+        .await
+    }
+
+    /// 上传落储全参数形态（item 316 G7 B-2）：额外写 `origin`（[`ORIGIN_*`] 常量）、
+    /// `team_id`（资产归属团队；无会话语境的上传行由路由写 `ctx.team_id`）、
+    /// `display_name`（`sanitize_filename` 后原名，保大小写——展示名与下载名同源）。
+    /// 其余口径（20MB 上限/sniff/对象 key/digest/kind）与 [`Self::store`] 完全一致。
+    #[allow(clippy::too_many_arguments)] // 设计定稿签名（origin/team_id + 既有 store 参数面）
+    pub async fn store_with_origin(
+        &self,
+        origin: i16,
+        team_id: Option<Uuid>,
         tenant_id: Uuid,
         owner_user_id: Uuid,
         session_id: Option<Uuid>,
@@ -183,6 +244,9 @@ impl ArtifactService {
             object_key: Set(normalized_key),
             digest: Set(digest.to_vec()),
             created_at: Set(now_utc()),
+            origin: Set(origin),
+            display_name: Set(Some(Self::sanitize_filename(filename))),
+            team_id: Set(team_id),
         }
         .insert(self.db.conn())
         .await
@@ -258,19 +322,73 @@ impl ArtifactService {
             .await
             .map_err(db_err)?
             .ok_or(AppError::NotFound)?;
-        if m.owner_user_id != requester && !is_platform_admin {
-            let mut authorized = false;
-            for sid in self.session_ids_of_row(&m).await? {
-                if is_session_readable(sid).await? {
-                    authorized = true;
-                    break;
-                }
-            }
-            if !authorized {
-                return Err(AppError::Forbidden);
+        self.authorize_session_reader(requester, is_platform_admin, &m, is_session_readable)
+            .await?;
+        self.read_bytes_with_filename(&m).await
+    }
+
+    /// G6 协作者读授权判定单源（item 316 G7 B-2 抽取）：`read_with_filename_for_session_reader`
+    /// 与 S1/S2 列表逐行可读判定共用同一内部实现——
+    /// `属主 ∨ 平台管理员 ∨ ∃ sid ∈ session_ids_of_row(m): is_session_readable(sid)`。
+    /// 非属主非管理员且无任何可读归属会话 → `Forbidden`（DB 错误上抛）。
+    async fn authorize_session_reader(
+        &self,
+        requester: Uuid,
+        is_platform_admin: bool,
+        m: &db_entities::attachments::Model,
+        is_session_readable: &SessionReadCheck,
+    ) -> AppResult<()> {
+        if m.owner_user_id == requester || is_platform_admin {
+            return Ok(());
+        }
+        for sid in self.session_ids_of_row(m).await? {
+            if is_session_readable(sid).await? {
+                return Ok(());
             }
         }
-        self.read_bytes_with_filename(&m).await
+        Err(AppError::Forbidden)
+    }
+
+    /// 逐行可读判定公开入口（item 316 G7 B-2；S1 协作臂 Arm C 与 S2 候选过滤的
+    /// 唯一读权入口）：与 `read_with_filename_for_session_reader` 经
+    /// [`Self::authorize_session_reader`] 同源等价——`Forbidden` 归一为
+    /// `Ok(false)`，其余错误（DB/回调）继续上抛。调用方须先取得附件行
+    /// （`db_entities::attachments::Model`）。
+    pub async fn is_readable_by(
+        &self,
+        requester: Uuid,
+        is_platform_admin: bool,
+        m: &db_entities::attachments::Model,
+        is_session_readable: &SessionReadCheck,
+    ) -> AppResult<bool> {
+        match self
+            .authorize_session_reader(requester, is_platform_admin, m, is_session_readable)
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(AppError::Forbidden) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 协作臂关联判定（item 316 G7；S1 Arm C 的本人非 OwnArm 行用）：
+    /// `∃ sid ∈ session_ids_of_row(m)：is_session_readable(sid)`——与
+    /// [`Self::authorize_session_reader`] 的协作者分支同源，但**不含**「属主/平台
+    /// 管理员直通」短路。S1 可见性 = OwnArm ∪ CollabArm（addendum §1.1）：属主但
+    /// `tenant ∉ aliveMemberTenants`（离队/死租户）的行只有命中可读归属会话
+    /// （CollabArm）才列——死租户锚的 `session_ids_of_row` 只在附件租户内反查，
+    /// 无活租户 R 会话 → false（不列，与 addendum §1.6 方向二一致）。
+    pub async fn is_associated_with_readable_session(
+        &self,
+        m: &db_entities::attachments::Model,
+        is_session_readable: &SessionReadCheck,
+    ) -> AppResult<bool> {
+        for sid in self.session_ids_of_row(m).await? {
+            if is_session_readable(sid).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// 读字节 + digest 校验 + 展示名（`read` 家族共用的无授权门控内层——
@@ -281,11 +399,7 @@ impl ArtifactService {
     ) -> AppResult<(Vec<u8>, String, String)> {
         let bytes = self.storage.get(&m.object_key).await?; // ObjectStorage::get 返回 Bytes
         verify_digest(m, &bytes)?;
-        Ok((
-            bytes.to_vec(),
-            m.mime.clone(),
-            filename_of_object_key(&m.object_key),
-        ))
+        Ok((bytes.to_vec(), m.mime.clone(), display_name_of(m)))
     }
 
     /// 有界读取内层（B-3 评审 O1，调用方已过授权门控）：
@@ -313,7 +427,7 @@ impl ArtifactService {
         Ok(BoundedAttachment::Read {
             bytes,
             mime: m.mime.clone(),
-            filename: filename_of_object_key(&m.object_key),
+            filename: display_name_of(m),
         })
     }
 
@@ -324,19 +438,20 @@ impl ArtifactService {
     ///    均落运行会话；
     /// 2. NULL → HTTP 上传行（uploads 路由 `store(…, None, …)`：上传先于会话
     ///    语境、行落库后无回填）。按 session_events 的 **codec 行可信锚** 反查：
-    ///    USER MESSAGE 行 `meta.parts[]` 中 InlineData 的 `annotations.fileId`
-    ///    == 附件 id 的会话（agent executor 期B B2 注锚——后端在 run 装配 user
-    ///    turn 时写入，用户输入不可伪造）。**不**以 text 列的 `[附件 file {id}:
-    ///    mime]` 标记行作放行判据：标记行与用户正文共处 text 列，用户可自写同形
-    ///    文本伪造引用（若据以放行即成「伪造 id 换读权」的越权面）；text 仅作
-    ///    候选行预筛（含附件 UUID 的 USER MESSAGE 行），放行判据恒为 meta 锚
-    ///    精确命中（InlineData 形态 + fileId 全等）。
+    ///    USER 的 MESSAGE ∨ STEER 行（[`ANCHOR_SCAN_KINDS`] 单源——item 316 G2-b
+    ///    扩 STEER）`meta.parts[]` 中 InlineData 的 `annotations.fileId` == 附件
+    ///    id 的会话（agent executor 注锚——run 装配 user turn 与 steer 投递时写入，
+    ///    用户输入不可伪造）。**不**以 text 列的 `[附件 file {id}: mime]` 标记行作
+    ///    放行判据：标记行与用户正文共处 text 列，用户可自写同形文本伪造引用
+    ///    （若据以放行即成「伪造 id 换读权」的越权面）；text 仅作候选行预筛（含
+    ///    附件 UUID 的 USER 行），放行判据恒为 meta 锚精确命中（InlineData 形态 +
+    ///    fileId 全等）。
     ///
-    /// 已知边界（维持 403，安全方向不放大）：① 锚只覆盖 `image/*` 附件（executor
-    /// 注锚条件）——非图上传行无锚，协作者读仍属主/管理员；② 文本超
-    /// transcript::INLINE_LIMIT（64KB）外置行 text 清空入 content_ref，不在预筛
-    /// 命中内。同附件被多会话引用时返回全部归属会话（任一可读即放行——文件已被
-    /// 该会话上下文化）。
+    /// 已知边界（维持 403，安全方向不放大）：① 未来注册 TextExtractor 使附件走
+    /// `Part::Text`（无 annotations 载体）时该附件无锚，协作者读仍属主/管理员；
+    /// ② 文本超 transcript::INLINE_LIMIT（64KB）外置行 text 清空入 content_ref，
+    /// 不在预筛命中内（锚仍在 meta 但预筛不命中——既有边界）。同附件被多会话
+    /// 引用时返回全部归属会话（任一可读即放行——文件已被该会话上下文化）。
     async fn session_ids_of_row(
         &self,
         m: &db_entities::attachments::Model,
@@ -347,7 +462,7 @@ impl ArtifactService {
         let id_str = m.id.to_string();
         let rows = db_entities::session_events::Entity::find()
             .filter(db_entities::session_events::Column::TenantId.eq(m.tenant_id))
-            .filter(db_entities::session_events::Column::Kind.eq(transcript::EventKind::MESSAGE))
+            .filter(db_entities::session_events::Column::Kind.is_in(ANCHOR_SCAN_KINDS))
             .filter(db_entities::session_events::Column::Role.eq(transcript::EventRole::USER))
             .filter(db_entities::session_events::Column::Text.contains(&id_str))
             .all(self.db.read_conn())
@@ -578,8 +693,16 @@ impl ArtifactService {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "file".into());
-        self.store(tenant_id, owner_user_id, session_id, &filename, bytes)
-            .await
+        self.store_with_origin(
+            ORIGIN_WORKSPACE_ARTIFACT,
+            None,
+            tenant_id,
+            owner_user_id,
+            session_id,
+            &filename,
+            bytes,
+        )
+        .await
     }
 }
 

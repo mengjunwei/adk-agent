@@ -29,7 +29,8 @@ sqlx = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true
-db-entities.workspace = true
+# test-support：夹具 seed_org_new（迁移回填测试造 FK 父行 tenants/users/teams）
+db-entities = { workspace = true, features = ["test-support"] }
 chrono.workspace = true
 tokio.workspace = true
 config.workspace = true

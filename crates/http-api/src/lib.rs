@@ -179,6 +179,15 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
             "/api/files/{id}",
             get(routes::uploads::get_file).delete(routes::uploads::delete_file),
         )
+        // 附件/产物库只读面（item 316 G7）：S1 库页（本人臂 ∪ 绑定臂 ∪ 锚候选臂，
+        // 纯 REST 无 SSE 变体——PROTOCOL_VERSION 不动）与 S2 会话附件（load_session_ctx
+        // + require_read 门，绑定 ∪ 标记行候选 ∩ is_readable_by 单源）。下载仍走
+        // 既有 GET /api/files/{id}（G6 单源），本族不新增下载面。
+        .route("/api/attachments", get(routes::attachments::list_mine))
+        .route(
+            "/api/sessions/{id}/attachments",
+            get(routes::attachments::list_session_attachments),
+        )
         // 模型域（provider:manage 门控；api_key 信封加密入库，响应只回尾 5 位）
         .route(
             "/api/providers",

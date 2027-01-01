@@ -465,16 +465,38 @@ pub(crate) fn attachment_note_lines(atts: &[attachments::AttachmentInput]) -> St
 /// 历史投影、M-P1-5 恢复判据）**不剥离**——标记行是模型自助引用 fileId 的
 /// 唯一文本通道，恢复判据按持久化文本精确比对，剥离会让判据漂移。
 pub fn is_attachment_note_line(line: &str) -> bool {
-    let Some(inner) = line
+    attachment_note_id_of_line(line).is_some()
+}
+
+/// 标记行的严格解析内核（[`is_attachment_note_line`] 与 [`attachment_note_ids`]
+/// 单源）：整行恰为 `[附件 file {uuid}: {mime}]` 且 id 可解析为 UUID、mime 非空
+/// → `Some(id)`；其余一律 `None`。
+fn attachment_note_id_of_line(line: &str) -> Option<Uuid> {
+    let inner = line
         .strip_prefix("[附件 file ")
-        .and_then(|s| s.strip_suffix(']'))
-    else {
-        return false;
-    };
-    let Some((id, mime)) = inner.split_once(": ") else {
-        return false;
-    };
-    Uuid::parse_str(id.trim()).is_ok() && !mime.trim().is_empty()
+        .and_then(|s| s.strip_suffix(']'))?;
+    let (id, mime) = inner.split_once(": ")?;
+    if mime.trim().is_empty() {
+        return None;
+    }
+    Uuid::parse_str(id.trim()).ok()
+}
+
+/// 从文本中抽出全部附件标记行的附件 id（item 316 G7 B-9；S1 协作臂 Arm C 与 S2
+/// 会话附件候选扫描的解析器）：仅**整行恰为** `[附件 file {uuid}: {mime}]` 的行
+/// 参与（与 [`is_attachment_note_line`] 同一严格判定内核——单源），按出现顺序
+/// 去重返回。用户可自写同形文本 → 本函数只产**候选**，授权恒由 attachments 域
+/// `is_readable_by` 逐行判定，候选不构成任何读权。
+pub fn attachment_note_ids(text: &str) -> Vec<Uuid> {
+    let mut out: Vec<Uuid> = Vec::new();
+    for line in text.lines() {
+        if let Some(id) = attachment_note_id_of_line(line)
+            && !out.contains(&id)
+        {
+            out.push(id);
+        }
+    }
+    out
 }
 
 /// 剥离文本中的全部附件元数据标记行（整行精确匹配才剥）。剥离仅用于呈现面
@@ -509,6 +531,64 @@ pub(crate) fn expected_user_text_of(input: &RunInput) -> String {
         return msgs;
     }
     format!("{msgs}\n{notes}")
+}
+
+/// 对归一化产物里的全部 InlineData 注 attachments 锚（item 282 期B B2 图片锚 →
+/// item 316 G2 泛化；G2-a）：
+/// - `annotations` 对**所有** InlineData 注入 `{fileId, mime, size, digest}`
+///   （image 追加 `adkVision {digest, release}` 键——出站防线已放行状态锚，与期C1
+///   逐字节等价）；
+/// - `uri = adk-attachment://{id}` **仅 image**：非图设 uri 会被 adk-model 的
+///   OpenAI 两套 convert 用 `uri` 末段当 PDF 文件名（`attachment.rs::pdf_filename`
+///   / `responses_convert.rs`），改变出站文件名且 OpenAI 按文件名推断档型——红线，
+///   非图 `uri` 必须保持 None（单测锁定）。
+/// - `Part::Text` 无 annotations 载体（文本归一化路径不注锚——生产不进该路径）。
+///
+/// 锚由 executor 在 `load_attachments` 授权成功后写入 `meta.parts`（用户文本永远
+/// 进不了 meta）——G6 放行判据 `meta_anchors_attachment` 只认此形态。
+fn apply_attachment_anchor(parts: &mut [Part], a: &attachments::AttachmentInput) {
+    let is_image = a.mime_type.to_ascii_lowercase().starts_with("image/");
+    let digest_hex = sha256_hex(&a.bytes);
+    let anchor = if is_image {
+        // ImageRef 锚点（期C1 对齐镜像 ImageRef::to_part 形态）：顶层轻引用
+        //（前端 fileId 惰性加载，期B B2）+ adkVision {digest, release} 键
+        //（出站防线的已放行状态锚——guardrail 据此免重放行已 release 的图）。
+        // digest = 归一化产物的 sha256（归一化重编码后的字节即模型实际收到
+        // 的字节，防线按字节判定）。
+        serde_json::json!({
+            "fileId": a.id.to_string(),
+            "mime": a.mime_type,
+            "size": a.bytes.len(),
+            "digest": digest_hex,
+            "adkVision": {
+                "digest": format!("sha256:{digest_hex}"),
+                "release": serde_json::Value::Null,
+            },
+        })
+    } else {
+        // 非图（PDF/ZIP/octet-stream 等）：只注轻引用，无 adkVision 键
+        //（guardrail 只处理 image/*，非图锚不进防线）。
+        serde_json::json!({
+            "fileId": a.id.to_string(),
+            "mime": a.mime_type,
+            "size": a.bytes.len(),
+            "digest": digest_hex,
+        })
+    };
+    for part in parts {
+        if let Part::InlineData {
+            mime_type,
+            uri,
+            annotations,
+            ..
+        } = part
+        {
+            if mime_type.to_ascii_lowercase().starts_with("image/") {
+                *uri = Some(format!("adk-attachment://{}", a.id));
+            }
+            *annotations = Some(anchor.clone());
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -930,42 +1010,16 @@ impl NativeExecutor {
             })
             .collect();
         // parity：附件归一化与历史 service.rs 同一入口（legacy 面已退役，此处唯一）。
-        // 期B B2 正法注锚：图片附件的 InlineData part 带 uri 锚
-        //（adk-attachment://{fileId}）+ annotations 轻引用 {fileId,mime,size}——
+        // 期B B2 正法注锚 → item 316 G2 泛化：全部 InlineData part 注 attachments 锚
+        //（annotations{fileId,mime,size,digest}；image 追加 adkVision 并带
+        // adk-attachment://{fileId} uri——非图不设 uri，见 [`apply_attachment_anchor`]）。
         // codec 行 meta.parts 随行落库，前端回放按 fileId 走 /api/files/{id} 惰性
         // 加载（刷新后图片气泡不再丢，B6 消除）。锚面与镜像 ImageRef::to_part 的
-        // annotations 形态同构；uri/annotations 为 adk 内部元数据，三 provider
-        // convert 对 image InlineData 均不外发（镜像源码逐型核对），模型可见面零变化。
+        // annotations 形态同构；uri/annotations 为 adk 内部元数据，provider convert
+        // 对 image InlineData 均不外发（镜像源码逐型核对），模型可见面零变化。
         for a in &input.attachments {
             let mut norm = self.deps.attachments.normalize(a).await?;
-            if a.mime_type.to_ascii_lowercase().starts_with("image/") {
-                // ImageRef 锚点（期C1 对齐镜像 ImageRef::to_part 形态）：顶层轻引用
-                //（前端 fileId 惰性加载，期B B2）+ adkVision {digest, release} 键
-                //（出站防线的已放行状态锚——guardrail 据此免重放行已 release 的图）。
-                // digest = 归一化产物的 sha256（归一化重编码后的字节即模型实际收到
-                // 的字节，防线按字节判定）；uri 承载我们的 attachments 定位器（非
-                // 镜像 artifact://——MediaStore artifact 化为后续演进，登记 deviations）。
-                let digest_hex = sha256_hex(&a.bytes);
-                let anchor = serde_json::json!({
-                    "fileId": a.id.to_string(),
-                    "mime": a.mime_type,
-                    "size": a.bytes.len(),
-                    "digest": digest_hex,
-                    "adkVision": {
-                        "digest": format!("sha256:{digest_hex}"),
-                        "release": serde_json::Value::Null,
-                    },
-                });
-                for part in &mut norm {
-                    if let Part::InlineData {
-                        uri, annotations, ..
-                    } = part
-                    {
-                        *uri = Some(format!("adk-attachment://{}", a.id));
-                        *annotations = Some(anchor.clone());
-                    }
-                }
-            }
+            apply_attachment_anchor(&mut norm, a);
             parts.extend(norm);
             // 附件元数据行（模型可见 fileId 暴露面）：uri/annotations 是 adk 内部
             // 元数据、三 provider convert 不外发（上行注释），模型此前无从得知
@@ -2727,7 +2781,11 @@ impl SteerBridge {
         }
         for a in atts {
             match self.deps.attachments.normalize(a).await {
-                Ok(parts) => {
+                Ok(mut parts) => {
+                    // item 316 G2：steer 附件（图与非图）首次获得与 run 同款锚
+                    //（单源 [`apply_attachment_anchor`]）——同会话可读者经 G6
+                    // `session_ids_of_row`（ANCHOR_SCAN_KINDS 含 STEER）可读。
+                    apply_attachment_anchor(&mut parts, a);
                     content.parts.extend(parts);
                     // 附件元数据行（模型可见 fileId 暴露面——与 run 侧
                     // user_content_of 同一单源；steer 事件带 SteeringMarker，
@@ -3009,5 +3067,156 @@ mod attachment_note_consistency_tests {
             bytes: Vec::new(),
         };
         assert!(super::is_attachment_note_line(&attachment_note_line(&att)));
+    }
+}
+
+#[cfg(test)]
+mod g2_anchor_tests {
+    use super::{apply_attachment_anchor, attachment_note_ids};
+    use adk_core::Part;
+    use uuid::Uuid;
+
+    fn att(id: Uuid, mime: &str, bytes: Vec<u8>) -> attachments::AttachmentInput {
+        attachments::AttachmentInput {
+            id,
+            filename: String::new(),
+            mime_type: mime.to_string(),
+            bytes,
+        }
+    }
+
+    fn inline(mime: &str) -> Part {
+        Part::InlineData {
+            mime_type: mime.to_string(),
+            data: vec![1, 2, 3],
+            uri: None,
+            annotations: None,
+        }
+    }
+
+    /// 图片锚：uri=adk-attachment://{id} + annotations{fileId,mime,size,digest,adkVision}
+    /// ——与期B/期C1 既有形态逐键等价（不回归）。
+    #[test]
+    fn image_anchor_keeps_uri_and_adkvision() {
+        let id = Uuid::now_v7();
+        let a = att(id, "image/png", vec![1, 2, 3, 4]);
+        let mut parts = vec![inline("image/png")];
+        apply_attachment_anchor(&mut parts, &a);
+        match &parts[0] {
+            Part::InlineData {
+                uri, annotations, ..
+            } => {
+                assert_eq!(
+                    uri.as_deref(),
+                    Some(format!("adk-attachment://{id}").as_str()),
+                    "image 保留 uri 锚"
+                );
+                let ann = annotations.as_ref().unwrap_or_else(|| panic!("应注锚"));
+                assert_eq!(ann["fileId"], id.to_string());
+                assert_eq!(ann["mime"], "image/png");
+                assert_eq!(ann["size"], 4);
+                let digest = ann["digest"].as_str().unwrap_or_default();
+                assert_eq!(digest.len(), 64, "digest 为 sha256 hex");
+                let av = ann
+                    .get("adkVision")
+                    .unwrap_or_else(|| panic!("image 须带 adkVision 键：{ann}"));
+                assert_eq!(av["digest"], format!("sha256:{digest}"));
+                assert!(av["release"].is_null());
+            }
+            other => panic!("应为 InlineData：{other:?}"),
+        }
+    }
+
+    /// 非图锚（G2 红线）：annotations 齐全、无 adkVision 键、**uri == None**
+    /// （uri 会改变 OpenAI convert 的 PDF 文件名）。覆盖生产 sniff 全值域三种非图 mime。
+    #[test]
+    fn non_image_anchor_sets_annotations_without_uri_or_adkvision() {
+        for mime in [
+            "application/pdf",
+            "application/zip",
+            "application/octet-stream",
+        ] {
+            let id = Uuid::now_v7();
+            let a = att(id, mime, vec![9, 9, 9]);
+            let mut parts = vec![inline(mime)];
+            apply_attachment_anchor(&mut parts, &a);
+            match &parts[0] {
+                Part::InlineData {
+                    uri, annotations, ..
+                } => {
+                    assert!(
+                        uri.is_none(),
+                        "非图红线：不得设 uri（OpenAI PDF 文件名取 uri 末段）：{mime} -> {uri:?}"
+                    );
+                    let ann = annotations
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("应注锚：{mime}"));
+                    assert_eq!(ann["fileId"], id.to_string());
+                    assert_eq!(ann["mime"], mime);
+                    assert_eq!(ann["size"], 3);
+                    assert_eq!(ann["digest"].as_str().unwrap_or_default().len(), 64);
+                    assert!(
+                        ann.get("adkVision").is_none(),
+                        "非图不得带 adkVision 键（guardrail 仅 image/*）：{ann}"
+                    );
+                }
+                other => panic!("应为 InlineData：{other:?}"),
+            }
+        }
+    }
+
+    /// 混合 parts：只注 InlineData，Text part 原样不动；多个 InlineData 同注同锚。
+    #[test]
+    fn anchor_only_touches_inline_data_parts() {
+        let id = Uuid::now_v7();
+        let a = att(id, "application/pdf", vec![7]);
+        let mut parts = vec![
+            Part::Text {
+                text: "正文".into(),
+            },
+            inline("application/pdf"),
+            Part::Text {
+                text: "[附件 file x: application/pdf]".into(),
+            },
+            inline("application/pdf"),
+        ];
+        apply_attachment_anchor(&mut parts, &a);
+        assert!(matches!(&parts[0], Part::Text { text } if text == "正文"));
+        assert!(matches!(&parts[2], Part::Text { text } if text.starts_with("[附件 file")));
+        for idx in [1, 3] {
+            match &parts[idx] {
+                Part::InlineData {
+                    uri, annotations, ..
+                } => {
+                    assert!(uri.is_none());
+                    assert_eq!(
+                        annotations.as_ref().map(|a| &a["fileId"]),
+                        Some(&serde_json::json!(id.to_string()))
+                    );
+                }
+                other => panic!("parts[{idx}] 应为 InlineData：{other:?}"),
+            }
+        }
+    }
+
+    /// B-9 `attachment_note_ids`：严格整行解析（与 is_attachment_note_line 单源）、
+    /// 多行按序、重复去重；非 UUID/行内片段/缺 mime/无闭合一律不命中。
+    #[test]
+    fn attachment_note_ids_strict_parsing_and_dedup() {
+        let a = Uuid::now_v7();
+        let b = Uuid::now_v7();
+        let text = format!(
+            "看这张\n[附件 file {a}: image/png]\n一行里 [附件 file {b}: image/png] 不算\n[附件 file {b}: application/pdf]\n[附件 file {a}: image/png]\n[附件 file not-a-uuid: image/png]\n[附件 file {b}: ]\n[附件 file {b}: image/png"
+        );
+        assert_eq!(
+            attachment_note_ids(&text),
+            vec![a, b],
+            "仅整行合法标记命中，按出现序去重"
+        );
+        assert!(attachment_note_ids("无标记文本").is_empty());
+        // 与 is_attachment_note_line 单源一致性
+        let note = format!("[附件 file {a}: image/png]");
+        assert_eq!(attachment_note_ids(&note), vec![a]);
+        assert!(super::is_attachment_note_line(&note));
     }
 }

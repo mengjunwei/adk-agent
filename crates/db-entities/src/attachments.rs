@@ -22,6 +22,16 @@ pub struct Model {
     #[sea_orm(column_type = "Binary(32)")]
     pub digest: Vec<u8>,
     pub created_at: DateTimeUtc,
+    /// 来源类型（item 316 G7 迁移 m20270101_000001 加列）：0 存量未知 / 1 上传 /
+    /// 2 vision 编辑产物 / 3 工作区产物抄送 / 4 框架适配桥（常量单源在
+    /// `attachments::artifact::ORIGIN_*`）。
+    pub origin: i16,
+    /// 原始展示名（sanitize 后保大小写；存量行由迁移回填为对象 key 末段；NULL 仅
+    /// 可能出现在未回填/未迁移窗口，读路径回落 key 末段）。
+    #[sea_orm(column_type = "String(StringLen::N(255))", nullable)]
+    pub display_name: Option<String>,
+    /// 资产归属团队（上传行写 ctx.team_id；其余行 NULL，读取回落绑定会话 team_id）。
+    pub team_id: Option<Uuid>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

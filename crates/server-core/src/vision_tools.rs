@@ -561,7 +561,9 @@ async fn store_edited(
     let png_for_workspace = workspace_root.as_ref().map(|_| png.clone());
     let ack = deps
         .artifacts
-        .store(
+        .store_with_origin(
+            attachments::artifact::ORIGIN_VISION_ARTIFACT,
+            None,
             tenant,
             user,
             (session != Uuid::nil()).then_some(session),

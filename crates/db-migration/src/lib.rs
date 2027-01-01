@@ -24,6 +24,7 @@ mod m20261225_000001_plugin_archive_link;
 mod m20261229_000001_project_workspace;
 mod m20261231_000001_workspace_checkpoints;
 pub mod m20261231_000002_board_target_text;
+pub mod m20270101_000001_attachment_library;
 
 use sea_orm_migration::MigratorTrait;
 use util::{AppError, AppResult};
@@ -72,6 +73,9 @@ impl MigratorTrait for Migrator {
             // DF-2：board 订阅 target 列 uuid/BINARY(16) → VARCHAR(64)（存量库
             // ALTER；新装库由 board 迁移直建文本型，本迁移幂等同型）
             Box::new(m20261231_000002_board_target_text::Migration),
+            // item 316 G7 附件/产物库：attachments 补 origin/display_name/team_id
+            // + 两游标索引 + 存量 display_name/origin 回填
+            Box::new(m20270101_000001_attachment_library::Migration),
         ]
     }
 }

@@ -31,7 +31,8 @@ pub use admission::{
 };
 pub use executor::{
     NativeExecutor, NativeModelProvider, NativeModelSpec, ResolverModelProvider,
-    is_attachment_note_line, provider_config_digest, strip_attachment_note_lines,
+    attachment_note_ids, is_attachment_note_line, provider_config_digest,
+    strip_attachment_note_lines,
 };
 pub use fence::{
     user_turn_already_persisted, user_turn_persisted_for_invocation,
