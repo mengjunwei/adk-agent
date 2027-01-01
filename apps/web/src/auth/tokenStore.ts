@@ -11,6 +11,9 @@ interface StoredTokenPair {
 class TokenStore {
   private pair: StoredTokenPair = { access: null, refresh: null };
   private loaded = false;
+  // 会话凭据清空订阅（登出 / refresh 被拒清 token）：依赖当前用户凭据的模块级缓存
+  // （如附件 blob 缓存 useAttachmentBlob）据此清理，避免上一用户的字节 URL 留给下一用户。
+  private sessionClearedListeners = new Set<() => void>();
 
   private ensureLoaded(): void {
     if (this.loaded) return;
@@ -46,6 +49,14 @@ class TokenStore {
     }
   }
 
+  /** 订阅「会话凭据清空」（clear()）：返回取消订阅函数。 */
+  onSessionCleared(listener: () => void): () => void {
+    this.sessionClearedListeners.add(listener);
+    return () => {
+      this.sessionClearedListeners.delete(listener);
+    };
+  }
+
   clear(): void {
     this.pair = { access: null, refresh: null };
     this.loaded = true;
@@ -54,6 +65,7 @@ class TokenStore {
     } catch {
       // 忽略
     }
+    for (const listener of [...this.sessionClearedListeners]) listener();
   }
 }
 

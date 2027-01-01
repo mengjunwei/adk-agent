@@ -3,6 +3,7 @@
 // 无 fileId 回落 compact 卡。
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ArtifactCard } from '@/components/ArtifactCard';
 import { TurnArtifactsBar } from '@/components/TurnArtifactsBar';
 import type { ArtifactItem } from '@/state/chat';
 
@@ -99,6 +100,43 @@ describe('TurnArtifactsBar 轮次产物条', () => {
     );
   });
 
+  it('O4 溢出格可交互：点击 +N 展开全部图片；原生 button 键盘可达；计数/顺序不破（item 318）', async () => {
+    stubFetch();
+    const items = [
+      img('a', 'f-a'),
+      img('b', 'f-b'),
+      img('c', 'f-c'),
+      img('d', 'f-d'),
+      img('e', 'f-e'),
+      img('f', 'f-f'),
+    ];
+    render(<TurnArtifactsBar items={items} />);
+    await waitFor(() => {
+      expect(screen.getAllByTestId('turn-artifacts-thumb')).toHaveLength(4);
+    });
+    // 溢出格 = 原生 button（Tab 可聚焦、Enter/Space 触发），accessible name 沿用既有 aria-label
+    const overflow = screen.getByRole('button', { name: '另有 2 个产物' });
+    expect(overflow).toBe(screen.getByTestId('turn-artifacts-overflow'));
+    expect(overflow.tagName).toBe('BUTTON');
+    expect(overflow).toHaveAttribute('type', 'button');
+    expect(overflow).toBeEnabled();
+    expect(overflow).toHaveTextContent('+2');
+    expect(overflow).toHaveAttribute('title', '另有 2 张图片产物');
+    // 点击展开：被折叠的 2 张图片全部铺开（无信息丢失），溢出格消失，计数字段不变
+    fireEvent.click(overflow);
+    await waitFor(() => {
+      expect(screen.getAllByTestId('turn-artifacts-thumb')).toHaveLength(6);
+    });
+    expect(screen.queryByTestId('turn-artifacts-overflow')).toBeNull();
+    expect(screen.getByTestId('turn-artifacts-bar')).toHaveAttribute('data-count', '6');
+    expect(screen.getByTestId('turn-artifacts-label')).toHaveTextContent('本轮产物 · 6');
+    // 展开后的 6 张缩略图按原序完整呈现
+    const alts = screen
+      .getAllByTestId('turn-artifacts-thumb')
+      .map((b) => b.querySelector('img')?.getAttribute('alt'));
+    expect(alts).toEqual(['a.png', 'b.png', 'c.png', 'd.png', 'e.png', 'f.png']);
+  });
+
   it('点击缩略图开共享 ImageLightbox（点遮罩关闭 + 下载钮）', async () => {
     stubFetch();
     render(<TurnArtifactsBar items={[img('a', 'f-a'), md('b')]} />);
@@ -140,6 +178,38 @@ describe('TurnArtifactsBar 轮次产物条', () => {
     });
     expect(screen.queryByTestId('turn-artifacts-overflow')).toBeNull();
     expect(screen.getByTestId('turn-artifacts-bar')).toHaveAttribute('data-count', '4');
+  });
+
+  it('F1 同 fileId 双消费（行内全卡 + 产物条缩略图）只发一次 GET、共用同一 blob URL（item 318）', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      blob: () => Promise.resolve(new Blob(['png'], { type: 'image/png' })),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const shared = img('a', 'f-shared');
+    render(
+      <>
+        <ArtifactCard item={shared} />
+        <TurnArtifactsBar items={[shared, img('b', 'f-other')]} />
+      </>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('artifact-preview')).toBeInTheDocument();
+      expect(screen.getAllByTestId('turn-artifacts-thumb')).toHaveLength(2);
+    });
+    // f-shared 只请求一次（行内全卡与产物条缩略图共用 blob URL）；f-other 另一次
+    const urls = fetchMock.mock.calls.map((c) => c[0]);
+    expect(urls.filter((u) => u === '/api/files/f-shared')).toHaveLength(1);
+    expect(urls.filter((u) => u === '/api/files/f-other')).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    // 两处消费共用同一 blob URL
+    const previewSrc = screen.getByTestId('artifact-preview').getAttribute('src');
+    const thumbSrc = screen
+      .getAllByTestId('turn-artifacts-thumb')[0]
+      ?.querySelector('img')
+      ?.getAttribute('src');
+    expect(previewSrc).toBeTruthy();
+    expect(thumbSrc).toBe(previewSrc);
   });
 
   it('O5 轻量 a11y：根节点 role=group + aria-label「本轮产物 · N」，溢出格 aria-label「另有 N 个产物」', async () => {

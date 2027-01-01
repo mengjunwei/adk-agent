@@ -49,6 +49,12 @@ export function LoginPage() {
         json: { username, password },
         auth: false,
       });
+      // 切换账号：以新会话替换已有会话前先清空上一会话的凭据——tokenStore.clear()
+      // 会通知派生缓存（如 useAttachmentBlob 的 blob 缓存）整体 revoke，上一用户的
+      // 附件 URL 不会留给下一用户（item 318）。
+      if (tokenStore.accessToken !== null || tokenStore.refreshToken !== null) {
+        tokenStore.clear();
+      }
       tokenStore.save(data.accessToken, data.refreshToken);
       // 登录成功装载 me（菜单/路由权限判定数据源；MeProvider 挂载期 token 缺席由此处触发）
       await fetchMe(client);

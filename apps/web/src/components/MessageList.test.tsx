@@ -1127,6 +1127,108 @@ describe('MessageList 贴底跟随状态机（item 313）', () => {
       expect(el.scrollTop).toBe(jumped);
       expect(screen.getByTestId('scroll-to-bottom')).toBeInTheDocument();
     });
+
+    // ---- item 318：评审 Obs-a / Obs-b 补强（重贴分支 + 阈值中段判别）----
+    /** 4 个简单轮次（u/隐式头/最终正文/操作条 = 4 行/轮，共 16 行；offsetHeight 桩
+     *  每行 100 → 流总高 1600）。用户行固定落在行 0/4/8/12（start=0/400/800/1200）。 */
+    const fourTurns = (): UiItem[] => {
+      const out: UiItem[] = [];
+      for (let i = 1; i <= 4; i += 1) out.push(msg(`u${i}`, 'user'), msg(`a${i}`));
+      return out;
+    };
+
+    it('Obs-a 非贴底用户点轮次跳到贴底窗口内：立即重贴（钮即时隐没）并恢复后续跟随', () => {
+      const items = fourTurns();
+      const { container, rerender } = render(<MessageList items={items} />);
+      const el = container.querySelector('[data-testid="message-list"]') as HTMLElement;
+      // 前置：4 轮 16 行全量实测 100 → 总高 1600；u4 行 12（start=1200）
+      expect(sizerHeight(el)).toBe(1600);
+      expect((container.querySelector('#msg-6') as HTMLElement).getAttribute('data-index')).toBe(
+        '12',
+      );
+      mockGeometry(el, () => sizerHeight(el), 500); // maxOffset = 1600 - 500 = 1100
+      el.scrollTop = 1100; // 先贴底
+      fireEvent.scroll(el);
+      // 用户上翻离底：断开粘滞、出现滚动到底钮（pinnedRef=false）
+      el.scrollTop = 100;
+      fireEvent.scroll(el);
+      expect(screen.getByTestId('scroll-to-bottom')).toBeInTheDocument();
+      // 点轮次导航跳到末轮用户消息 u4：start=1200 被钳到 maxOffset=1100（gap=0，在贴底窗口内）
+      rerender(<MessageList items={items} turnJump={{ msgId: 'u4', seq: 1 }} />);
+      // 重贴分支 else if (!pinnedRef.current)：立即恢复贴底粘滞、钮即时隐没、落点=流末
+      expect(el.scrollTop).toBe(1100);
+      expect(screen.queryByTestId('scroll-to-bottom')).not.toBeInTheDocument();
+      // 落点写入触发的异步 scroll 事件（真浏览器口径）：gap=0 near，粘滞保持
+      fireEvent.scroll(el);
+      expect(screen.queryByTestId('scroll-to-bottom')).not.toBeInTheDocument();
+      // 后续追加仍跟随到新流末（pinnedRef 若停在 false 会停在 1100 不跟随）
+      rerender(
+        <MessageList
+          items={[...items, msg('u5', 'user'), msg('a5')]}
+          turnJump={{ msgId: 'u4', seq: 1 }}
+        />,
+      );
+      expect(el.scrollTop).toBe(sizerHeight(el) - 500);
+      expect(screen.queryByTestId('scroll-to-bottom')).not.toBeInTheDocument();
+    });
+
+    it('Obs-b 阈值中段：落点距底 gap≈40（<80）判贴底——不显钮、粘滞保持、后续仍跟随', () => {
+      const items = fourTurns();
+      const { container, rerender } = render(<MessageList items={items} />);
+      const el = container.querySelector('[data-testid="message-list"]') as HTMLElement;
+      expect(sizerHeight(el)).toBe(1600);
+      expect((container.querySelector('#msg-4') as HTMLElement).getAttribute('data-index')).toBe(
+        '8',
+      );
+      // 目标 u3 行 8（start=800）；clientHeight=760 → maxOffset=840 → 落点距底 gap=40
+      mockGeometry(el, () => sizerHeight(el), 760);
+      el.scrollTop = 840; // 贴底
+      fireEvent.scroll(el);
+      rerender(<MessageList items={items} turnJump={{ msgId: 'u3', seq: 1 }} />);
+      // gap=40 ≤ 80 → 仍在贴底窗口内：不显回底钮（落点写入的 scroll 事件到达前也不闪）
+      expect(el.scrollTop).toBe(800);
+      expect(screen.queryByTestId('scroll-to-bottom')).not.toBeInTheDocument();
+      fireEvent.scroll(el); // 落点写入的 scroll 事件：gap=40 near，不误断
+      expect(screen.queryByTestId('scroll-to-bottom')).not.toBeInTheDocument();
+      // 粘滞保持：后续追加仍跟随到新流末（若阈值改小到 <40 判离底则钮出现且不跟随）
+      rerender(
+        <MessageList
+          items={[...items, msg('u5', 'user'), msg('a5')]}
+          turnJump={{ msgId: 'u3', seq: 1 }}
+        />,
+      );
+      expect(el.scrollTop).toBe(sizerHeight(el) - 760);
+      expect(screen.queryByTestId('scroll-to-bottom')).not.toBeInTheDocument();
+    });
+
+    it('Obs-b 阈值中段：落点距底 gap≈100（>80）判离底——显钮、断开粘滞、后续不拉回', () => {
+      const items = fourTurns();
+      const { container, rerender } = render(<MessageList items={items} />);
+      const el = container.querySelector('[data-testid="message-list"]') as HTMLElement;
+      expect(sizerHeight(el)).toBe(1600);
+      expect((container.querySelector('#msg-4') as HTMLElement).getAttribute('data-index')).toBe(
+        '8',
+      );
+      // 目标 u3 行 8（start=800）；clientHeight=700 → maxOffset=900 → 落点距底 gap=100
+      mockGeometry(el, () => sizerHeight(el), 700);
+      el.scrollTop = 900; // 贴底
+      fireEvent.scroll(el);
+      rerender(<MessageList items={items} turnJump={{ msgId: 'u3', seq: 1 }} />);
+      // gap=100 > 80 → 确离底：显钮、落点 800
+      expect(el.scrollTop).toBe(800);
+      expect(screen.getByTestId('scroll-to-bottom')).toBeInTheDocument();
+      fireEvent.scroll(el); // 落点写入的 scroll 事件：不 near，维持断开
+      expect(screen.getByTestId('scroll-to-bottom')).toBeInTheDocument();
+      // 断开粘滞：后续追加不拉回（若阈值改大到 ≥100 判贴底则钮不出现且会被拉回）
+      rerender(
+        <MessageList
+          items={[...items, msg('u5', 'user'), msg('a5')]}
+          turnJump={{ msgId: 'u3', seq: 1 }}
+        />,
+      );
+      expect(el.scrollTop).toBe(800);
+      expect(screen.getByTestId('scroll-to-bottom')).toBeInTheDocument();
+    });
   });
 });
 

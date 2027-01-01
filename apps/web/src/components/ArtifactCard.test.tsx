@@ -1,8 +1,9 @@
 // ArtifactCard 渲染测试（审计 P2 + 后端联动批 4）：filename/mime/size 元信息、
 // mime 分流图标、下载钮（fileId + blob objectURL——jsdom fetch mock）与旧形态
 // 兜底（filename 缺席回落 objectKey 末段）。
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { tokenStore } from '@/auth/tokenStore';
 import { ArtifactCard } from '@/components/ArtifactCard';
 import type { ArtifactItem } from '@/state/chat';
 
@@ -14,6 +15,7 @@ const item: ArtifactItem = {
 };
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -197,5 +199,46 @@ describe('ArtifactCard 产物卡（批 4 完整形态）', () => {
     const compact = screen.getByTestId('artifact-compact');
     expect(compact.querySelector('svg circle')).not.toBeNull();
     expect(compact.querySelector('path[d="m10 12-2 2 2 2"]')).toBeNull();
+  });
+
+  it('F-1 原地清会话（refresh 被拒）：在挂全卡回落占位——预览/下载消失、DOM 不持 dead blob URL', async () => {
+    tokenStore.save('token-a', 'refresh-a');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        blob: () => Promise.resolve(new Blob(['png-bytes'], { type: 'image/png' })),
+      }),
+    );
+    const { container } = render(
+      <ArtifactCard
+        item={{
+          ...item,
+          id: 'a-f1',
+          filename: 'shot.png',
+          mime: 'image/png',
+          size: 9,
+          fileId: 'file-f1',
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('artifact-preview')).toBeInTheDocument();
+    });
+    const deadUrl = screen.getByTestId('artifact-preview').getAttribute('src') as string;
+    expect(deadUrl).toContain('blob:');
+    const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    // 原地清会话（不卸载组件、路由不重渲染）
+    act(() => {
+      tokenStore.clear();
+    });
+    // 缓存清空即 revoke；在挂全卡收敛为 failed：预览与下载钮消失，DOM 不再引用 dead URL
+    expect(revoke).toHaveBeenCalledWith(deadUrl);
+    expect(screen.queryByTestId('artifact-preview')).toBeNull();
+    expect(screen.queryByTestId('artifact-download')).toBeNull();
+    expect(container.querySelector(`img[src="${deadUrl}"]`)).toBeNull();
+    // 卡片本体以纯展示形态保留（文件名仍可读），不破版
+    expect(screen.getByTestId('artifact-card')).toBeInTheDocument();
+    expect(screen.getByText('shot.png')).toBeInTheDocument();
   });
 });
