@@ -3,6 +3,7 @@
 // 无 fileId 回落 compact 卡。
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ArtifactCard } from '@/components/ArtifactCard';
 import { TurnArtifactsBar } from '@/components/TurnArtifactsBar';
 import type { ArtifactItem } from '@/state/chat';
 
@@ -140,6 +141,38 @@ describe('TurnArtifactsBar 轮次产物条', () => {
     });
     expect(screen.queryByTestId('turn-artifacts-overflow')).toBeNull();
     expect(screen.getByTestId('turn-artifacts-bar')).toHaveAttribute('data-count', '4');
+  });
+
+  it('F1 同 fileId 双消费（行内全卡 + 产物条缩略图）只发一次 GET、共用同一 blob URL（item 318）', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      blob: () => Promise.resolve(new Blob(['png'], { type: 'image/png' })),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const shared = img('a', 'f-shared');
+    render(
+      <>
+        <ArtifactCard item={shared} />
+        <TurnArtifactsBar items={[shared, img('b', 'f-other')]} />
+      </>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('artifact-preview')).toBeInTheDocument();
+      expect(screen.getAllByTestId('turn-artifacts-thumb')).toHaveLength(2);
+    });
+    // f-shared 只请求一次（行内全卡与产物条缩略图共用 blob URL）；f-other 另一次
+    const urls = fetchMock.mock.calls.map((c) => c[0]);
+    expect(urls.filter((u) => u === '/api/files/f-shared')).toHaveLength(1);
+    expect(urls.filter((u) => u === '/api/files/f-other')).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    // 两处消费共用同一 blob URL
+    const previewSrc = screen.getByTestId('artifact-preview').getAttribute('src');
+    const thumbSrc = screen
+      .getAllByTestId('turn-artifacts-thumb')[0]
+      ?.querySelector('img')
+      ?.getAttribute('src');
+    expect(previewSrc).toBeTruthy();
+    expect(thumbSrc).toBe(previewSrc);
   });
 
   it('O5 轻量 a11y：根节点 role=group + aria-label「本轮产物 · N」，溢出格 aria-label「另有 N 个产物」', async () => {
