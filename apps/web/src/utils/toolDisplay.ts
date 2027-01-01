@@ -498,7 +498,13 @@ export function screenshotImageOf(response?: unknown): string | null {
   const o = parseToolArgs(response);
   const b64 = o?.['base64'];
   const mime = o?.['mimeType'];
-  if (typeof b64 === 'string' && b64.length > 100 && typeof mime === 'string' && mime.startsWith('image/')) {
+  // mime 大小写归一（与 ArtifactCard / TurnArtifactsBar 同口径，item 318 D3）
+  if (
+    typeof b64 === 'string' &&
+    b64.length > 100 &&
+    typeof mime === 'string' &&
+    (mime ?? '').toLowerCase().startsWith('image/')
+  ) {
     return `data:${mime};base64,${b64}`;
   }
   return null;

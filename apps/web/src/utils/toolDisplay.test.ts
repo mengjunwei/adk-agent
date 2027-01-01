@@ -475,6 +475,23 @@ describe('toolImageOf 带图工具结果派生（item 282 A-1 折叠豁免 / 仅
     expect(toolImageOf('screenshot', undefined)).toBeNull();
   });
 
+  it('mime 大小写归一（item 318 D3）：大写 IMAGE/* 的 screenshot / vision 同判为带图', () => {
+    // screenshot：mimeType 大写（此前 startsWith 未小写归一会误判 null）
+    expect(toolImageOf('screenshot', { mimeType: 'IMAGE/PNG', base64: B64 })).toEqual({
+      url: `data:IMAGE/PNG;base64,${B64}`,
+      mime: 'IMAGE/PNG',
+    });
+    expect(toolImageOf('browser_screenshot', { mimeType: 'Image/Jpeg', base64: B64 })).toMatchObject(
+      { mime: 'Image/Jpeg' },
+    );
+    // vision 产物句柄：mime 大写同样判为图片（保留原始 mime 串）
+    expect(
+      toolImageOf('vision_crop', { fileId: 'f-1', filename: 'crop.png', mime: 'IMAGE/PNG' }),
+    ).toEqual({ fileId: 'f-1', mime: 'IMAGE/PNG', filename: 'crop.png' });
+    // 非图大写仍不算图
+    expect(toolImageOf('vision_crop', { fileId: 'f-1', mime: 'APPLICATION/PDF' })).toBeNull();
+  });
+
   it('vision_crop/redact/annotate：{fileId, filename, mime} → fileId 句柄；非图/缺 fileId → null', () => {
     for (const name of ['vision_crop', 'vision_redact', 'vision_annotate']) {
       expect(
