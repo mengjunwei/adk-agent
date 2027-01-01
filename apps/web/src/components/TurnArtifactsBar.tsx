@@ -75,6 +75,8 @@ export function TurnArtifactsBar(props: { items: ArtifactItem[] }) {
   const overflow = images.length - shown.length;
   return (
     <div
+      role="group"
+      aria-label={`本轮产物 · ${items.length}`}
       className="flex flex-col gap-1.5 rounded-[var(--radius)] border border-[var(--border)]/70 bg-[var(--tool-inset-bg)] px-3 py-2"
       data-testid="turn-artifacts-bar"
       data-count={items.length}
@@ -90,6 +92,7 @@ export function TurnArtifactsBar(props: { items: ArtifactItem[] }) {
           <span
             className="flex h-14 w-14 shrink-0 items-center justify-center rounded-[var(--radius-sm)] border border-dashed border-[var(--border)] text-xs font-semibold text-[var(--muted)]"
             data-testid="turn-artifacts-overflow"
+            aria-label={`另有 ${overflow} 个产物`}
             title={`另有 ${overflow} 张图片产物`}
           >
             +{overflow}

@@ -25,7 +25,8 @@ function ArtifactIcon({ mime }: { mime?: string }) {
     strokeLinejoin: 'round' as const,
     'aria-hidden': true,
   };
-  if (m.startsWith('image/')) {
+  // 图片判定与 ArtifactCard isImage 同口径：mime 大小写归一（F3）
+  if (m.toLowerCase().startsWith('image/')) {
     // 图片：山与太阳框
     return (
       <svg {...common}>

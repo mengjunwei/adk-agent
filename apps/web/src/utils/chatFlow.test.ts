@@ -1392,4 +1392,117 @@ describe('deriveRenderItems 产物/带图工具行折叠豁免（item 282 A-4：
       }),
     ).toBe(false);
   });
+
+  it('F4-a 运行中且无最终正文（hasFinal=false）：产物条仍落位在 working 行之前', () => {
+    const out = deriveRenderItems([
+      head('th1', 'running'),
+      msg('u1', 'user', '边跑边产两份'),
+      imgArtifact('art-1'),
+      mdArtifact('art-2'),
+    ]);
+    // 无最终正文：产物行不进折叠块（运行中全量平铺），产物条仍挂在段尾 working 之前
+    expect(out.map((r) => r.key)).toEqual(['u1', 'art-1', 'art-2', 'th1:artifacts', 'th1-working']);
+    const bar = out.find((r) => r.kind === 'turnArtifacts');
+    expect(bar?.kind).toBe('turnArtifacts');
+    if (bar?.kind === 'turnArtifacts') {
+      expect(bar.items.map((it) => it.id)).toEqual(['art-1', 'art-2']);
+    }
+    expect(bar?.wrap).toMatchObject({ segKey: 'th1', role: 'final', gap: 'text', last: false });
+    expect(out.find((r) => r.key === 'th1-working')?.wrap).toMatchObject({
+      role: 'final',
+      gap: 'slot',
+      last: true,
+    });
+  });
+
+  it('F4-b 展开态：after 区产物条位于 after 行之后（聚合含 before/after 两区产物）', () => {
+    const out = deriveRenderItems(
+      [
+        head('th1'),
+        msg('u1', 'user', '改两份'),
+        imgArtifact('art-before'),
+        msg('a1', 'assistant', '最终正文'),
+        mdArtifact('art-after'),
+      ],
+      { expandedSegs: new Set(['th1']) },
+    );
+    expect(out.map((r) => r.key)).toEqual([
+      'u1',
+      'th1:open',
+      'a1',
+      'art-after',
+      'th1:artifacts',
+      'th1:actions',
+    ]);
+    // before 区产物在整体块内；after 区产物在最终正文之后、产物条之前
+    const block = out.find((r) => r.kind === 'turnBlock');
+    if (block?.kind === 'turnBlock') {
+      expect(block.rows.map((r) => r.key)).toEqual(['art-before']);
+    }
+    const afterRow = out.find((r) => r.key === 'art-after');
+    expect(afterRow?.wrap).toMatchObject({ role: 'history', segKey: 'th1' });
+    const bar = out.find((r) => r.kind === 'turnArtifacts');
+    expect(bar?.wrap).toMatchObject({ role: 'final', segKey: 'th1' });
+    if (bar?.kind === 'turnArtifacts') {
+      expect(bar.items.map((it) => it.id)).toEqual(['art-before', 'art-after']);
+    }
+    const keys = out.map((r) => r.key);
+    expect(keys.indexOf('th1:artifacts')).toBeGreaterThan(keys.indexOf('art-after'));
+    expect(keys.indexOf('th1:artifacts')).toBeLessThan(keys.indexOf('th1:actions'));
+  });
+
+  it('F4-c 无显式 turn_head 的隐式轮（子会话面板路径）：产物条挂在隐式头下', () => {
+    const out = deriveRenderItems([
+      msg('u1', 'user', '生成文件'),
+      mdArtifact('art-a'),
+      imgArtifact('art-b'),
+      msg('a1', 'assistant', '完成'),
+    ]);
+    expect(out.map((r) => r.key)).toEqual([
+      'u1',
+      'th-implicit-u1',
+      'art-a',
+      'art-b',
+      'a1',
+      'th-implicit-u1:artifacts',
+      'th-implicit-u1:actions',
+    ]);
+    const bar = out.find((r) => r.kind === 'turnArtifacts');
+    expect(bar?.wrap).toMatchObject({ segKey: 'th-implicit-u1', role: 'final' });
+    if (bar?.kind === 'turnArtifacts') {
+      expect(bar.items.map((it) => it.id)).toEqual(['art-a', 'art-b']);
+    }
+  });
+
+  it('F4-d 连续子代理通知轮归组（mergeNoticeBursts）：跨轮产物聚合为一条产物条', () => {
+    const out = deriveRenderItems([
+      msg('n1', 'user', '[sub-agent a (id-1) completed · run r1] 报告一'),
+      imgArtifact('art-a'),
+      msg('a1', 'assistant', '回复一'),
+      msg('n2', 'user', '[sub-agent b (id-2) completed · run r2] 报告二'),
+      mdArtifact('art-b'),
+      msg('a2', 'assistant', '回复二'),
+    ]);
+    // 两条通知轮并入同一归组轮：来源两条、产物条仅一条且聚合两轮产物
+    expect(out.map((r) => r.key)).toEqual([
+      'th-implicit-n1',
+      'art-a',
+      'art-b',
+      'a2',
+      'th-implicit-n1:artifacts',
+      'th-implicit-n1:actions',
+    ]);
+    const bars = out.filter((r) => r.kind === 'turnArtifacts');
+    expect(bars).toHaveLength(1);
+    if (bars[0]?.kind === 'turnArtifacts') {
+      expect(bars[0].key).toBe('th-implicit-n1:artifacts');
+      expect(bars[0].items.map((it) => it.id)).toEqual(['art-a', 'art-b']);
+    }
+    const mergedHead = out.find((r) => r.key === 'th-implicit-n1');
+    expect(
+      mergedHead?.kind === 'single' && mergedHead.item.kind === 'turn_head'
+        ? mergedHead.item.sources?.map((s) => s.name)
+        : null,
+    ).toEqual(['a', 'b']);
+  });
 });

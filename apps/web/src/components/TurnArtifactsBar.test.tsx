@@ -127,4 +127,43 @@ describe('TurnArtifactsBar 轮次产物条', () => {
     expect(screen.queryByTestId('turn-artifacts-thumb')).toBeNull();
     expect(screen.getByTestId('turn-artifacts-bar')).toHaveAttribute('data-count', '2');
   });
+
+  it('F4-e 边界：恰好 4 张图片 → 4 个缩略图、无溢出格', async () => {
+    stubFetch();
+    render(
+      <TurnArtifactsBar
+        items={[img('a', 'f-a'), img('b', 'f-b'), img('c', 'f-c'), img('d', 'f-d')]}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getAllByTestId('turn-artifacts-thumb')).toHaveLength(4);
+    });
+    expect(screen.queryByTestId('turn-artifacts-overflow')).toBeNull();
+    expect(screen.getByTestId('turn-artifacts-bar')).toHaveAttribute('data-count', '4');
+  });
+
+  it('O5 轻量 a11y：根节点 role=group + aria-label「本轮产物 · N」，溢出格 aria-label「另有 N 个产物」', async () => {
+    stubFetch();
+    render(
+      <TurnArtifactsBar
+        items={[
+          img('a', 'f-a'),
+          img('b', 'f-b'),
+          img('c', 'f-c'),
+          img('d', 'f-d'),
+          img('e', 'f-e'),
+          img('f', 'f-f'),
+        ]}
+      />,
+    );
+    // 根节点可经 role=group 的 accessible name 定位（含「本轮产物 · N」语义）
+    const bar = screen.getByRole('group', { name: '本轮产物 · 6' });
+    expect(bar).toBe(screen.getByTestId('turn-artifacts-bar'));
+    expect(bar).toHaveAttribute('aria-label', '本轮产物 · 6');
+    // 溢出格可读 aria（2 张被折叠进 +2）
+    expect(screen.getByTestId('turn-artifacts-overflow')).toHaveAttribute(
+      'aria-label',
+      '另有 2 个产物',
+    );
+  });
 });
