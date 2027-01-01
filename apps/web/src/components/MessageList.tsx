@@ -16,6 +16,7 @@ import { AgentRow } from '@/components/AgentRow';
 import { ReasoningRow } from '@/components/ReasoningRow';
 import { InteractionCard, type RememberRequest } from '@/components/InteractionCard';
 import { ArtifactCard } from '@/components/ArtifactCard';
+import { TurnArtifactsBar } from '@/components/TurnArtifactsBar';
 import { SubagentNamesContext, launchedSubagentIdOf } from '@/utils/subagentRows';
 import { parseSubagentNotice } from '@/utils/subagentNotice';
 import { useShowReasoning } from '@/prefs';
@@ -909,6 +910,8 @@ export function MessageList(props: {
                       <AssistantActions item={row.item} visible={hoverSeg === row.wrap?.segKey} />
                     ) : row.kind === 'working' ? (
                       <WorkingRow startedAt={row.startedAt} />
+                    ) : row.kind === 'turnArtifacts' ? (
+                      <TurnArtifactsBar items={row.items} />
                     ) : row.kind === 'turnBlock' ? (
                       <TurnBlock
                         head={row.head}

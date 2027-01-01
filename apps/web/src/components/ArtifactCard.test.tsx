@@ -133,4 +133,69 @@ describe('ArtifactCard 产物卡（批 4 完整形态）', () => {
     });
     expect(screen.queryByTestId('artifact-preview')).not.toBeInTheDocument();
   });
+
+  it('compact 变体（item 282 A-4 产物条复用）：图标+文件名+下载钮，无预览/元信息/全卡外框', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        blob: () => Promise.resolve(new Blob(['text'], { type: 'text/markdown' })),
+      }),
+    );
+    render(
+      <ArtifactCard
+        item={{
+          ...item,
+          id: 'a-c',
+          filename: 'notes.md',
+          mime: 'text/markdown',
+          size: 300,
+          fileId: 'file-c',
+        }}
+        compact
+      />,
+    );
+    const compact = screen.getByTestId('artifact-compact');
+    expect(compact).toHaveTextContent('notes.md');
+    expect(screen.queryByTestId('artifact-card')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('artifact-preview')).not.toBeInTheDocument();
+    expect(screen.queryByText(/产物已生成/)).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByTestId('artifact-compact-download')).toHaveAttribute(
+        'download',
+        'notes.md',
+      );
+    });
+  });
+
+  it('F3：大写 mime（IMAGE/PNG）图标判定与 isImage 同口径（小写归一）——图片图标 + 预览，不落代码图标', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        blob: () => Promise.resolve(new Blob(['png'], { type: 'image/png' })),
+      }),
+    );
+    const upper = {
+      ...item,
+      filename: 'UPPER.PNG',
+      mime: 'IMAGE/PNG',
+      size: 2048,
+      fileId: 'file-up',
+    };
+    const { unmount } = render(<ArtifactCard item={{ ...upper, id: 'a-up' }} />);
+    await waitFor(() => {
+      expect(screen.getByTestId('artifact-preview')).toBeInTheDocument();
+    });
+    const full = screen.getByTestId('artifact-card');
+    // 图片图标（山与太阳框）含 circle；代码图标特征 path（m10 12-2 2 2 2）不出现
+    expect(full.querySelector('svg circle')).not.toBeNull();
+    expect(full.querySelector('path[d="m10 12-2 2 2 2"]')).toBeNull();
+    unmount();
+    // compact 变体同口径
+    render(<ArtifactCard item={{ ...upper, id: 'a-up-c' }} compact />);
+    const compact = screen.getByTestId('artifact-compact');
+    expect(compact.querySelector('svg circle')).not.toBeNull();
+    expect(compact.querySelector('path[d="m10 12-2 2 2 2"]')).toBeNull();
+  });
 });

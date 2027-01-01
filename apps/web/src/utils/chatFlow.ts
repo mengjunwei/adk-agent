@@ -8,7 +8,7 @@
 // 分段/分组在虚拟化之前派生——派生后的数组直接喂 virtualizer（measureElement
 // 动态测高支持组展开变高）。回放与流式两路 UiItem 经同一函数——同形铁律的
 // 落地点（切段纯函数在 utils/turnSegments）。
-import type { ToolCallItem, TurnHeadItem, UiItem } from '@/state/chat';
+import type { ArtifactItem, ToolCallItem, TurnHeadItem, UiItem } from '@/state/chat';
 import { isBoardDigestOnly } from '@/utils/boardDigest';
 import { parseSubagentNotice } from '@/utils/subagentNotice';
 import { isNoiseTool, toolImageOf } from '@/utils/toolDisplay';
@@ -55,6 +55,17 @@ export type RenderItem =
   // 运行中轮次的流尾工作状态行「工作中 N 秒」（参照实现 loading slot 行）——
   // 运行中不出状态头（状态头仅完成后渲染），在途时长由本行承载
   | { kind: 'working'; key: string; startedAt?: number; wrap?: SegWrap }
+  // 轮次产物条（item 282 A-4；设计书 §2.4 line 135）：一个 turn 产出 ≥2 个产物
+  // 时，在该 turn 末尾（最终正文之后）聚合展示该 turn 的全部产物——轻量布局
+  // 索引（图片缩略图 grid + 非图 compact 卡），数据层沿用既有 ArtifactItem
+  //（实时 ArtifactCreated / 回放 ARTIFACT 行同形）。行内产物卡照旧恒显（P1）；
+  // 单产物 turn 不生成（避免与行内卡重复）
+  | {
+      kind: 'turnArtifacts';
+      key: string;
+      items: ArtifactItem[];
+      wrap?: SegWrap;
+    }
   // 轮次操作条行（参照 Ykn：轮次容器的末位子项，吃 section 的 gap-5）——
   // 最新助手正文完成后挂在段尾：复制钮 + 时刻，随轮次 hover 显形
   | {
@@ -183,16 +194,17 @@ function isUserInputRow(row: RenderItem): boolean {
 }
 
 /**
- * 图片媒体行判定（item 282 A-1 折叠豁免，D-282-1 仅图片类）：
- * 1. 图片产物卡（artifact 且 mime image/*）；
+ * 恒显行判定（item 282 A-4 = A-1 折叠豁免扩面；owner 拍板采纳设计书 line 105
+ * 「全部产物恒显」）：
+ * 1. **所有**产物卡行（artifact，任意 mime：markdown/pdf/文本/代码/图片…）；
  * 2. 带图工具行（screenshot / browser_screenshot 内联 data URL、vision_crop/
  *    redact/annotate 产物 fileId——判定单一出口 toolImageOf）。
- * 非图产物（md/pdf 胶囊）与非图工具行返回 false（仍随工作过程折叠）。导出供测。
+ * 非产物工具行（shell/read/head 等）返回 false（仍随工作过程折叠）。导出供测。
  */
-export function isMediaRow(row: RenderItem): boolean {
+export function isAlwaysVisibleRow(row: RenderItem): boolean {
   if (row.kind !== 'single') return false;
   const it = row.item;
-  if (it.kind === 'artifact') return (it.mime ?? '').toLowerCase().startsWith('image/');
+  if (it.kind === 'artifact') return true;
   if (it.kind === 'tool') return toolImageOf(it.tool, it.response) !== null;
   return false;
 }
@@ -240,21 +252,27 @@ function segmentRows(
     if (it && isAssistantText(it)) finalIdx = bodyRows.findIndex((r) => r.key === it.id);
   }
   const hasFinal = finalIdx >= 0;
+  // 本轮全部产物（任意 mime，行内序）——≥2 时轮次末尾挂产物条（见下）
+  const artifacts: ArtifactItem[] = [];
+  for (const r of bodyRows) {
+    if (r.kind === 'single' && r.item.kind === 'artifact') artifacts.push(r.item);
+  }
   const before = hasFinal ? bodyRows.slice(0, finalIdx) : bodyRows;
   const finalRows: RenderItem[] = hasFinal ? [bodyRows[finalIdx] as RenderItem] : [];
   const after = hasFinal ? bodyRows.slice(finalIdx + 1) : [];
   const expanded = !!opts?.expandedSegs?.has(seg.key);
   // 有最新正文且非运行中才是可折叠形态（参照 collapsible 条件）
   const foldable = hasFinal && !running;
-  // 收起态历史区只留错误行、用户输入行与图片媒体行（其余折进状态头）：用户输入
+  // 收起态历史区只留错误行、用户输入行与恒显行（其余折进状态头）：用户输入
   // 不是工作历史——不随块折叠（真机缺陷：挂起轮的用户消息折进历史后整行消失/
-  // 被收窄）；图片产物/带图工具行零操作可见（item 282 A-1——完成轮不展开「已
-  // 工作 N 秒」即见缩略图；非图产物与非图工具仍折叠）。同一谓词作用于 before/
-  // after 两区（实时 ArtifactCreated 晚到落在正文之后同样恒显）
+  // 被收窄）；全部产物卡与带图工具行零操作可见（item 282 A-4 → 任意 mime 产物
+  // 恒显；带图工具行 A-1 同谓词——完成轮不展开「已工作 N 秒」即见产物卡/缩略图；
+  // 非产物工具行仍折叠）。同一谓词作用于 before/after 两区（实时 ArtifactCreated
+  // 晚到落在正文之后同样恒显）
   const visible = (rows: RenderItem[]) =>
     !foldable || expanded
       ? rows
-      : rows.filter((r) => isErrorRow(r) || isUserInputRow(r) || isMediaRow(r));
+      : rows.filter((r) => isErrorRow(r) || isUserInputRow(r) || isAlwaysVisibleRow(r));
   const placed: { row: RenderItem; role: SegWrap['role'] }[] = [];
   const place = (rows: RenderItem[], role: SegWrap['role']) => {
     for (const row of rows) {
@@ -287,6 +305,15 @@ function segmentRows(
   place(tailBefore, 'history');
   place(finalRows, 'final');
   place(visible(after), 'history');
+  // 轮次产物条（item 282 A-4；设计书 line 135）：本轮产出 ≥2 个产物时在轮次
+  // 末尾（最终正文与正文后恒显行之后、操作条之前）挂一条聚合产物条；单产物
+  // 不挂（行内产物卡已恒显，避免重复）。产物来源 = 段内全部 artifact 行（任意
+  // mime、before/after 两区同收——实时 ArtifactCreated 晚到落 after 区也计入）。
+  if (artifacts.length >= 2)
+    placed.push({
+      row: { kind: 'turnArtifacts', key: `${seg.key}:artifacts`, items: artifacts },
+      role: 'final',
+    });
   // 运行中：流尾工作状态行（参照实现 loading slot——主栏与子面板同形态）
   if (running)
     placed.push({
@@ -317,12 +344,19 @@ function segmentRows(
   }
   // 运行中轮次的尾部摘要组（参照 m：taskRunning && tailRowId === lastRowId）——
   // 其收起态组头改显当前活动行的完整摘要并随活动项切换滚动（"轮播"推进感）；
-  // 工作状态行 / 操作条不是内容行，跳过取其前最后一行
+  // 工作状态行 / 操作条 / 产物条不是内容行，跳过取其前最后一行
   if (running) {
     for (let i = placed.length - 1; i >= 0; i--) {
       const p = placed[i];
       const row = p?.row;
-      if (!p || !row || row.kind === 'working' || row.kind === 'turnActions') continue;
+      if (
+        !p ||
+        !row ||
+        row.kind === 'working' ||
+        row.kind === 'turnActions' ||
+        row.kind === 'turnArtifacts'
+      )
+        continue;
       if (row.kind === 'toolGroup') p.row = { ...row, live: true };
       break;
     }

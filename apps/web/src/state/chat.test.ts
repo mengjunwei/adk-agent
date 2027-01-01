@@ -12,6 +12,7 @@ import {
   type ChatState,
 } from '@/state/chat';
 import type { EventDto, JsonValue, SseEvent, SubagentSnapshot } from '@/api/types';
+import { deriveRenderItems } from '@/utils/chatFlow';
 
 const empty: ChatState = {
   items: [],
@@ -3453,6 +3454,123 @@ describe('replayToItems codec inline_data 截图回放（item 282 C-1）', () =>
     const tool = items[0];
     if (tool?.kind === 'tool') {
       expect(tool.response).toEqual({ exitCode: 0, stdout: 'ok' });
+    }
+  });
+});
+
+// ---- item 282 A-4：turn 产物条 live / replay 两路径同源（数据层沿用 ArtifactItem/ARTIFACT 行） ----
+describe('turn 产物条 live 与 replay 同源（item 282 A-4）', () => {
+  const norm = (rows: ReturnType<typeof deriveRenderItems>) => {
+    const bar = rows.find((r) => r.kind === 'turnArtifacts');
+    if (bar?.kind !== 'turnArtifacts') return null;
+    return bar.items.map((it) => ({
+      filename: it.filename,
+      mime: it.mime,
+      size: it.size,
+      fileId: it.fileId,
+    }));
+  };
+
+  it('实时 ArtifactCreated ×2（run_finished 后）与回放 ARTIFACT 行 ×2 产出同一产物条', () => {
+    // 实时路径：artifact_created SSE 事件落 ArtifactItem（chat.tsx reducer）
+    let live = applySseEvent(empty, { type: 'run_started', runId: 'r-1' });
+    live = applySseEvent(live, {
+      type: 'artifact_created',
+      objectKey: 'uploads/t/u/a.png',
+      digest: 'd1',
+      filename: 'a.png',
+      mime: 'image/png',
+      size: 2048n,
+      fileId: 'f-a',
+    } as SseEvent);
+    live = applySseEvent(live, {
+      type: 'artifact_created',
+      objectKey: 'uploads/t/u/report.md',
+      digest: 'd2',
+      filename: 'report.md',
+      mime: 'text/markdown',
+      size: 300n,
+      fileId: 'f-b',
+    } as SseEvent);
+    live = applySseEvent(live, { type: 'text_delta', delta: '两份产物已生成' } as SseEvent);
+    live = applySseEvent(live, { type: 'run_finished', runId: 'r-1' });
+    const liveRows = deriveRenderItems(live.items);
+
+    // 回放路径：transcript ARTIFACT 行 meta（{path,digest,mime,size,fileId}）
+    const at = (s: number) => `2026-01-01T00:00:0${s}Z`;
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'run_started',
+        role: 3,
+        text: null,
+        meta: { runId: 'r' },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: at(0),
+      },
+      {
+        ordinal: 2n,
+        kind: 'artifact',
+        role: 3,
+        text: 'out/a.png',
+        meta: { fileId: 'f-a', digest: 'd1', mime: 'image/png', size: 2048, path: 'out/a.png' },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: at(1),
+      },
+      {
+        ordinal: 3n,
+        kind: 'artifact',
+        role: 3,
+        text: 'out/report.md',
+        meta: {
+          fileId: 'f-b',
+          digest: 'd2',
+          mime: 'text/markdown',
+          size: 300,
+          path: 'out/report.md',
+        },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: at(2),
+      },
+      {
+        ordinal: 4n,
+        kind: 'message',
+        role: 2,
+        text: '两份产物已生成',
+        meta: null,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: at(3),
+      },
+      {
+        ordinal: 5n,
+        kind: 'run_finished',
+        role: 3,
+        text: null,
+        meta: { runId: 'r' },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: at(4),
+      },
+    ];
+    const replayRows = deriveRenderItems(replayToItems(events));
+
+    const expected = [
+      { filename: 'a.png', mime: 'image/png', size: 2048, fileId: 'f-a' },
+      { filename: 'report.md', mime: 'text/markdown', size: 300, fileId: 'f-b' },
+    ];
+    expect(norm(liveRows)).toEqual(expected);
+    expect(norm(replayRows)).toEqual(expected);
+    // 两路径产物条都落在轮次末尾（操作条之前）
+    for (const rows of [liveRows, replayRows]) {
+      const keys = rows.map((r) => r.key);
+      const barIdx = keys.findIndex((k) => k.endsWith(':artifacts'));
+      expect(barIdx).toBeGreaterThan(-1);
+      expect(rows[barIdx]?.wrap?.role).toBe('final');
+      if (keys[barIdx + 1]?.endsWith(':actions')) expect(barIdx + 1).toBe(keys.length - 1);
     }
   });
 });

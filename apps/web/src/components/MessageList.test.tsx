@@ -1405,7 +1405,7 @@ describe('MessageList 完成轮图片媒体行折叠豁免（item 282 A-1/A-2）
     expect(screen.getByText('已生成图片')).toBeInTheDocument();
   });
 
-  it('完成轮收起态：screenshot 工具行恒显（tool-card-shot 图直接可见），非图产物仍折叠', async () => {
+  it('完成轮收起态：screenshot 工具行恒显（tool-card-shot 图直接可见），非图产物也恒显（item 282 A-4）', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn().mockResolvedValue({
@@ -1436,9 +1436,140 @@ describe('MessageList 完成轮图片媒体行折叠豁免（item 282 A-1/A-2）
     expect(screen.queryByTestId('turn-block')).toBeNull();
     // 带图工具卡保留（shot 图不进展开体，常显）
     expect(screen.getByTestId('tool-card-shot')).toBeInTheDocument();
-    // 非图产物折进历史（收起态不渲染卡）
-    expect(screen.queryByTestId('artifact-card')).toBeNull();
+    // 非图产物卡也恒显（A-4：任意 mime 产物不随工作过程折叠）；单产物不挂产物条
+    expect(screen.getByTestId('artifact-card')).toBeInTheDocument();
+    expect(screen.queryByTestId('turn-artifacts-bar')).toBeNull();
     // 状态头仍可折叠（历史非空）
     expect(screen.getByRole('button', { name: '展开本轮工作过程' })).toBeInTheDocument();
+  });
+});
+
+// ---- item 282 A-4：turn 产物条（≥2 产物聚合索引；单产物不挂；live/replay 同源） ----
+describe('MessageList 轮次产物条（item 282 A-4）', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+  const stubFetch = () =>
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        blob: () => Promise.resolve(new Blob(['png'], { type: 'image/png' })),
+      }),
+    );
+  const userMsg: UiItem = { kind: 'message', id: 'u1', role: 'user', text: '生成两份产物' };
+  const finalMsg: UiItem = {
+    kind: 'message',
+    id: 'a1',
+    role: 'assistant',
+    text: '已生成两份产物',
+  };
+  const head: UiItem = { kind: 'turn_head', id: 'th1', state: 'done', durationMs: 12_000 };
+  const imgA: UiItem = {
+    kind: 'artifact',
+    id: 'art-img',
+    objectKey: '',
+    digest: 'd'.repeat(64),
+    filename: 'shot.png',
+    mime: 'image/png',
+    size: 2048,
+    fileId: 'f-img',
+  };
+  const mdA: UiItem = {
+    kind: 'artifact',
+    id: 'art-md',
+    objectKey: '',
+    digest: 'd'.repeat(64),
+    filename: 'report.md',
+    mime: 'text/markdown',
+    size: 300,
+    fileId: 'f-md',
+  };
+
+  it('≥2 产物完成轮收起态：行内产物卡恒显 + 产物条聚合（缩略图 + compact 卡）；单产物不挂条', async () => {
+    stubFetch();
+    const { unmount } = render(<MessageList items={[head, userMsg, imgA, mdA, finalMsg]} />);
+    // 收起态无整体块；行内两张产物卡照旧恒显（P1）
+    expect(screen.queryByTestId('turn-block')).toBeNull();
+    expect(screen.getAllByTestId('artifact-card')).toHaveLength(2);
+    // 产物条（聚合索引）
+    const bar = screen.getByTestId('turn-artifacts-bar');
+    expect(bar).toHaveAttribute('data-count', '2');
+    expect(screen.getByTestId('turn-artifacts-label')).toHaveTextContent('本轮产物 · 2');
+    await waitFor(() => {
+      expect(screen.getByTestId('turn-artifacts-thumb')).toBeInTheDocument();
+    });
+    // 非图产物 → compact 卡（图标+文件名+下载），图片 → 缩略图（不复用全卡）
+    expect(screen.getByTestId('artifact-compact')).toHaveTextContent('report.md');
+    expect(bar.querySelectorAll('[data-testid="artifact-card"]')).toHaveLength(0);
+    expect(bar.querySelectorAll('[data-testid="artifact-compact"]')).toHaveLength(1);
+    await waitFor(() => {
+      expect(screen.getByTestId('artifact-compact-download')).toHaveAttribute(
+        'download',
+        'report.md',
+      );
+    });
+    unmount();
+    // 单产物 turn 不挂条（行内卡已恒显，避免重复）
+    stubFetch();
+    render(<MessageList items={[head, userMsg, imgA, finalMsg]} />);
+    expect(screen.queryByTestId('turn-artifacts-bar')).toBeNull();
+    expect(screen.getByTestId('artifact-card')).toBeInTheDocument();
+  });
+
+  it('展开/收起无重复：行内产物卡各一张、产物条唯一且不进整体块', () => {
+    stubFetch();
+    render(<MessageList items={[head, userMsg, imgA, mdA, finalMsg]} />);
+    expect(screen.getAllByTestId('artifact-card')).toHaveLength(2);
+    expect(screen.getAllByTestId('turn-artifacts-bar')).toHaveLength(1);
+    // 展开：行内卡收进整体块（块外不重复）；产物条留在轮次末尾块外
+    fireEvent.click(screen.getByRole('button', { name: '展开本轮工作过程' }));
+    const block = screen.getByTestId('turn-block');
+    expect(block.querySelectorAll('[data-testid="artifact-card"]')).toHaveLength(2);
+    expect(screen.getAllByTestId('artifact-card')).toHaveLength(2);
+    expect(screen.getAllByTestId('turn-artifacts-bar')).toHaveLength(1);
+    expect(
+      screen.getByTestId('turn-artifacts-bar').closest('[data-testid="turn-block"]'),
+    ).toBeNull();
+    // 收起：回到恒显行内卡；产物条唯一
+    fireEvent.click(screen.getByRole('button', { name: '收起本轮工作过程' }));
+    expect(screen.queryByTestId('turn-block')).toBeNull();
+    expect(screen.getAllByTestId('artifact-card')).toHaveLength(2);
+    expect(screen.getAllByTestId('turn-artifacts-bar')).toHaveLength(1);
+  });
+
+  it('点击产物条缩略图开共享 ImageLightbox（ESC 关闭 + 下载钮）', async () => {
+    stubFetch();
+    render(<MessageList items={[head, userMsg, imgA, mdA, finalMsg]} />);
+    await waitFor(() => {
+      expect(screen.getByTestId('turn-artifacts-thumb')).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('turn-artifacts-lightbox')).toBeNull();
+    fireEvent.click(screen.getByTestId('turn-artifacts-thumb'));
+    const lightbox = screen.getByTestId('turn-artifacts-lightbox');
+    const big = lightbox.querySelector('img');
+    expect(big).toHaveAttribute('alt', 'shot.png');
+    expect(big?.className).toContain('max-h-[85vh]');
+    expect(big?.className).toContain('max-w-[85vw]');
+    expect(screen.getByTestId('lightbox-download')).toHaveAttribute('download', 'shot.png');
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('turn-artifacts-lightbox')).toBeNull();
+  });
+
+  it('产物条随轮次末尾落位（最终正文之后），运行中轮次也出条', async () => {
+    stubFetch();
+    const runningHead: UiItem = { kind: 'turn_head', id: 'th-run', state: 'running' };
+    render(
+      <MessageList
+        items={[runningHead, userMsg, imgA, mdA, finalMsg]}
+        running
+        runningSince={Date.now()}
+      />,
+    );
+    const bar = screen.getByTestId('turn-artifacts-bar');
+    const finalText = screen.getByText('已生成两份产物');
+    // 产物条在最终正文之后（DOM 顺序）
+    expect(finalText.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByTestId('turn-working')).toBeInTheDocument();
   });
 });
