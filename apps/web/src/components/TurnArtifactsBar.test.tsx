@@ -100,6 +100,43 @@ describe('TurnArtifactsBar 轮次产物条', () => {
     );
   });
 
+  it('O4 溢出格可交互：点击 +N 展开全部图片；原生 button 键盘可达；计数/顺序不破（item 318）', async () => {
+    stubFetch();
+    const items = [
+      img('a', 'f-a'),
+      img('b', 'f-b'),
+      img('c', 'f-c'),
+      img('d', 'f-d'),
+      img('e', 'f-e'),
+      img('f', 'f-f'),
+    ];
+    render(<TurnArtifactsBar items={items} />);
+    await waitFor(() => {
+      expect(screen.getAllByTestId('turn-artifacts-thumb')).toHaveLength(4);
+    });
+    // 溢出格 = 原生 button（Tab 可聚焦、Enter/Space 触发），accessible name 沿用既有 aria-label
+    const overflow = screen.getByRole('button', { name: '另有 2 个产物' });
+    expect(overflow).toBe(screen.getByTestId('turn-artifacts-overflow'));
+    expect(overflow.tagName).toBe('BUTTON');
+    expect(overflow).toHaveAttribute('type', 'button');
+    expect(overflow).toBeEnabled();
+    expect(overflow).toHaveTextContent('+2');
+    expect(overflow).toHaveAttribute('title', '另有 2 张图片产物');
+    // 点击展开：被折叠的 2 张图片全部铺开（无信息丢失），溢出格消失，计数字段不变
+    fireEvent.click(overflow);
+    await waitFor(() => {
+      expect(screen.getAllByTestId('turn-artifacts-thumb')).toHaveLength(6);
+    });
+    expect(screen.queryByTestId('turn-artifacts-overflow')).toBeNull();
+    expect(screen.getByTestId('turn-artifacts-bar')).toHaveAttribute('data-count', '6');
+    expect(screen.getByTestId('turn-artifacts-label')).toHaveTextContent('本轮产物 · 6');
+    // 展开后的 6 张缩略图按原序完整呈现
+    const alts = screen
+      .getAllByTestId('turn-artifacts-thumb')
+      .map((b) => b.querySelector('img')?.getAttribute('alt'));
+    expect(alts).toEqual(['a.png', 'b.png', 'c.png', 'd.png', 'e.png', 'f.png']);
+  });
+
   it('点击缩略图开共享 ImageLightbox（点遮罩关闭 + 下载钮）', async () => {
     stubFetch();
     render(<TurnArtifactsBar items={[img('a', 'f-a'), md('b')]} />);

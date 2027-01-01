@@ -10,7 +10,7 @@ import type { ArtifactItem } from '@/state/chat';
  * 轻量布局组件——数据层沿用既有 ArtifactItem（实时 ArtifactCreated / 回放
  * ARTIFACT 行同形），不新增 fetch / 数据层 / 端点：
  * - 图片产物 → 紧凑缩略图 grid（复用 useAttachmentBlob 取 blob objectURL；
- *   多于 4 张出 +N 溢出格；点击开共享 ImageLightbox 放大）；
+ *   多于 4 张出 +N 溢出格，点击展开全部图片；点击缩略图开共享 ImageLightbox 放大）；
  * - 非图产物（md/pdf/文本/代码…）→ ArtifactCard compact 变体（图标+文件名+
  *   下载钮）。
  * 单产物 turn 不渲染（行内产物卡已恒显，避免重复）；≥2 时条只是聚合索引，
@@ -66,12 +66,15 @@ function ArtifactThumb({ item }: { item: ArtifactItem }) {
 
 export function TurnArtifactsBar(props: { items: ArtifactItem[] }) {
   const { items } = props;
+  // 溢出格展开态（item 318 O4）：点击 +N 把被折叠的图片全部铺开（一次性展开，
+  // 不改变条的数据聚合语义；折叠回 4 张缩略图的形态随行重挂恢复）
+  const [showAll, setShowAll] = useState(false);
   if (items.length < 2) return null;
   // 有 fileId 的图片进缩略图 grid；其余（非图产物、无 fileId 的旧形态图片）走
   // compact 卡（无字节通道不假装有预览）
   const images = items.filter((it) => isImageArtifact(it) && it.fileId);
   const others = items.filter((it) => !(isImageArtifact(it) && it.fileId));
-  const shown = images.slice(0, MAX_IMAGE_THUMBS);
+  const shown = showAll ? images : images.slice(0, MAX_IMAGE_THUMBS);
   const overflow = images.length - shown.length;
   return (
     <div
@@ -89,14 +92,18 @@ export function TurnArtifactsBar(props: { items: ArtifactItem[] }) {
           <ArtifactThumb key={it.id} item={it} />
         ))}
         {overflow > 0 ? (
-          <span
-            className="flex h-14 w-14 shrink-0 items-center justify-center rounded-[var(--radius-sm)] border border-dashed border-[var(--border)] text-xs font-semibold text-[var(--muted)]"
+          // 可交互溢出格（item 318 O4）：原生 button 可点、可 Tab/Enter/Space 触发；
+          // 点击把全部图片展开进 grid（+N 计数与 aria/title 文案保持不变）
+          <button
+            type="button"
+            className="flex h-14 w-14 shrink-0 cursor-pointer items-center justify-center rounded-[var(--radius-sm)] border border-dashed border-[var(--border)] text-xs font-semibold text-[var(--muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:outline-none"
             data-testid="turn-artifacts-overflow"
             aria-label={`另有 ${overflow} 个产物`}
             title={`另有 ${overflow} 张图片产物`}
+            onClick={() => setShowAll(true)}
           >
             +{overflow}
-          </span>
+          </button>
         ) : null}
         {others.map((it) => (
           <ArtifactCard key={it.id} item={it} compact />
