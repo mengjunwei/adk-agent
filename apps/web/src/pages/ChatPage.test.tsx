@@ -28,6 +28,8 @@ function makeClient(
 ) {
   const sseHandlers: SseHandler[] = [];
   const calls: Array<{ path: string; json: unknown }> = [];
+  // 会话附件抽屉（F-4）数据面：默认空页（Drawer 测试按调用次数断言重拉）
+  const listSessionAttachments = vi.fn(async () => ({ items: [], nextCursor: null }));
   const client = {
     httpFetch: vi.fn(async (path: string, init?: { json?: unknown }) => {
       calls.push({ path, json: init?.json });
@@ -46,6 +48,7 @@ function makeClient(
     }),
     // 团队供应商清单（快切富菜单 desc 数据源——控件 zcode 化批）：默认空
     listProviders: vi.fn(async () => []),
+    listSessionAttachments,
     sseFetch: vi.fn((_path: string, opts: { json: unknown; onEvent: SseHandler }) => {
       calls.push({ path: '/api/sessions/s-1/run', json: opts.json });
       sseHandlers.push(opts.onEvent);
@@ -60,7 +63,12 @@ function makeClient(
       digest: 'd',
     })),
   } as unknown as ApiClient;
-  return { client, calls, emit: (e: SseEvent) => sseHandlers.forEach((h) => h(e)) };
+  return {
+    client,
+    calls,
+    emit: (e: SseEvent) => sseHandlers.forEach((h) => h(e)),
+    listSessionAttachments,
+  };
 }
 
 const EMPTY_EVENTS = JSON.stringify({
@@ -524,5 +532,47 @@ describe('ChatPage 拖拽文件入会话（Z2 对齐参照实现）', () => {
     expect(screen.getByTestId('drag-overlay')).toBeInTheDocument();
     fireEvent.blur(window);
     expect(screen.queryByTestId('drag-overlay')).not.toBeInTheDocument();
+  });
+});
+
+// item 316 G7 F-4：会话附件抽屉（header-right 按钮 + Drawer 420 + artifact_created/
+// run_finished 刷新）——入口/首拉/空态/刷新信号锁。
+describe('ChatPage 会话附件抽屉（F-4）', () => {
+  it('顶栏「附件」按钮打开 Drawer → 首拉 GET /api/sessions/{id}/attachments + 空态', async () => {
+    const { client, listSessionAttachments } = makeClient(EMPTY_EVENTS);
+    renderChat(client);
+    await waitFor(() => expect(screen.getByText('帮我修这个 bug')).toBeInTheDocument());
+    const btn = screen.getByTestId('chat-attachments-btn');
+    expect(btn).toHaveTextContent('附件');
+    await userEvent.click(btn);
+    expect(await screen.findByTestId('chat-attachments-drawer')).toBeInTheDocument();
+    expect(screen.getByText('会话附件')).toBeInTheDocument();
+    await waitFor(() => expect(listSessionAttachments).toHaveBeenCalledWith('s-1', { limit: 40 }));
+    expect(await screen.findByTestId('chat-attachments-empty')).toHaveTextContent(
+      '本会话还没有附件或产物',
+    );
+  });
+
+  it('抽屉开启期间 artifact_created / run_finished 到达 → 重拉第一页', async () => {
+    const { client, emit, listSessionAttachments } = makeClient(EMPTY_EVENTS);
+    renderChat(client);
+    const box = await screen.findByRole('textbox', { name: '消息输入框' });
+    await userEvent.type(box, '开始');
+    await userEvent.click(screen.getByRole('button', { name: '发送' }));
+    // 先建立 run SSE 通道（onEvent 注册），随后打开抽屉（首拉 1 次）
+    await userEvent.click(screen.getByTestId('chat-attachments-btn'));
+    await waitFor(() => expect(listSessionAttachments).toHaveBeenCalledTimes(1));
+    emit({
+      type: 'artifact_created',
+      objectKey: 'k/1.png',
+      digest: 'd',
+      filename: 'f.png',
+      mime: 'image/png',
+      size: 1,
+      fileId: 'fid-1',
+    } as unknown as SseEvent);
+    await waitFor(() => expect(listSessionAttachments).toHaveBeenCalledTimes(2));
+    emit({ type: 'run_finished', runId: 'r-1' } as SseEvent);
+    await waitFor(() => expect(listSessionAttachments).toHaveBeenCalledTimes(3));
   });
 });

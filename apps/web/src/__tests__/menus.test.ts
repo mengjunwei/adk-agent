@@ -35,8 +35,8 @@ function makeMe(overrides: {
 }
 
 describe('menus 注册表', () => {
-  it('管理入口全部声明权限码与作用域（Skill/MCP/插件三合一后 13 项）', () => {
-    expect(MENUS).toHaveLength(13);
+  it('管理入口全部声明权限码与作用域（Skill/MCP/插件三合一后 13 项 + 附件库 1 项 = 14）', () => {
+    expect(MENUS).toHaveLength(14);
     for (const node of MENUS) {
       // menu 码为常态；FE2 skill/MCP + 能力聚合入口可见性 = 列表可读资源码
       // （skill:read / mcp:read / skill:manage，规则页同 rules:manage 口径）
@@ -86,6 +86,40 @@ describe('visible_menus_follow_perm_codes', () => {
     const member = visibleMenus(makeMe({ tenantPerms: [], teamPerms: ['provider:read'] }), 't-1');
     // FE3 可见性设计：provider:read 持有者即见「模型供应商」入口（无专属 menu 码的资源页）
     expect(member.map((m) => m.key)).toEqual(['providers']);
+  });
+});
+
+describe('visible_menus_attachments（item 316 G7 F-1：附件库入口复用 menu:sessions）', () => {
+  it('「附件库」节点声明：label/路径/权限码/聚合标记', () => {
+    const node = MENUS.find((m) => m.key === 'attachments');
+    expect(node).toMatchObject({
+      key: 'attachments',
+      label: '附件库',
+      path: '/attachments',
+      perm: 'menu:sessions',
+      scope: 'team',
+      aggregate: true,
+    });
+  });
+
+  it('任一团队持 menu:sessions → 附件库可见且排在会话入口之后（平路径无占位）', () => {
+    const menus = visibleMenus(makeMe({ teamPerms: ['menu:sessions'] }), 't-1');
+    const keys = menus.map((m) => m.key);
+    expect(keys).toContain('attachments');
+    expect(keys.indexOf('attachments')).toBe(keys.indexOf('sessionsList') + 1);
+    expect(menus.find((m) => m.key === 'attachments')?.path).toBe('/attachments');
+  });
+
+  it('无 menu:sessions → 附件库不可见（fail-closed 负例）', () => {
+    const denied = visibleMenus(makeMe({ teamPerms: ['provider:read', 'session:create'] }), 't-1');
+    expect(denied.map((m) => m.key)).not.toContain('attachments');
+  });
+
+  it('平台管理员零码源 / 无团队上下文：附件库随会话入口同款可见', () => {
+    const admin = visibleMenus(makeMe({ isPlatformAdmin: true, withTenant: false, withTeam: false }), null);
+    expect(admin.map((m) => m.key)).toContain('attachments');
+    const noCtx = visibleMenus(makeMe({ teamPerms: ['menu:sessions'] }), null);
+    expect(noCtx.map((m) => m.key)).toContain('attachments');
   });
 });
 

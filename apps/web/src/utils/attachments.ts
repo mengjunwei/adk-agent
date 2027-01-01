@@ -1,6 +1,7 @@
 // 附件展示辅助（当轮实时链路 + 回放下载链）：大小格式化、图片形态判定、
-// Content-Disposition 下载名解析。
+// Content-Disposition 下载名解析、字节下载直出。
 // wire UploadAck.kind：1 图片 / 2 文档 / 3 文件（crates/wire/src/dto.rs 同源）。
+import { fetchFile } from '@/utils/useAttachmentBlob';
 
 /** 字节大小人性化展示（B/KB/MB，一位小数；<1KB 整数字节直出）。 */
 export function formatSize(bytes: number): string {
@@ -52,4 +53,27 @@ export function filenameFromDisposition(disposition: string | null | undefined):
  */
 export function downloadNameOf(disposition: string | null | undefined, fileId: string): string {
   return filenameFromDisposition(disposition) ?? `file-${fileId}`;
+}
+
+/**
+ * 附件字节下载（item 316 G7 F-3 自 MessageBubble ReplayFileAttachment 抽取）：
+ * 经 `/api/files/{id}`（Bearer）拉字节 → Blob → `a[download]` 触发保存。库页卡片、
+ * 会话抽屉、回放下载胶囊三处共用同一实现。下载名回退链：Content-Disposition
+ * `filename*` → `filename` → `file-{id}`（downloadNameOf）。
+ *
+ * 失败抛出（!ok / 网络异常），调用方落失败态/可重试。点击同帧 revoke 会与下载
+ * 起始抢跑（浏览器时序差异）——延迟释放 objectURL。不预取：只在用户点击时调用。
+ */
+export async function downloadAttachmentFile(fileId: string): Promise<void> {
+  const res = await fetchFile(fileId);
+  const blob = await res.blob();
+  const name = downloadNameOf(res.headers.get('content-disposition'), fileId);
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }

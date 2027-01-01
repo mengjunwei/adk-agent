@@ -92,10 +92,13 @@ function makeQueueClient() {
   );
 
   activeMockRunStatus = runStatus;
+  // 会话附件抽屉（评审 F-1 队列通道刷新用例）数据面：默认空页
+  const listSessionAttachments = vi.fn(async () => ({ items: [], nextCursor: null }));
   const client = {
     httpFetch,
     sseFetch,
     listProviders: vi.fn(async () => []),
+    listSessionAttachments,
   } as unknown as ApiClient;
 
   const postRuns = () => streams.filter((s) => s.path.endsWith('/run') && s.json !== undefined);
@@ -118,6 +121,7 @@ function makeQueueClient() {
     postRuns,
     postRunTexts,
     steerCalls,
+    listSessionAttachments,
   };
 }
 
@@ -617,5 +621,46 @@ describe('ChatPage 本地消息队列（steer 改真实 FIFO 排队语义）', (
     renderChatAt(m2.client, 's-p');
     await screen.findByTestId('steer-queue');
     await waitFor(() => expect(queueTexts()).toEqual(['持久化第二条']));
+  });
+});
+
+// item 324 评审 F-1：会话附件抽屉的刷新信号此前只挂主通道 onLifecycleEvent；
+// 队列通道（steerQueue sink.pushEvent → useRunStream.pushEvent 只走 handleRunEvent）
+// 漏触达。判别用例：队列跑出的 run 产 artifact_created / run_finished 同样重拉抽屉。
+describe('ChatPage 会话附件抽屉刷新（评审 F-1：队列 sink 通道）', () => {
+  it('队列 run 经 sink 通道 emit artifact_created / run_finished → 抽屉重拉（对照主通道用例）', async () => {
+    const m = makeQueueClient();
+    renderChatAt(m.client, 's-1');
+    await screen.findByTestId('composer');
+    await settle();
+
+    typeAndEnter('首轮');
+    await waitFor(() => expect(m.postRuns()).toHaveLength(1));
+    await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    typeAndEnter('排队A');
+    await emitStream(m.postRuns()[0]!, { type: 'run_finished', runId: 'r1' });
+    // 主通道终态后队列自动派发第二轮（队列通道流，不是 useRunStream.start）
+    await waitFor(() => expect(m.postRunTexts()).toEqual(['首轮', '排队A']));
+    const queueStream = m.postRuns()[1]!;
+    await emitStream(queueStream, { type: 'run_started', runId: 'r2' });
+
+    // 打开抽屉（挂载首拉 1 次）
+    fireEvent.click(screen.getByTestId('chat-attachments-btn'));
+    await waitFor(() => expect(m.listSessionAttachments).toHaveBeenCalledTimes(1));
+
+    // 队列流事件经 queueSink.pushEvent（不回调 onLifecycleEvent）→ 仍须递增刷新
+    await emitStream(queueStream, {
+      type: 'artifact_created',
+      objectKey: 'k/1.png',
+      digest: 'd',
+      filename: 'f.png',
+      mime: 'image/png',
+      size: 1,
+      fileId: 'fid-1',
+    } as unknown as SseEvent);
+    await waitFor(() => expect(m.listSessionAttachments).toHaveBeenCalledTimes(2));
+
+    await emitStream(queueStream, { type: 'run_finished', runId: 'r2' });
+    await waitFor(() => expect(m.listSessionAttachments).toHaveBeenCalledTimes(3));
   });
 });

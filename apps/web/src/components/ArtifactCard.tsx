@@ -11,8 +11,9 @@ import type { ArtifactItem } from '@/state/chat';
  * 缺席（旧事件形态）回落纯展示卡。参照 ArtifactCard 形态（图片预览点击放大）。
  */
 
-/** mime → 图标（文件语义分流：图片/代码/文本/PDF/zip/兜底附件盒）。 */
-function ArtifactIcon({ mime }: { mime?: string }) {
+/** mime → 图标（文件语义分流：图片/代码/文本/PDF/zip/兜底附件盒）。
+ * item 316 G7 F-3 起导出共享：附件库/会话抽屉的非图图标卡与产物卡同源。 */
+export function ArtifactIcon({ mime }: { mime?: string }) {
   const m = mime ?? '';
   const common = {
     width: 14,

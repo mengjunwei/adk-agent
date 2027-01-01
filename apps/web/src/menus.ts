@@ -35,6 +35,10 @@ export const MENUS: MenuNode[] = [
   // session:read——投影永不携带，判之恒隐即终验缺陷根因）；aggregate=入口不系于
   // 当前团队上下文（列表端点纯成员语义，码源未下发与平台管理员同 can() 放行口径）
   { key: 'sessionsList', label: '会话', path: '/sessions', perm: 'menu:sessions', scope: 'team', aggregate: true },
+  // 附件库（item 316 G7 F-1）：复用 menu:sessions 作菜单/路由门（D-316-4 零权限
+  // 目录改动）；数据面 = GLOBALVIEW 聚合读端点（本人属主 + 我可读会话协作臂），
+  // 入口不系当前团队上下文（aggregate 标记口径同会话入口）
+  { key: 'attachments', label: '附件库', path: '/attachments', perm: 'menu:sessions', scope: 'team', aggregate: true },
   // 平台域（isPlatformAdmin）
   { key: 'tenants', label: '租户管理', path: '/platform/tenants', perm: 'menu:tenants', scope: 'platform' },
   { key: 'accounts', label: '账号管理', path: '/platform/accounts', perm: 'menu:accounts', scope: 'platform' },

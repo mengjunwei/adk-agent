@@ -434,3 +434,46 @@ describe('ApiClient.logout（B2 退出登录携带 refreshToken）', () => {
     expect(tokenStore.refreshToken).toBe('refresh-1');
   });
 });
+
+// item 316 G7 F-3：附件库/会话附件两个列表方法（query snake_case 契约序列化）
+describe('ApiClient 附件列表（listAttachments / listSessionAttachments）', () => {
+  it('listAttachments：全参数按后端契约序列化（scope/kind/origin/session_id/q/before/limit）', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(envelope(0, { items: [], nextCursor: null }));
+    const client = new ApiClient({ baseURL: '', fetchImpl });
+    await client.listAttachments({
+      scope: 'shared',
+      kind: 1,
+      origin: 2,
+      session_id: 's-1',
+      q: '报告',
+      before: '2026-12-31T10:00:00Z|a-1',
+      limit: 40,
+    });
+    const url = String((fetchImpl.mock.calls[0] as unknown as [string])[0]);
+    expect(url).toBe(
+      `/api/attachments?scope=shared&kind=1&origin=2&session_id=s-1&q=${encodeURIComponent('报告')}&before=${encodeURIComponent('2026-12-31T10:00:00Z|a-1')}&limit=40`,
+    );
+  });
+
+  it('listAttachments：缺省空查询不带问号；origin=0（其他）保留', async () => {
+    const fetchImpl = vi.fn(() => Promise.resolve(envelope(0, { items: [], nextCursor: null })));
+    const client = new ApiClient({ baseURL: '', fetchImpl });
+    await client.listAttachments();
+    expect((fetchImpl.mock.calls[0] as unknown as [string])[0]).toBe('/api/attachments');
+    await client.listAttachments({ origin: 0, session_id: 'none' });
+    expect((fetchImpl.mock.calls[1] as unknown as [string])[0]).toBe(
+      '/api/attachments?origin=0&session_id=none',
+    );
+  });
+
+  it('listSessionAttachments：路径带会话 id + kind/before/limit（无 scope/session_id）', async () => {
+    const fetchImpl = vi.fn(() => Promise.resolve(envelope(0, { items: [], nextCursor: null })));
+    const client = new ApiClient({ baseURL: '', fetchImpl });
+    await client.listSessionAttachments('s-9', { kind: 3, before: 'cur-1', limit: 40 });
+    expect((fetchImpl.mock.calls[0] as unknown as [string])[0]).toBe(
+      '/api/sessions/s-9/attachments?kind=3&before=cur-1&limit=40',
+    );
+    await client.listSessionAttachments('s-9');
+    expect((fetchImpl.mock.calls[1] as unknown as [string])[0]).toBe('/api/sessions/s-9/attachments');
+  });
+});

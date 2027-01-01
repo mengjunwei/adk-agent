@@ -768,4 +768,31 @@ describe('MessageBubble 回放非图附件下载胶囊（item 272 G2）', () => 
     expect(anchors[0]?.download).toBe('report.pdf');
     expect(screen.getByTestId('replay-attachment-download')).not.toHaveAttribute('data-failed');
   });
+
+  // item 316 G7 F-5（G2 前端收口回归锁）：纯文件消息（正文为空 + 仅非图锚）——
+  // G2 注锚泛化后这类消息不再整行消失，以「文件 1」下载胶囊呈现；胶囊经抽取后的
+  // downloadAttachmentFile 仍直出字节（Content-Disposition 命名）。
+  it('F-5 纯文件消息（无正文）：渲染「文件 1」下载胶囊且点击可下载', async () => {
+    const anchors = captureAnchorClicks();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        headers: new Headers({
+          'content-disposition': `attachment; filename*=UTF-8''%E6%8A%A5%E5%91%8A.pdf`,
+        }),
+        blob: () => Promise.resolve(new Blob(['pdf'], { type: 'application/pdf' })),
+      }),
+    );
+    render(
+      <MessageBubble
+        item={{ kind: 'message', id: 'm-f5', role: 'user', text: '', attachments: [PDF_ATT] }}
+      />,
+    );
+    const capsule = screen.getByTestId('replay-attachment-download');
+    expect(capsule).toHaveTextContent('文件 1');
+    fireEvent.click(capsule);
+    await waitFor(() => expect(anchors).toHaveLength(1));
+    expect(anchors[0]?.download).toBe('报告.pdf');
+  });
 });

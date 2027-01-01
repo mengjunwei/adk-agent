@@ -5,6 +5,7 @@ import { RequirePerm } from '@/auth/RequirePerm';
 import { LoginPage } from '@/pages/LoginPage';
 import { HomePage } from '@/pages/HomePage';
 import { SessionsPage } from '@/pages/SessionsPage';
+import { AttachmentsPage } from '@/pages/AttachmentsPage';
 import { ChatPage } from '@/pages/ChatPage';
 import { AccountPage } from '@/pages/AccountPage';
 import { TenantsPage } from '@/pages/platform/TenantsPage';
@@ -52,6 +53,16 @@ export function AppRouter() {
           <Route path="/" element={<HomePage />} />
           <Route path="/sessions" element={<SessionsPage />} />
           <Route path="/sessions/:id" element={<ChatPage />} />
+          {/* 附件库（item 316 G7 F-1）：复用 menu:sessions 作路由门（D-316-4）；
+              聚合读面（本人 + 可读会话协作臂），无团队路径语境 */}
+          <Route
+            path="/attachments"
+            element={
+              <RequirePermRoute permAny={['menu:sessions']}>
+                <AttachmentsPage />
+              </RequirePermRoute>
+            }
+          />
           <Route path="/account" element={<AccountPage />} />
           {/* 组织与权限管理页（A1 Task 5.2）：入口可见性由菜单码（menus.ts 注册表 +
               RequirePermRoute 同一判定语义；路由级「码源已下发但无码」→ ForbiddenPage，
