@@ -11,11 +11,14 @@
 //! - **授权面**：`ArtifactService::read_in_session` 同款（D5 语义：属主 ∨ 平台
 //!   管理员 ∨ 会话可写∧附件属主==会话属主；单源实现见 attachments::artifact）。
 //!   工具上下文三元组 = (app_name=租户, user_id=run 属主, session_id=会话)：
-//!   run 属主统一取会话属主（http-api routes/run.rs ledger ④），故传
-//!   requester=user、is_platform_admin=false、session_owner_user_id=session 行
-//!   属主（DB 解析）、session_can_write=(会话属主==user)——与 vision 工具
-//!   `load_source_image` 同款授权面。他人附件/不存在/无权限一律映射**同一**错误
-//!   文案（不泄露存在性细节）。
+//!   会话行必须存在、属于当前租户、且属主 == user（评审 L3 防御纵深——显式闭合
+//!   未来「代操作协作者 ctx」经 requester==附件属主分支把自己附件写进他人会话
+//!   worktree 的旁路；当前全部 ToolContext 生产路径 run 属主恒取会话属主，
+//!   http-api routes/run.rs ledger ④，故行为零变化）。读取传 requester=user、
+//!   is_platform_admin=false、session_owner_user_id=session 行属主（DB 解析）、
+//!   session_can_write=(会话属主==user)——与 vision 工具 `load_source_image`
+//!   同款授权面。他人附件/不存在/无权限一律映射**同一**错误文案（不泄露存在性
+//!   细节）。
 //! - **落点**：`<worktree>/.tool-results/{session}/…`（B-1 同款 helper
 //!   [`crate::tool_workspace::write_tool_result_copy`]）——框架排除区（不进 git
 //!   回写/检查点）、跨 run 保留、位于会话 writable 授权根内故沙盒 shell 可读。
@@ -138,11 +141,14 @@ fn ids_of(ctx: &Arc<dyn ToolContext>) -> adk_core::Result<(Uuid, Uuid, Uuid)> {
 }
 
 /// 会话行解析（三元组自洽 + read_in_session 的 session_owner_user_id 来源）：
-/// 会话行必须存在且属于当前租户（跨租户会话上下文拒绝）。失败与附件授权无关，
-/// 错误文案不含附件信息。
+/// 会话行必须存在、属于当前租户、且**属主 == ctx.user**（L3 防御纵深：当前全部
+/// ToolContext 生产路径恒满足——run 属主统一取会话属主 ledger ④；显式校验闭合
+/// 未来「代操作协作者 ctx」把自己的附件写进他人会话 worktree 的旁路）。失败与
+/// 附件授权无关，错误文案不含附件信息。
 async fn session_owner_of(
     deps: &AttachmentToolDeps,
     tenant: Uuid,
+    user: Uuid,
     session: Uuid,
 ) -> adk_core::Result<Uuid> {
     let row = db_entities::sessions::Entity::find_by_id(session)
@@ -166,6 +172,12 @@ async fn session_owner_of(
             "当前会话上下文无效（会话不属于当前租户），无法保存附件到工作区".into(),
         ));
     }
+    if row.owner_user_id != user {
+        return Err(adk_tool_error(
+            "tool.attachment.invalid_context",
+            "当前会话上下文无效（工具用户身份不是会话属主），无法保存附件到工作区".into(),
+        ));
+    }
     Ok(row.owner_user_id)
 }
 
@@ -177,8 +189,8 @@ async fn read_attachment(
     session_owner: Uuid,
     file_id: Uuid,
 ) -> adk_core::Result<(Vec<u8>, String, String)> {
-    // run 属主=会话属主（ledger ④）：属主运行 → 会话写权成立；非属主（防御形态）
-    // → can_write=false，仅 requester==属主分支可读。
+    // run 属主=会话属主（ledger ④，session_owner_of 已显式校验相等）：属主运行
+    // → 会话写权成立。
     let session_can_write = session_owner == user;
     deps.artifacts
         .read_in_session_with_filename(user, false, file_id, session_owner, session_can_write)
@@ -279,9 +291,9 @@ async fn execute_save(
         ))
     })?;
 
-    // ② 上下文三元组 + 会话行（租户自洽/属主解析）
+    // ② 上下文三元组 + 会话行（租户/属主自洽——属主 == ctx.user 防御纵深）
     let (tenant, user, session) = ids_of(ctx)?;
-    let session_owner = session_owner_of(deps, tenant, session).await?;
+    let session_owner = session_owner_of(deps, tenant, user, session).await?;
     let session_key = ctx.session_id().to_string();
     let session_part = sanitize_session_part(&session_key);
 
@@ -758,6 +770,41 @@ mod tests {
             b"second-bytes".to_vec(),
             "同路径应覆盖为后一次附件字节"
         );
+
+        // L1 tool 层：Windows 保留设备名段（CONIN$/CLOCK$/COM¹）经消毒前缀 `_`
+        // 仍落本会话目录内（不生成设备名条目）
+        let out = run(
+            Arc::clone(&tool),
+            fx.ctx(fx.owner),
+            json!({ "fileId": a.id, "path": "conin$" }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("保留设备名 path 应消毒后落盘: {e}"));
+        assert_eq!(
+            out["path"],
+            format!(".tool-results/{sid}/_conin$"),
+            "CONIN$ 段应消毒为 _conin$: {out}"
+        );
+        assert!(
+            fx.root
+                .join(out["path"].as_str().unwrap_or_default())
+                .is_file(),
+            "消毒后应落常规文件: {out}"
+        );
+        for (raw, expected) in [("CLOCK$.log", "_CLOCK$.log"), ("COM¹.png", "_COM¹.png")] {
+            let out = run(
+                Arc::clone(&tool),
+                fx.ctx(fx.owner),
+                json!({ "fileId": a.id, "path": raw }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("保留设备名 path {raw} 应消毒后落盘: {e}"));
+            assert_eq!(
+                out["path"],
+                format!(".tool-results/{sid}/{expected}"),
+                "保留设备名段消毒: {raw} → {expected}: {out}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&fx.dir);
     }
 
@@ -1055,8 +1102,10 @@ mod tests {
         assert_eq!(default_file_name("con", &id, "image/png"), "_con.png");
     }
 
-    /// 三元组自洽：会话行不存在 / 不属于当前租户 → invalid_context 干净拒绝，
-    /// 零读取零写入（不泄露附件存在性）。
+    /// 三元组自洽：会话行不存在 / 不属于当前租户 / 属主≠ctx.user → invalid_context
+    /// 干净拒绝，零读取零写入（不泄露附件存在性）。③ 为 L3 判别腿：旧码在
+    /// ctx.user=他用户、附件属主=该用户时会放行并落盘到他人会话 worktree（真红
+    /// ——session_can_write=false 但 requester==附件属主分支命中）；补属主校验后拒。
     async fn save_rejects_invalid_session_context() {
         let fx = fixture().await;
         let ack = fx
@@ -1091,7 +1140,45 @@ mod tests {
             .err()
             .unwrap_or_else(|| panic!("跨租户会话上下文应拒绝"));
         assert_eq!(err.code, "tool.attachment.invalid_context", "{err}");
-        // ③ path 非字符串 → invalid_path（不读不写）
+        // ③ L3：会话属主不符（ctx.user = 另一用户，附件属主 = 该用户）→ 拒绝且
+        //    零落盘（旧码会经 requester==附件属主分支放行，写入 fx.session 的
+        //    worktree——本腿即判别面）
+        let other = seed_other_user(&fx.db).await;
+        let other_ack = fx
+            .artifacts
+            .store(
+                fx.tenant,
+                other,
+                None,
+                "other-ctx.txt",
+                b"other-bytes".to_vec(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("他人上传: {e}"));
+        let non_owner: StdArc<dyn ToolContext> = StdArc::new(TestToolCtx {
+            app: fx.tenant.to_string(),
+            user: other.to_string(),
+            session: fx.session.to_string(),
+        });
+        let err = run(
+            Arc::clone(&tool),
+            non_owner,
+            json!({ "fileId": other_ack.id }),
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("会话属主不符应拒绝（不得把他人附件写入会话 worktree）"));
+        assert_eq!(err.code, "tool.attachment.invalid_context", "{err}");
+        assert!(
+            err.message.contains("属主"),
+            "属主不符文案应与 invalid_context 同口径并指明原因: {err}"
+        );
+        assert!(
+            !fx.base_dir().exists(),
+            "属主不符拒绝不得落盘: {}",
+            fx.base_dir().display()
+        );
+        // ④ path 非字符串 → invalid_path（不读不写）
         let err = run(
             Arc::clone(&tool),
             fx.ctx(fx.owner),

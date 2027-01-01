@@ -73,10 +73,15 @@ pub(crate) fn sanitize_file_segment(raw: &str) -> Option<String> {
 }
 
 /// Windows 保留设备名判定（不分大小写；按 `.` 前 stem 匹配——`nul.txt` 在
-/// Windows 上同样映射到设备）。
+/// Windows 上同样映射到设备）。清单对齐微软 Naming Files 文档：`CON`/`PRN`/
+/// `AUX`/`NUL`/`COM1-9`/`LPT1-9` 之外含 `CONIN$`/`CONOUT$`/`CLOCK$` 与上标
+/// 数字形态 `COM¹`/`COM²`/`COM³`、`LPT¹`/`LPT²`/`LPT³`（U+00B9/B2/B3）。
 fn is_windows_reserved_stem(stem: &str) -> bool {
     let upper = stem.to_ascii_uppercase();
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) {
         return true;
     }
     let Some(rest) = upper
@@ -85,7 +90,10 @@ fn is_windows_reserved_stem(stem: &str) -> bool {
     else {
         return false;
     };
-    rest.len() == 1 && matches!(rest.as_bytes()[0], b'1'..=b'9')
+    matches!(
+        rest,
+        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "\u{00B9}" | "\u{00B2}" | "\u{00B3}"
+    )
 }
 
 /// B-3 `path` 入参规范化（`normalize_requested_path`）：仅接受
@@ -406,11 +414,40 @@ mod tests {
             sanitize_file_segment("lpt9.log").as_deref(),
             Some("_lpt9.log")
         );
+        // L1 补全：CONIN$/CONOUT$/CLOCK$ 与上标数字形态（微软 Naming Files 清单）
+        assert_eq!(sanitize_file_segment("conin$").as_deref(), Some("_conin$"));
+        assert_eq!(
+            sanitize_file_segment("conin$.txt").as_deref(),
+            Some("_conin$.txt")
+        );
+        assert_eq!(
+            sanitize_file_segment("CONOUT$").as_deref(),
+            Some("_CONOUT$")
+        );
+        assert_eq!(sanitize_file_segment("clock$").as_deref(), Some("_clock$"));
+        assert_eq!(
+            sanitize_file_segment("clock$.log").as_deref(),
+            Some("_clock$.log")
+        );
+        assert_eq!(sanitize_file_segment("COM¹").as_deref(), Some("_COM¹"));
+        assert_eq!(
+            sanitize_file_segment("com².txt").as_deref(),
+            Some("_com².txt")
+        );
+        assert_eq!(sanitize_file_segment("LPT³").as_deref(), Some("_LPT³"));
+        assert_eq!(
+            sanitize_file_segment("lpt¹.log").as_deref(),
+            Some("_lpt¹.log")
+        );
+        // 非保留对照（不误伤普通名字）
         assert_eq!(
             sanitize_file_segment("console.txt").as_deref(),
             Some("console.txt")
         );
         assert_eq!(sanitize_file_segment("com0").as_deref(), Some("com0"));
+        assert_eq!(sanitize_file_segment("com¹x").as_deref(), Some("com¹x"));
+        assert_eq!(sanitize_file_segment("clock").as_deref(), Some("clock"));
+        assert_eq!(sanitize_file_segment("conin").as_deref(), Some("conin"));
     }
 
     #[test]
