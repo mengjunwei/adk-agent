@@ -5,7 +5,7 @@
 use db_core::dialect::build_stmt;
 use db_migration::{Migrator, migrate};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, Value};
-use sea_orm_migration::MigratorTrait;
+use sea_orm_migration::{MigrationTrait, MigratorTrait};
 use uuid::Uuid;
 
 async fn column_names(db: &db_core::Database) -> Vec<String> {
@@ -353,4 +353,155 @@ fn migration_helpers_shape() {
     assert!(ob[0].contains("origin = 2"));
     assert!(ob[0].contains("image/png"));
     assert!(ob[0].contains("%/vision-%"));
+}
+
+// ---------------------------------------------------------------------------
+// QA G7 验收 Low-1：SQLite 事务化迁移（use_transaction == Some(true)）
+// ---------------------------------------------------------------------------
+
+/// Low-1 最小验证：本迁移声明 `use_transaction() == Some(true)`——SQLite 下
+/// `sea-orm-migration` 的 `should_use_transaction` 据此把 `up`/`down` 包进事务
+/// （框架缺省仅 Postgres 包事务，SQLite 不包 → 中途失败残留半途列且无迁移行）。
+#[test]
+fn use_transaction_forces_transaction_on_sqlite() {
+    let migration = db_migration::m20270101_000001_attachment_library::Migration;
+    assert_eq!(
+        migration.use_transaction(),
+        Some(true),
+        "Low-1：SQLite 半途状态窗关闭——本迁移必须强制包事务"
+    );
+}
+
+async fn exec_sql(db: &db_core::Database, sql: &str) {
+    db.conn()
+        .execute_unprepared(sql)
+        .await
+        .unwrap_or_else(|e| panic!("执行 SQL 失败（{sql}）: {e}"));
+}
+
+async fn applied_versions(db: &db_core::Database) -> Vec<String> {
+    db.conn()
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT version FROM seaql_migrations".to_string(),
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("读 seaql_migrations 失败: {e}"))
+        .into_iter()
+        .map(|r| r.try_get_by_index::<String>(0).unwrap_or_default())
+        .collect()
+}
+
+/// Low-1 核心回归：迁移中途失败（三列已加、第一索引已建后，第二索引因同名冲突
+/// 表失败）→ 事务整体回滚：不残留半途列、不残留首索引、不写迁移行；清障后重放
+/// 可自愈成功（up 重返 24 层且三列两索引就位）。
+#[tokio::test]
+async fn sqlite_midway_failure_rolls_back_partial_ddl() {
+    let db = db_core::Database::test_sqlite()
+        .await
+        .unwrap_or_else(|e| panic!("sqlite 夹具失败: {e}"));
+    // 先迁到上一版本（23 层），构造旧 schema 存量库
+    Migrator::up(db.conn(), Some(23))
+        .await
+        .unwrap_or_else(|e| panic!("迁到 23 层失败: {e}"));
+    // 同名冲突表：migration 第二索引 `CREATE INDEX IF NOT EXISTS
+    // idx_attachments_session_created` 将因「已存在同名表」失败（SQLite 表/索引
+    // 共享命名空间，IF NOT EXISTS 只豁免同名索引）——失败点位于三列 ALTER +
+    // display_name/origin 回填 + 第一索引之后，恰为半途位置。
+    exec_sql(
+        &db,
+        "CREATE TABLE idx_attachments_session_created (x INTEGER)",
+    )
+    .await;
+    let err = Migrator::up(db.conn(), None).await;
+    assert!(
+        err.is_err(),
+        "第二索引同名冲突表应使迁移失败（中途失败注入）: {err:?}"
+    );
+    // 事务回滚：三列未残留、首索引未残留、迁移行未写
+    let cols = column_names(&db).await;
+    for c in ["origin", "display_name", "team_id"] {
+        assert!(
+            !cols.contains(&c.to_string()),
+            "回滚后不得残留半途列 {c}（use_transaction 事务性未生效？）：{cols:?}"
+        );
+    }
+    let idx = index_names(&db).await;
+    assert!(
+        !idx.contains(&"idx_attachments_owner_created".to_string()),
+        "回滚后不得残留半途索引 idx_attachments_owner_created：{idx:?}"
+    );
+    let applied = applied_versions(&db).await;
+    assert_eq!(applied.len(), 23, "失败不写迁移行（仍 23 层）：{applied:?}");
+    assert!(
+        !applied
+            .iter()
+            .any(|v| v == "m20270101_000001_attachment_library"),
+        "m20270101_000001 不得出现在 seaql_migrations"
+    );
+
+    // 清障后重放：干净自愈（若首轮残留半途列，此处会 5002 重复列）
+    exec_sql(&db, "DROP TABLE idx_attachments_session_created").await;
+    Migrator::up(db.conn(), None)
+        .await
+        .unwrap_or_else(|e| panic!("清障后重放应自愈成功（无半途残留）: {e}"));
+    let cols = column_names(&db).await;
+    for c in ["origin", "display_name", "team_id"] {
+        assert!(cols.contains(&c.to_string()), "重放后应有 {c} 列：{cols:?}");
+    }
+    let idx = index_names(&db).await;
+    for i in [
+        "idx_attachments_owner_created",
+        "idx_attachments_session_created",
+    ] {
+        assert!(idx.contains(&i.to_string()), "重放后索引 {i} 在位：{idx:?}");
+    }
+    assert_eq!(applied_versions(&db).await.len(), 24, "重放后 24 层");
+}
+
+/// Low-1 补充：**旧版二进制**崩溃遗留的半途状态（三列已存在、无迁移行）重放——
+/// 显式失败（不静默、不 200 假成功），且因事务包裹不产生任何新副作用（其余两列/
+/// 索引不被补建、迁移行不写）；人工清障（删列）后重放可自愈。
+#[tokio::test]
+async fn sqlite_preexisting_partial_state_fails_loudly_without_new_residue() {
+    let db = db_core::Database::test_sqlite()
+        .await
+        .unwrap_or_else(|e| panic!("sqlite 夹具失败: {e}"));
+    Migrator::up(db.conn(), Some(23))
+        .await
+        .unwrap_or_else(|e| panic!("迁到 23 层失败: {e}"));
+    // 模拟旧版二进制（无事务）加列后崩溃遗留：仅 origin 列在、无迁移行
+    exec_sql(
+        &db,
+        "ALTER TABLE attachments ADD COLUMN origin SMALLINT NOT NULL DEFAULT 0",
+    )
+    .await;
+    let err = Migrator::up(db.conn(), None).await;
+    assert!(
+        err.is_err(),
+        "既有半途列重放应显式失败（SQLite 重复列），不得静默成功: {err:?}"
+    );
+    let applied = applied_versions(&db).await;
+    assert_eq!(applied.len(), 23, "失败不写迁移行（仍 23 层）");
+    let cols = column_names(&db).await;
+    assert!(cols.contains(&"origin".to_string()), "既有半途列原样保留");
+    for c in ["display_name", "team_id"] {
+        assert!(
+            !cols.contains(&c.to_string()),
+            "事务回滚：失败后不得新增 {c} 列：{cols:?}"
+        );
+    }
+    assert!(
+        !index_names(&db)
+            .await
+            .contains(&"idx_attachments_owner_created".to_string()),
+        "事务回滚：失败后不得残留索引"
+    );
+
+    // 人工清障（删遗留列）后重放 → 自愈到 24 层
+    exec_sql(&db, "ALTER TABLE attachments DROP COLUMN origin").await;
+    migrate(&db)
+        .await
+        .unwrap_or_else(|e| panic!("清障后重放应成功: {e}"));
+    assert_eq!(applied_versions(&db).await.len(), 24, "清障后 24 层");
 }

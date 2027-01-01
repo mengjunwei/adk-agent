@@ -31,6 +31,20 @@ pub struct Migration;
 
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
+    /// 强制包事务（QA G7 验收 Low-1）：`sea-orm-migration` 的默认口径是
+    /// `use_transaction() == None ⇒ 仅 Postgres 包事务、SQLite 不包`
+    /// （`migrator/exec.rs should_use_transaction`）。本迁移是多步 DDL+DML 组合
+    /// （三列 ALTER + Rust 分页回填 + origin 回填 + 两索引），SQLite 下若不包事务，
+    /// 中途失败/崩溃（加列后、写 `seaql_migrations` 行前）会残留半途列/索引而无迁移
+    /// 行，重放即 `ADD COLUMN` 重复列 → 5002 且无法自愈。SQLite 支持事务性 DDL：
+    /// 覆写为 `Some(true)` 后，`exec_up_with`/`exec_down_with` 以 `SchemaManager::new(
+    /// &transaction)` 执行本迁移（manager 连接即事务连接，DDL/回填/索引与迁移行
+    /// 写入同事务原子提交或回滚）——中途失败不留半途状态，重放可自愈。
+    /// PG 默认即事务，本覆写对 PG 语义不变。
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         // 逐列 ALTER（SQLite 每条 ALTER TABLE 仅支持一个 ADD COLUMN）。
         for def in column_defs() {
