@@ -45,3 +45,6 @@ uuid.workspace = true
 chrono.workspace = true
 db-migration = { workspace = true, features = ["sqlite", "test-support"] }
 db-core = { workspace = true, features = ["test-support"] }
+# 有界读取计数伪存储单测（O1：验证超限对象零整读）
+async-trait.workspace = true
+futures.workspace = true

@@ -17,7 +17,7 @@ image = ["dep:image"]
 # feature 透传）；sqlite 后端随 artifact 一并开启（原 artifact default=["sqlite"]）
 artifact = ["dep:db-core", "dep:db-entities", "dep:sea-orm", "dep:transcript",
     "dep:wire", "dep:adk-artifact", "dep:sha2", "dep:hex", "dep:chrono", "dep:tokio",
-    "dep:tracing", "sqlite"]
+    "dep:tracing", "dep:bytes", "sqlite"]
 sqlite = ["db-core/sqlite", "db-entities/sqlite"]
 postgres = ["db-core/postgres", "db-entities/postgres"]
 test-support = []
@@ -42,6 +42,8 @@ hex = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
+# 有界读取返回对象存储 Bytes（B-3 评审 O1：零 Vec 复制）
+bytes = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio.workspace = true

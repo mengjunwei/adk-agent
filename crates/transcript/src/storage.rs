@@ -21,6 +21,16 @@ pub struct ObjectStorage {
     inner: Arc<dyn ObjectStore>,
 }
 
+/// [`ObjectStorage::get_bounded`] 结果（B-3 评审 O1）：超限=HEAD 元信息预检即拒
+/// （零整读）；放行=整读 `Bytes`（零 `Vec` 复制）。
+#[derive(Debug)]
+pub enum BoundedObject {
+    /// 放行：对象字节（`bytes.len() <= max_bytes`）。
+    Bytes(Bytes),
+    /// 超限拒绝：对象字节数（来自 HEAD 元信息；或读后复核时来自实际字节数）。
+    TooLarge(u64),
+}
+
 impl ObjectStorage {
     /// 按 cfg.backend 装配后端。local：endpoint 为根目录（空则临时目录）；
     /// s3：endpoint+bucket（feature 门控，未编译报错——profile × 编译期校验的
@@ -84,6 +94,32 @@ impl ObjectStorage {
             .bytes()
             .await
             .map_err(|e| AppError::ObjectStore(format!("对象字节拉取失败 {key}：{e}")))
+    }
+
+    /// 有界读取（item 282 B-3 评审 O1）：先经对象存储 HEAD 元信息（`ObjectStoreExt::head`
+    /// 走 `get_opts(head=true)`，只取元数据不拉取对象内容）预检 `max_bytes` 上限——
+    /// 超限对象 `Ok(BoundedObject::TooLarge(size))` **不调用整读**（零字节拉取，峰值
+    /// 内存与对象大小解耦）；放行后才整读并返回 `Bytes`（零 `Vec` 复制）。读后再复核
+    /// 长度（防 HEAD 与 GET 之间对象被替换的竞态）：仍超限同样按 `TooLarge` 返回。
+    /// 对象缺失/存储失败按 `AppError::ObjectStore` 透出（与 [`Self::get`] 同口径）。
+    pub async fn get_bounded(&self, key: &str, max_bytes: usize) -> AppResult<BoundedObject> {
+        let key = normalize_key(key)?;
+        let meta = self
+            .inner
+            .head(&Path::from(key.as_str()))
+            .await
+            .map_err(|e| AppError::ObjectStore(format!("对象元信息读取失败 {key}：{e}")))?;
+        let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        if meta.size > limit {
+            return Ok(BoundedObject::TooLarge(meta.size));
+        }
+        let bytes = self.get(&key).await?;
+        if bytes.len() > max_bytes {
+            return Ok(BoundedObject::TooLarge(
+                u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            ));
+        }
+        Ok(BoundedObject::Bytes(bytes))
     }
 
     /// 删除对象。
@@ -188,6 +224,161 @@ pub fn event_key(session_id: uuid::Uuid, digest_hex: &str) -> String {
 /// 入站附件 key。
 pub fn attachment_key(tenant_id: uuid::Uuid, attachment_id: uuid::Uuid, ext: &str) -> String {
     format!("attachments/{tenant_id}/{attachment_id}.{ext}")
+}
+
+#[cfg(all(test, feature = "local"))]
+mod bounded_read_tests {
+    use super::*;
+    use futures::stream::BoxStream;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as OsResult,
+        local::LocalFileSystem,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// 计数包装（伪存储）：区分整读（`get_opts(head=false)`）与 HEAD 元信息
+    /// （`get_opts(head=true)`——`ObjectStoreExt::head` 的默认实现路径）。
+    #[derive(Debug)]
+    struct CountingStore {
+        inner: LocalFileSystem,
+        full_gets: AtomicUsize,
+        heads: AtomicUsize,
+    }
+
+    impl std::fmt::Display for CountingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "CountingStore({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for CountingStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> OsResult<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> OsResult<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(&self, location: &Path, options: GetOptions) -> OsResult<GetResult> {
+            if options.head {
+                self.heads.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.full_gets.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, OsResult<Path>>,
+        ) -> BoxStream<'static, OsResult<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OsResult<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OsResult<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> OsResult<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    fn counting_storage(tag: &str) -> (ObjectStorage, Arc<CountingStore>, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "adk-storage-bounded-{tag}-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("mkdir root: {e}"));
+        let fs = LocalFileSystem::new_with_prefix(&root)
+            .unwrap_or_else(|e| panic!("local 后端构造失败: {e}"))
+            .with_fsync(true);
+        let counting = Arc::new(CountingStore {
+            inner: fs,
+            full_gets: AtomicUsize::new(0),
+            heads: AtomicUsize::new(0),
+        });
+        let inner: Arc<dyn ObjectStore> = counting.clone();
+        (ObjectStorage { inner }, counting, root)
+    }
+
+    /// O1：超限对象经 HEAD 元信息预检即拒——**零整读**（伪存储计数器证明
+    /// `get_opts(head=false)` 未被调用）；恰好上限放行且整读一次；缺失对象 HEAD
+    /// 即失败不触整读。
+    #[tokio::test]
+    async fn get_bounded_rejects_oversized_by_head_without_full_read() {
+        let (storage, counting, root) = counting_storage("o1");
+        let limit = 4096usize;
+        storage
+            .put("events/s1/over.bin", &vec![1u8; limit + 1])
+            .await
+            .unwrap_or_else(|e| panic!("put over: {e}"));
+        assert_eq!(counting.full_gets.load(Ordering::SeqCst), 0);
+        assert_eq!(counting.heads.load(Ordering::SeqCst), 0);
+        match storage.get_bounded("events/s1/over.bin", limit).await {
+            Ok(BoundedObject::TooLarge(size)) => {
+                assert_eq!(size, (limit + 1) as u64, "超限尺寸应来自 HEAD 元信息")
+            }
+            other => panic!("超限对象应预检拒绝，实际 {other:?}"),
+        }
+        assert_eq!(
+            counting.full_gets.load(Ordering::SeqCst),
+            0,
+            "超限对象不得整读（get_opts(head=false) 零调用）"
+        );
+        assert_eq!(
+            counting.heads.load(Ordering::SeqCst),
+            1,
+            "超限拒绝应只做一次 HEAD 元信息读取"
+        );
+
+        // 边界：恰好上限放行（整读一次，返回 Bytes）
+        storage
+            .put("events/s1/exact.bin", &vec![2u8; limit])
+            .await
+            .unwrap_or_else(|e| panic!("put exact: {e}"));
+        match storage.get_bounded("events/s1/exact.bin", limit).await {
+            Ok(BoundedObject::Bytes(bytes)) => assert_eq!(bytes.len(), limit),
+            other => panic!("恰好上限应放行，实际 {other:?}"),
+        }
+        assert_eq!(
+            counting.full_gets.load(Ordering::SeqCst),
+            1,
+            "放行路径应整读一次"
+        );
+        assert_eq!(counting.heads.load(Ordering::SeqCst), 2, "放行前一次 HEAD");
+
+        // 缺失对象：HEAD 即失败，不触整读
+        assert!(
+            storage
+                .get_bounded("events/s1/missing.bin", limit)
+                .await
+                .is_err(),
+            "缺失对象应报存储错误"
+        );
+        assert_eq!(
+            counting.full_gets.load(Ordering::SeqCst),
+            1,
+            "缺失对象不得进入整读"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(all(test, feature = "s3"))]

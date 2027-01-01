@@ -6,7 +6,7 @@
 //! 夹具经 db_entities::fixtures 补插 FK 父行（attachments.owner_user_id 引用 users，
 //! sessions.team_id 引用 teams）。
 //! 风格约束：测试体内禁 unwrap()/expect()——错误一律 unwrap_or_else(|e| panic!("...: {e}")) 透出。
-use attachments::artifact::ArtifactService;
+use attachments::artifact::{ArtifactService, BoundedAttachment};
 use sea_orm::ActiveModelTrait;
 use uuid::Uuid;
 
@@ -667,6 +667,174 @@ async fn read_in_session_with_filename_shares_auth_and_returns_object_name() {
             .await
             .is_err(),
         "不存在附件应拒绝"
+    );
+}
+
+/// item 282 B-3 评审 O2/L1：上传侧消毒与工具侧单源——Windows 保留设备名
+/// （CONIN$/CONOUT$/CLOCK$ + 上标数字形态）在上传文件名消毒中同样前置 `_`，
+/// 不再原样落进对象 key 末段（旧上传副本缺失设备名处理）。
+#[test]
+fn sanitize_filename_neutralizes_windows_reserved_device_names() {
+    assert_eq!(ArtifactService::sanitize_filename("CON"), "_CON");
+    assert_eq!(
+        ArtifactService::sanitize_filename("conin$.txt"),
+        "_conin$.txt"
+    );
+    assert_eq!(ArtifactService::sanitize_filename("CONOUT$"), "_CONOUT$");
+    assert_eq!(
+        ArtifactService::sanitize_filename("CLOCK$.log"),
+        "_CLOCK$.log"
+    );
+    assert_eq!(ArtifactService::sanitize_filename("COM¹.png"), "_COM¹.png");
+    assert_eq!(ArtifactService::sanitize_filename("LPT³"), "_LPT³");
+    // 非保留对照（不误伤普通名字）与空名回落
+    assert_eq!(
+        ArtifactService::sanitize_filename("console.txt"),
+        "console.txt"
+    );
+    assert_eq!(ArtifactService::sanitize_filename("clock"), "clock");
+    assert_eq!(ArtifactService::sanitize_filename(""), "file");
+}
+
+/// O2/L1 上传路径回归：设备名文件名经 store → 对象 key 末段（normalize_key 小写）
+/// 为 `_` 前缀形态，读回展示名同形。
+#[tokio::test]
+async fn upload_key_neutralizes_device_name_segment() {
+    let (svc, tenant, owner) = setup().await;
+    let dto = svc
+        .store(
+            tenant,
+            owner,
+            None,
+            "CONIN$.txt",
+            b"device-name-bytes".to_vec(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("上传失败: {e}"));
+    let id = Uuid::parse_str(&dto.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
+    let key = ArtifactService::object_key(tenant, owner, id, "CONIN$.txt");
+    assert!(
+        key.ends_with("/_CONIN$.txt"),
+        "上传 key 末段应消毒为 _CONIN$.txt（单源设备名处理）: {key}"
+    );
+    let normalized =
+        transcript::storage::normalize_key(&key).unwrap_or_else(|e| panic!("key 归一: {e}"));
+    assert!(
+        normalized.ends_with("/_conin$.txt"),
+        "落库/物理 key 末段（小写化后）应保持 _ 前缀: {normalized}"
+    );
+    let (bytes, _mime, filename) = svc
+        .read_in_session_with_filename(owner, false, id, owner, true)
+        .await
+        .unwrap_or_else(|e| panic!("带名读失败: {e}"));
+    assert_eq!(bytes, b"device-name-bytes");
+    assert_eq!(
+        filename, "_conin$.txt",
+        "展示名 = 对象 key 末段（设备名已前置 _）"
+    );
+}
+
+/// item 282 B-3 评审 O1：有界读取变体——授权同源（属主/代操作/第三方/不存在），
+/// 超限在整读前按行 size / 对象 HEAD 元信息拒绝（`TooLarge`），放行返回字节。
+#[tokio::test]
+async fn read_in_session_with_filename_bounded_prechecks_and_keeps_auth() {
+    let (svc, tenant, owner, db, _team) = setup_full().await;
+    let collab = seed_second_user(&db, tenant).await;
+    let payload = b"01234567".to_vec();
+    let dto = svc
+        .store(tenant, owner, None, "bounded.bin", payload.clone())
+        .await
+        .unwrap_or_else(|e| panic!("上传失败: {e}"));
+    let id = Uuid::parse_str(&dto.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
+
+    // 行 size 预检：上限 7 < 8 字节 → TooLarge（零整读）
+    match svc
+        .read_in_session_with_filename_bounded(owner, false, id, owner, true, 7)
+        .await
+        .unwrap_or_else(|e| panic!("行 size 超限应返回 TooLarge 而非 Err: {e}"))
+    {
+        BoundedAttachment::TooLarge { size } => assert_eq!(size, 8),
+        other => panic!("超限应返回 TooLarge，实际 {other:?}"),
+    }
+    // 恰好上限 → Read（Bytes 直取，digest 校验通过）
+    match svc
+        .read_in_session_with_filename_bounded(owner, false, id, owner, true, 8)
+        .await
+        .unwrap_or_else(|e| panic!("恰好上限应放行: {e}"))
+    {
+        BoundedAttachment::Read {
+            bytes,
+            mime,
+            filename,
+        } => {
+            assert_eq!(&bytes[..], payload.as_slice());
+            assert_eq!(mime, "application/octet-stream");
+            assert_eq!(filename, "bounded.bin");
+        }
+        other => panic!("恰好上限应 Read，实际 {other:?}"),
+    }
+    // 授权同源：D5 协作者放行；第三方无写权 403；不存在 NotFound
+    assert!(
+        matches!(
+            svc.read_in_session_with_filename_bounded(collab, false, id, owner, true, 100)
+                .await,
+            Ok(BoundedAttachment::Read { .. })
+        ),
+        "D5 代操作协作者应放行"
+    );
+    assert!(
+        matches!(
+            svc.read_in_session_with_filename_bounded(collab, false, id, owner, false, 100)
+                .await,
+            Err(util::AppError::Forbidden)
+        ),
+        "无会话写权应 Forbidden"
+    );
+    assert!(
+        matches!(
+            svc.read_in_session_with_filename_bounded(
+                owner,
+                false,
+                Uuid::now_v7(),
+                owner,
+                true,
+                100
+            )
+            .await,
+            Err(util::AppError::NotFound)
+        ),
+        "不存在附件应 NotFound"
+    );
+
+    // HEAD 元信息二次预检（行 size 未超限但物理对象超限）：行 size=8、上限 50，
+    // 物理对象被替换为 100 字节 → HEAD 拒 TooLarge(100)（不是 digest read_failed）
+    let key = transcript::storage::normalize_key(&ArtifactService::object_key(
+        tenant,
+        owner,
+        id,
+        "bounded.bin",
+    ))
+    .unwrap_or_else(|e| panic!("key 归一失败: {e}"));
+    let disk_path = std::env::temp_dir().join("adk-objects").join(&key);
+    std::fs::write(&disk_path, vec![0u8; 100]).unwrap_or_else(|e| panic!("覆写对象失败: {e}"));
+    match svc
+        .read_in_session_with_filename_bounded(owner, false, id, owner, true, 50)
+        .await
+        .unwrap_or_else(|e| panic!("HEAD 超限应返回 TooLarge 而非 Err: {e}"))
+    {
+        BoundedAttachment::TooLarge { size } => {
+            assert_eq!(size, 100, "TooLarge 尺寸应来自 HEAD 元信息")
+        }
+        other => panic!("HEAD 超限应返回 TooLarge，实际 {other:?}"),
+    }
+    // 放行上限但内容与行 digest 不符 → 仍走 digest 校验（9102 口径）
+    assert!(
+        matches!(
+            svc.read_in_session_with_filename_bounded(owner, false, id, owner, true, 100)
+                .await,
+            Err(util::AppError::ObjectStore(_))
+        ),
+        "object 被替换后 digest 不一致须报错"
     );
 }
 

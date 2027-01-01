@@ -27,6 +27,9 @@
 //! - **体积上限**：[`SAVE_ATTACHMENT_MAX_BYTES`]（16 MiB；用户上传上限 20MB 见
 //!   `attachments::artifact::MAX_UPLOAD_BYTES`——16–20MB 区间的大附件拒绝且不落
 //!   半截文件（校验先于任何写入，写入走原子替换）；工具 description 明示上限）。
+//!   读前预检（评审 O1）：走 attachments 有界读取变体——先按附件行 size / 对象
+//!   存储 HEAD 元信息判长，超限在**整读前**拒绝（零整读、零落盘）；放行路径返回
+//!   对象存储 `Bytes`（零 `Vec` 复制，直接供落盘）。
 //! - **路径安全**：`path?` 仅允许 `.tool-results/{session}/` 内的相对文件名/
 //!   子路径——绝对路径/`..` 穿越/盘符冒号/控制字符拒绝，段内非法字符消毒；
 //!   符号链接/目录联接由 helper 逐段拒绝 + canonical 包含断言兜底。
@@ -38,7 +41,7 @@ use sea_orm::EntityTrait;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use attachments::artifact::ArtifactService;
+use attachments::artifact::{ArtifactService, BoundedAttachment};
 
 use crate::tool_workspace::{
     WriteCopyError, normalize_requested_path, sanitize_file_segment, sanitize_session_part,
@@ -183,17 +186,27 @@ async fn session_owner_of(
 
 /// 附件读取（授权面 = ArtifactService::read_in_session 同款）：NotFound/Forbidden
 /// 统一映射 [`attachment_unavailable`]；其余（存储/摘要/DB）映射 read_failed。
+/// 走**有界**读取变体（B-3 评审 O1）：超限对象在整读前按行 size / 对象 HEAD
+/// 元信息拒绝（[`BoundedAttachment::TooLarge`]，零整读），放行路径返回对象存储
+/// `Bytes`（零 `Vec` 复制）。
 async fn read_attachment(
     deps: &AttachmentToolDeps,
     user: Uuid,
     session_owner: Uuid,
     file_id: Uuid,
-) -> adk_core::Result<(Vec<u8>, String, String)> {
+) -> adk_core::Result<BoundedAttachment> {
     // run 属主=会话属主（ledger ④，session_owner_of 已显式校验相等）：属主运行
     // → 会话写权成立。
     let session_can_write = session_owner == user;
     deps.artifacts
-        .read_in_session_with_filename(user, false, file_id, session_owner, session_can_write)
+        .read_in_session_with_filename_bounded(
+            user,
+            false,
+            file_id,
+            session_owner,
+            session_can_write,
+            SAVE_ATTACHMENT_MAX_BYTES,
+        )
         .await
         .map_err(|e| match e {
             util::AppError::NotFound | util::AppError::Forbidden => attachment_unavailable(),
@@ -202,6 +215,19 @@ async fn read_attachment(
                 format!("读取附件字节失败：{other}"),
             ),
         })
+}
+
+/// 超限错误（16MB 上限口径文案；`size` 来自行 size / 对象 HEAD 元信息或读后复核）。
+fn too_large_error(size: u64) -> adk_core::AdkError {
+    adk_tool_error(
+        "tool.attachment.too_large",
+        format!(
+            "附件体积 {size} 字节超过本工具上限 {}MB（{} 字节），未写入工作区；\
+             请换用更小的文件或在原处处理",
+            SAVE_ATTACHMENT_MAX_BYTES / (1024 * 1024),
+            SAVE_ATTACHMENT_MAX_BYTES
+        ),
+    )
 }
 
 /// mime → 默认扩展名（仅当默认文件名无扩展名时补——便于 shell 工具按后缀识别）。
@@ -327,30 +353,26 @@ async fn execute_save(
             )
         })?;
 
-    // ⑤ 读附件（read_in_session 授权面 + digest 校验）
-    let (bytes, mime, original_name) = read_attachment(deps, user, session_owner, file_id).await?;
+    // ⑤ 读附件（read_in_session 授权面 + digest 校验）：有界读取——行 size / 对象
+    //    HEAD 元信息预检 16MiB 上限（O1：超限在**整读前**拒绝，零整读零落盘）；
+    //    放行路径返回对象存储 Bytes（零 Vec 复制，直接供落盘使用）。
+    let (bytes, mime, original_name) =
+        match read_attachment(deps, user, session_owner, file_id).await? {
+            BoundedAttachment::Read {
+                bytes,
+                mime,
+                filename,
+            } => (bytes, mime, filename),
+            BoundedAttachment::TooLarge { size } => return Err(too_large_error(size)),
+        };
 
-    // ⑥ 体积上限（先于任何写入——超限零落盘）
-    if bytes.len() > SAVE_ATTACHMENT_MAX_BYTES {
-        return Err(adk_tool_error(
-            "tool.attachment.too_large",
-            format!(
-                "附件体积 {} 字节超过本工具上限 {}MB（{} 字节），未写入工作区；\
-                 请换用更小的文件或在原处处理",
-                bytes.len(),
-                SAVE_ATTACHMENT_MAX_BYTES / (1024 * 1024),
-                SAVE_ATTACHMENT_MAX_BYTES
-            ),
-        ));
-    }
-
-    // ⑦ 目标相对组件（显式 path 或默认文件名）
+    // ⑥ 目标相对组件（显式 path 或默认文件名）
     let components = match explicit_components {
         Some(comps) => comps,
         None => vec![default_file_name(&original_name, &file_id, &mime)],
     };
 
-    // ⑧ 落盘（逐段安全校验 + 原子写）+ 相对 path 回执
+    // ⑦ 落盘（逐段安全校验 + 原子写）+ 相对 path 回执
     let rel = write_tool_result_copy(&root, &session_key, &components, &bytes)
         .map_err(|e| adk_write_error(e, &session_part))?;
     let filename = components.last().cloned().unwrap_or_default();
@@ -632,6 +654,7 @@ mod tests {
     async fn save_attachment_to_workspace_governed_paths() {
         save_writes_bytes_and_returns_relative_path().await;
         save_honors_explicit_path_and_default_fallback().await;
+        save_default_name_keeps_device_name_neutralized_upload_key().await;
         save_rejects_foreign_and_missing_attachments_without_writes().await;
         save_rejects_missing_or_malformed_file_id().await;
         save_rejects_oversize_without_partial_file().await;
@@ -808,6 +831,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&fx.dir);
     }
 
+    /// O2/O6：上传文件名含 Windows 保留设备名形态 → 上传侧消毒（与工具侧单源）
+    /// 已前置 `_`，工具默认文件名保持原样（不双写 `__`——与显式 path 消毒结果
+    /// 同一形态；旧上传副本不处理设备名时这里会得到未前置的裸设备名）。
+    async fn save_default_name_keeps_device_name_neutralized_upload_key() {
+        let fx = fixture().await;
+        let tool = save_attachment_to_workspace_tool(fx.deps());
+        let sid = fx.session.to_string();
+        for (upload_name, content, expected) in [
+            ("CONIN$.txt", b"text-bytes".to_vec(), "_conin$.txt"),
+            ("clock$.log", b"log-bytes".to_vec(), "_clock$.log"),
+            ("COM¹.png", png_bytes(), "_com¹.png"),
+            ("CONOUT$", png_bytes(), "_conout$.png"),
+        ] {
+            let ack = fx
+                .artifacts
+                .store(fx.tenant, fx.owner, None, upload_name, content)
+                .await
+                .unwrap_or_else(|e| panic!("上传 {upload_name}: {e}"));
+            let out = run(
+                Arc::clone(&tool),
+                fx.ctx(fx.owner),
+                json!({ "fileId": ack.id }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{upload_name} 默认名保存: {e}"));
+            assert_eq!(
+                out["path"],
+                format!(".tool-results/{sid}/{expected}"),
+                "设备名上传文件默认落点名（单源消毒、无双前缀）: {upload_name} → {out}"
+            );
+            assert_eq!(out["filename"], expected, "{upload_name} → {out}");
+            assert!(!expected.contains("__"), "不得出现双下划线前缀: {expected}");
+            assert!(
+                fx.root
+                    .join(out["path"].as_str().unwrap_or_default())
+                    .is_file(),
+                "消毒后应落常规文件: {out}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
     /// 授权（最低集核心）：他人附件与不存在 fileId → 相同错误码 + 相同文案（不
     /// 泄露存在性），零文件落盘；对照本人可读。
     async fn save_rejects_foreign_and_missing_attachments_without_writes() {
@@ -893,7 +958,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&fx.dir);
     }
 
-    /// 上限：超 16MiB 附件拒绝（16MiB+1 仍在上传 20MB 上限内可合法入库），零残留。
+    /// 上限（O1 读前预检）：超 16MiB 附件拒绝（16MiB+1 仍在上传 20MB 上限内可合法
+    /// 入库），零残留；行 size 正常但物理对象超限时由对象 HEAD 元信息预检拒（判别
+    /// 「先整读后判长」旧形态——旧形态会先命中 digest 校验报 read_failed）；恰好
+    /// 16MiB 仍放行。
     async fn save_rejects_oversize_without_partial_file() {
         let fx = fixture().await;
         let big = vec![0x5A_u8; SAVE_ATTACHMENT_MAX_BYTES + 1];
@@ -903,10 +971,14 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("大附件上传: {e}"));
         let tool = save_attachment_to_workspace_tool(fx.deps());
-        let err = run(tool, fx.ctx(fx.owner), json!({ "fileId": ack.id }))
-            .await
-            .err()
-            .unwrap_or_else(|| panic!("超限附件应拒绝"));
+        let err = run(
+            Arc::clone(&tool),
+            fx.ctx(fx.owner),
+            json!({ "fileId": ack.id }),
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("超限附件应拒绝"));
         assert_eq!(err.code, "tool.attachment.too_large", "{err}");
         assert!(
             err.message.contains("16MB"),
@@ -917,6 +989,51 @@ mod tests {
             "超限拒绝不得落盘任何（半截）文件: {}",
             fx.base_dir().display()
         );
+
+        // O1：行 size 正常（4 字节）但物理对象被替换为 16MiB+1 → HEAD 元信息预检
+        // 在整读前拒绝（旧「整读后 digest 校验」形态会先报 read_failed——本腿即
+        // 读前预检的判别面），零落盘。
+        let lying = fx
+            .artifacts
+            .store(fx.tenant, fx.owner, None, "lying.txt", b"tiny".to_vec())
+            .await
+            .unwrap_or_else(|e| panic!("上传 lying: {e}"));
+        let lying_id = Uuid::parse_str(&lying.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
+        let lying_key = transcript::storage::normalize_key(&ArtifactService::object_key(
+            fx.tenant,
+            fx.owner,
+            lying_id,
+            "lying.txt",
+        ))
+        .unwrap_or_else(|e| panic!("key 归一: {e}"));
+        let lying_disk = fx.dir.join("obj").join(&lying_key);
+        std::fs::write(&lying_disk, vec![0x5A_u8; SAVE_ATTACHMENT_MAX_BYTES + 1])
+            .unwrap_or_else(|e| panic!("覆写物理对象: {e}"));
+        let err = run(
+            Arc::clone(&tool),
+            fx.ctx(fx.owner),
+            json!({ "fileId": lying.id }),
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("物理对象超限应拒绝"));
+        assert_eq!(
+            err.code, "tool.attachment.too_large",
+            "HEAD 预检超限应报 too_large（非 digest/read_failed）: {err}"
+        );
+        assert!(
+            err.message.contains("16MB")
+                && err
+                    .message
+                    .contains(&(SAVE_ATTACHMENT_MAX_BYTES + 1).to_string()),
+            "超限文案应含 16MB 与 HEAD 元信息尺寸: {err}"
+        );
+        assert!(
+            !fx.base_dir().exists(),
+            "HEAD 预检超限拒绝不得落盘任何文件: {}",
+            fx.base_dir().display()
+        );
+
         // 边界：恰好 16MiB 应允许
         let exact = vec![0x5A_u8; SAVE_ATTACHMENT_MAX_BYTES];
         let ok_ack = fx
@@ -944,7 +1061,7 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("上传: {e}"));
         let tool = save_attachment_to_workspace_tool(fx.deps());
-        let bad_paths = [
+        let mut bad_paths: Vec<String> = vec![
             "../escape.txt".to_string(),
             "..\\escape.txt".to_string(),
             "a/../../escape.txt".to_string(),
@@ -961,6 +1078,20 @@ mod tests {
             ".tool-results/other-session/escape.txt".to_string(),
             ".tool-results/".to_string(),
         ];
+        // O6：超限 path（>128 字符段 / >8 层 / >255 总长）同样 invalid_path 拒绝
+        bad_paths.push("a".repeat(129));
+        bad_paths.push(
+            (1..=9)
+                .map(|i| format!("d{i}"))
+                .collect::<Vec<_>>()
+                .join("/"),
+        );
+        bad_paths.push(format!(
+            "{}/{}/{}",
+            "a".repeat(100),
+            "b".repeat(100),
+            "c".repeat(100)
+        ));
         for bad in &bad_paths {
             let err = run(
                 Arc::clone(&tool),
@@ -1030,6 +1161,52 @@ mod tests {
                 "逃逸目标不得落盘: {}",
                 outside.join("escape.txt").display()
             );
+            // O6：末段本身已是目录链接/联接 → 同样拒绝（不走「目标路径是目录」的
+            // 落盘语义，安全拒绝零写入）
+            let err = run(
+                Arc::clone(&tool),
+                fx.ctx(fx.owner),
+                json!({ "fileId": ack.id, "path": "escape" }),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("末段为目录链接/联接应拒绝"));
+            assert_eq!(err.code, "tool.attachment.invalid_path", "{err}");
+        }
+        // O6：末段本身是文件符号链接（平台可建链才验）——拒绝且不跟随链接改写
+        // 宿主原文件
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, b"original").unwrap_or_else(|e| panic!("写 victim: {e}"));
+        let file_link = base.join("leaf.txt");
+        let made_file_link = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&victim, &file_link).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(&victim, &file_link).is_ok()
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                false
+            }
+        };
+        if made_file_link {
+            let err = run(
+                Arc::clone(&tool),
+                fx.ctx(fx.owner),
+                json!({ "fileId": ack.id, "path": "leaf.txt" }),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("末段为文件符号链接应拒绝"));
+            assert_eq!(err.code, "tool.attachment.invalid_path", "{err}");
+            assert_eq!(
+                std::fs::read(&victim).unwrap_or_default(),
+                b"original".to_vec(),
+                "链接指向的宿主原文件不得被改写"
+            );
         }
         let _ = std::fs::remove_dir_all(&fx.dir);
     }
@@ -1079,6 +1256,46 @@ mod tests {
         assert_eq!(err.code, "tool.attachment.workspace_unavailable", "{err}");
         assert!(!fx.base_dir().exists(), "工作区不可用不得落盘");
         let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    /// O2：消毒规则单源——上传侧 `ArtifactService::sanitize_filename` 与工具侧
+    /// `sanitize_file_segment` 对同一输入逐字一致（含 B-3 L1 设备名清单）；空消毒
+    /// 口径差异只在回落层（上传侧 "file"、工具侧 None 由调用方回落默认名）。
+    #[test]
+    fn sanitize_rules_single_source_matches_upload_side() {
+        for raw in [
+            "CON",
+            "nul.txt",
+            "com1",
+            "lpt9.log",
+            "conin$",
+            "conin$.txt",
+            "CONOUT$",
+            "clock$",
+            "clock$.log",
+            "COM¹",
+            "com².txt",
+            "LPT³",
+            "lpt¹.log",
+            "console.txt",
+            "com0",
+            "clock",
+            "conin",
+            "my report.png",
+            "a<b>c?.png",
+            "截图 one.png",
+            "photo.png",
+            "....",
+        ] {
+            let upload = ArtifactService::sanitize_filename(raw);
+            let tool = sanitize_file_segment(raw).unwrap_or_else(|| "file".into());
+            assert_eq!(upload, tool, "消毒单源漂移：{raw:?}");
+        }
+        // 空/纯点：上传侧回落 "file"，工具侧 None（由调用方回落各自默认名）
+        assert_eq!(ArtifactService::sanitize_filename(""), "file");
+        assert_eq!(sanitize_file_segment(""), None);
+        assert_eq!(ArtifactService::sanitize_filename("..."), "file");
+        assert_eq!(sanitize_file_segment("..."), None);
     }
 
     /// 默认文件名：无扩展名时按 mime 补后缀，消毒为空时回落 `attachment-{id}`。

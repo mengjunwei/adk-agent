@@ -4,6 +4,7 @@
 pub mod crypto;
 pub mod egress;
 pub mod error;
+pub mod filename;
 pub mod id;
 pub mod redact;
 pub use error::{AppError, AppResult, ErrorCode, ErrorEnvelope};

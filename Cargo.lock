@@ -1087,6 +1087,7 @@ dependencies = [
  "adk-artifact",
  "adk-core",
  "async-trait",
+ "bytes",
  "chrono",
  "config",
  "db-core",
@@ -8239,12 +8240,14 @@ dependencies = [
 name = "transcript"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "chrono",
  "config",
  "db-core",
  "db-entities",
  "db-migration",
+ "futures",
  "hex",
  "object_store",
  "sea-orm",

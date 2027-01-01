@@ -18,10 +18,17 @@ use std::path::{Path, PathBuf};
 pub(crate) const TOOL_RESULTS_DIR: &str = ".tool-results";
 
 /// B-3 `path` 入参边界：段数上限 / 单段字符上限 / 相对路径总字符上限（有界防
-/// 滥用）。单段 128 与 [`sanitize_file_segment`] 截断口径一致。
+/// 滥用）。单段 128 与 [`sanitize_file_segment`] 截断口径一致（单段上限常量与
+/// 消毒实现同源见 `util::filename`）。
 pub(crate) const MAX_PATH_COMPONENTS: usize = 8;
-pub(crate) const MAX_COMPONENT_CHARS: usize = 128;
+pub(crate) const MAX_COMPONENT_CHARS: usize = util::filename::MAX_SEGMENT_CHARS;
 pub(crate) const MAX_REL_PATH_CHARS: usize = 255;
+
+/// 文件名段消毒单源（B-3 评审 O2）：实现下沉 `util::filename::sanitize_file_segment`
+/// ——与 attachments 上传 key 消毒（`ArtifactService::sanitize_filename`）共用
+/// 同一实现（本模块保持特征中立：不依赖 attachments crate 内部）。behavior 与
+/// 旧本地副本一致并保留 B-3 L1 补全的 Windows 保留设备名清单。
+pub(crate) use util::filename::sanitize_file_segment;
 
 /// 会话 id 路径片段净化（只留 ASCII 字母数字/`-`/`_`，超 64 截断——与
 /// tools::tool_results 会话目录命名同口径；防路径穿越/非法字符）。
@@ -38,62 +45,6 @@ pub(crate) fn sanitize_session_part(raw: &str) -> String {
         .take(64)
         .collect();
     if s.is_empty() { "anon".into() } else { s }
-}
-
-/// 文件名段消毒（单段，保留 Unicode/中日韩）：控制字符/空白/路径分隔/Windows
-/// 非法字符折叠 `_`，去首尾空白与点；Windows 保留设备名（CON/PRN/AUX/NUL/COM1-9/
-/// LPT1-9，按首个 `.` 前段判定）前置 `_` 规避设备重定向；消毒后为空返回 None
-/// （调用方决定回落或拒绝）。与 attachments 上传 key 的 sanitize 口径同形（不
-/// 依赖该 crate 内部实现，本模块保持特征中立）。
-pub(crate) fn sanitize_file_segment(raw: &str) -> Option<String> {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_control()
-                || c.is_whitespace()
-                || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-            {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim().trim_matches('.');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let trimmed: String = trimmed.chars().take(MAX_COMPONENT_CHARS).collect();
-    let stem = trimmed.split('.').next().unwrap_or(trimmed.as_str());
-    if is_windows_reserved_stem(stem) {
-        Some(format!("_{trimmed}"))
-    } else {
-        Some(trimmed)
-    }
-}
-
-/// Windows 保留设备名判定（不分大小写；按 `.` 前 stem 匹配——`nul.txt` 在
-/// Windows 上同样映射到设备）。清单对齐微软 Naming Files 文档：`CON`/`PRN`/
-/// `AUX`/`NUL`/`COM1-9`/`LPT1-9` 之外含 `CONIN$`/`CONOUT$`/`CLOCK$` 与上标
-/// 数字形态 `COM¹`/`COM²`/`COM³`、`LPT¹`/`LPT²`/`LPT³`（U+00B9/B2/B3）。
-fn is_windows_reserved_stem(stem: &str) -> bool {
-    let upper = stem.to_ascii_uppercase();
-    if matches!(
-        upper.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
-    ) {
-        return true;
-    }
-    let Some(rest) = upper
-        .strip_prefix("COM")
-        .or_else(|| upper.strip_prefix("LPT"))
-    else {
-        return false;
-    };
-    matches!(
-        rest,
-        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "\u{00B9}" | "\u{00B2}" | "\u{00B3}"
-    )
 }
 
 /// B-3 `path` 入参规范化（`normalize_requested_path`）：仅接受
@@ -362,6 +313,60 @@ mod tests {
         }
     }
 
+    /// O6：限长/限深/限总长拒绝面（>128 字符段 / >8 层 / >255 总长 + 边界放行）。
+    #[test]
+    fn normalize_requested_path_enforces_segment_depth_and_total_length_limits() {
+        let sid = "01921b2a-aaaa-7bbb";
+        // 单段 >128 字符拒绝；恰好 128 放行
+        let seg128 = "a".repeat(MAX_COMPONENT_CHARS);
+        let seg129 = "a".repeat(MAX_COMPONENT_CHARS + 1);
+        assert!(
+            normalize_requested_path(&seg129, sid).is_err(),
+            ">128 字符段应拒绝"
+        );
+        assert_eq!(
+            normalize_requested_path(&seg128, sid).unwrap_or_default(),
+            vec![seg128.clone()]
+        );
+        // >8 层拒绝；恰好 8 层放行
+        let eight: Vec<String> = (0..MAX_PATH_COMPONENTS).map(|i| format!("d{i}")).collect();
+        let ok8 = eight.join("/");
+        assert_eq!(
+            normalize_requested_path(&ok8, sid)
+                .unwrap_or_default()
+                .len(),
+            MAX_PATH_COMPONENTS,
+            "恰好 8 层应放行"
+        );
+        let nine = format!("{ok8}/d8.txt");
+        assert!(normalize_requested_path(&nine, sid).is_err(), ">8 层应拒绝");
+        // 总长 >255 拒绝（3×100 段：300 字符 + 3 个分隔计 = 303 > 255）
+        let total_over = format!(
+            "{}/{}/{}",
+            "a".repeat(100),
+            "b".repeat(100),
+            "c".repeat(100)
+        );
+        assert!(
+            normalize_requested_path(&total_over, sid).is_err(),
+            ">255 总长应拒绝"
+        );
+        // 边界：125+128+2=255 放行；126+128+2=256 拒绝
+        let fit = format!("{}/{}", "a".repeat(125), "b".repeat(MAX_COMPONENT_CHARS));
+        assert_eq!(
+            normalize_requested_path(&fit, sid)
+                .unwrap_or_default()
+                .len(),
+            2,
+            "总长 255 应放行"
+        );
+        let over = format!("{}/{}", "a".repeat(126), "b".repeat(MAX_COMPONENT_CHARS));
+        assert!(
+            normalize_requested_path(&over, sid).is_err(),
+            "总长 256 应拒绝"
+        );
+    }
+
     #[test]
     fn normalize_requested_path_accepts_relative_subpaths_and_sanitizes() {
         let sid = "01921b2a-aaaa-7bbb";
@@ -505,6 +510,69 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// O6：「末段本身已是符号链接」的拒绝对照（既有用例只覆盖中间段链接）——
+    /// 末段为目录链接/联接与文件符号链接均拒绝，且不跟随链接改写宿主目标。
+    #[test]
+    fn write_tool_result_copy_rejects_symlink_at_final_segment() {
+        let root = temp_dir("leaf");
+        let sid = "01921b2a-aaaa-7bbb";
+        let base = root.join(TOOL_RESULTS_DIR).join(sid);
+        std::fs::create_dir_all(&base).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let outside = temp_dir("leaf-outside");
+
+        // 末段为目录链接/联接（Unix symlink / Windows junction）
+        let dir_link = base.join("leafdir");
+        if make_dir_link(&dir_link, &outside) {
+            let got = write_tool_result_copy(&root, sid, &["leafdir".into()], b"payload");
+            assert!(
+                matches!(got, Err(WriteCopyError::UnsafePath(_))),
+                "末段为目录链接/联接应拒绝: {got:?}"
+            );
+            let leaked = std::fs::read_dir(&outside)
+                .map(|mut it| it.next().is_some())
+                .unwrap_or(false);
+            assert!(!leaked, "链接目标目录不得出现新条目: {}", outside.display());
+        }
+
+        // 末段为文件符号链接（平台可建链才验；Windows 未开开发者模式时跳过该腿，
+        // 目录联接腿已覆盖末段拒绝）：不得跟随链接改写宿主原文件
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, b"original").unwrap_or_else(|e| panic!("写 victim: {e}"));
+        let file_link = base.join("leaf.txt");
+        if make_file_link(&file_link, &victim) {
+            let got = write_tool_result_copy(&root, sid, &["leaf.txt".into()], b"overwritten");
+            assert!(
+                matches!(got, Err(WriteCopyError::UnsafePath(_))),
+                "末段为文件符号链接应拒绝: {got:?}"
+            );
+            assert_eq!(
+                std::fs::read(&victim).unwrap_or_default(),
+                b"original".to_vec(),
+                "链接指向的宿主原文件不得被改写"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// 建文件符号链接：Unix symlink；Windows 未开开发者模式时 symlink_file 无权限
+    /// （返回 false，测试跳过该腿）。
+    fn make_file_link(link: &Path, target: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (link, target);
+            false
+        }
     }
 
     /// 建目录链接：Unix symlink / Windows 先试 symlink_dir（需开发者模式），失败

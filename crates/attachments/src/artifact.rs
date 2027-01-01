@@ -5,6 +5,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use bytes::Bytes;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use sha2::{Digest, Sha256};
 use util::{AppError, AppResult};
@@ -22,6 +23,38 @@ fn now_utc() -> sea_orm::prelude::DateTimeUtc {
 
 fn db_err(e: sea_orm::DbErr) -> AppError {
     AppError::Database(e.to_string())
+}
+
+/// 有界读取结果（item 282 B-3 评审 O1；见
+/// [`ArtifactService::read_in_session_with_filename_bounded`]）。
+#[derive(Debug)]
+pub enum BoundedAttachment {
+    /// 放行并已整读：`bytes` 直接取自对象存储（零 `Vec` 复制）。
+    Read {
+        bytes: Bytes,
+        mime: String,
+        filename: String,
+    },
+    /// 超限拒绝（整读前按行 size / 对象 HEAD 元信息拒绝，零整读零落盘）。
+    TooLarge { size: u64 },
+}
+
+/// 读路径 digest 校验（对象内容与 attachments 行 digest 不符 → 9102 口径）。
+fn verify_digest(m: &db_entities::attachments::Model, bytes: &[u8]) -> AppResult<()> {
+    if Sha256::digest(bytes)[..] != m.digest[..] {
+        return Err(AppError::ObjectStore("对象摘要不一致（9102 路径）".into()));
+    }
+    Ok(())
+}
+
+/// 对象 key 末段展示名（空段回落 `"file"`）。
+fn filename_of_object_key(object_key: &str) -> String {
+    object_key
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("file")
+        .to_string()
 }
 
 /// 会话可读判定回调（item 282 G6 协作者读）：入参 = 附件归属会话 id，返回该
@@ -83,34 +116,14 @@ impl ArtifactService {
     /// 文件名安全化：路径分隔/控制字符/空白折叠为 '_'，保留中日韩 Unicode；空名给默认值。
     /// （空白折叠是 key 卫生的硬约束——transcript::storage::normalize_key 只做小写化与穿越拦截，
     /// 不清洗空格；含空格 key 在 URL/代理链路上易碎，测试以"不含空白"锁此语义。）
+    ///
+    /// 消毒规则单源（B-3 评审 O2）：实现 = `util::filename::sanitize_file_segment`
+    /// （与 server-core 工具落盘段消毒共用同一实现）——Windows 保留设备名
+    /// （`CON`/`PRN`/`AUX`/`NUL`/`COM1-9`/`LPT1-9`/`CONIN$`/`CONOUT$`/`CLOCK$` 及
+    /// 上标数字形态）统一前置 `_`，消除旧时上传侧副本缺失设备名处理的漂移（B-3 L1）。
+    /// 消毒后为空回落默认名 `"file"`（对象 key 不得空段）。
     pub fn sanitize_filename(name: &str) -> String {
-        let cleaned: String = name
-            .chars()
-            .map(|c| {
-                if c.is_control()
-                    || c.is_whitespace()
-                    || c == '/'
-                    || c == '\\'
-                    || c == ':'
-                    || c == '*'
-                    || c == '?'
-                    || c == '"'
-                    || c == '<'
-                    || c == '>'
-                    || c == '|'
-                {
-                    '_'
-                } else {
-                    c
-                }
-            })
-            .collect();
-        let trimmed = cleaned.trim().trim_matches('.');
-        if trimmed.is_empty() {
-            "file".into()
-        } else {
-            trimmed.chars().take(128).collect()
-        }
+        util::filename::sanitize_file_segment(name).unwrap_or_else(|| "file".into())
     }
 
     /// 对象 key 规范：uploads/{tenant}/{user}/{attachmentId}/{safeName}。
@@ -266,18 +279,42 @@ impl ArtifactService {
         &self,
         m: &db_entities::attachments::Model,
     ) -> AppResult<(Vec<u8>, String, String)> {
-        let bytes = self.storage.get(&m.object_key).await?.to_vec(); // ObjectStorage::get 返回 Bytes
-        if Sha256::digest(&bytes)[..] != m.digest[..] {
-            return Err(AppError::ObjectStore("对象摘要不一致（9102 路径）".into()));
+        let bytes = self.storage.get(&m.object_key).await?; // ObjectStorage::get 返回 Bytes
+        verify_digest(m, &bytes)?;
+        Ok((
+            bytes.to_vec(),
+            m.mime.clone(),
+            filename_of_object_key(&m.object_key),
+        ))
+    }
+
+    /// 有界读取内层（B-3 评审 O1，调用方已过授权门控）：
+    /// ① 行记录 `size` 预检（零 I/O 快拒——行是 store 时写入的大小事实）；
+    /// ② 对象存储 HEAD 元信息二次预检（[`ObjectStorage::get_bounded`]，兜底行值
+    ///    陈旧/失真）：**超限零整读**直接返回 [`BoundedAttachment::TooLarge`]；
+    /// ③ 放行后整读并返回对象存储 `Bytes`（零 `Vec` 复制）+ digest 校验 + 展示名。
+    async fn read_bytes_with_filename_bounded(
+        &self,
+        m: &db_entities::attachments::Model,
+        max_bytes: usize,
+    ) -> AppResult<BoundedAttachment> {
+        let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        let row_size = u64::try_from(m.size).unwrap_or(0);
+        if row_size > limit {
+            return Ok(BoundedAttachment::TooLarge { size: row_size });
         }
-        let filename = m
-            .object_key
-            .rsplit('/')
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("file")
-            .to_string();
-        Ok((bytes, m.mime.clone(), filename))
+        let bytes = match self.storage.get_bounded(&m.object_key, max_bytes).await? {
+            transcript::storage::BoundedObject::Bytes(bytes) => bytes,
+            transcript::storage::BoundedObject::TooLarge(size) => {
+                return Ok(BoundedAttachment::TooLarge { size });
+            }
+        };
+        verify_digest(m, &bytes)?;
+        Ok(BoundedAttachment::Read {
+            bytes,
+            mime: m.mime.clone(),
+            filename: filename_of_object_key(&m.object_key),
+        })
     }
 
     /// 附件→归属会话集（G6 协作者读授权关系面单源）：按既有 schema 两级取。
@@ -373,6 +410,61 @@ impl ArtifactService {
         session_owner_user_id: Uuid,
         session_can_write: bool,
     ) -> AppResult<(Vec<u8>, String, String)> {
+        let m = self
+            .authorize_in_session(
+                requester,
+                is_platform_admin,
+                attachment_id,
+                session_owner_user_id,
+                session_can_write,
+            )
+            .await?;
+        self.read_bytes_with_filename(&m).await
+    }
+
+    /// [`Self::read_in_session_with_filename`] 的**有界**变体（item 282 B-3 评审
+    /// O1）：授权判定完全同源（[`Self::authorize_in_session`]），读取前先按上限预检
+    /// ——行记录 size 零 I/O 快拒 + 对象存储 HEAD 元信息二次预检（见
+    /// [`Self::read_bytes_with_filename_bounded`]）：
+    /// - 超限：返回 [`BoundedAttachment::TooLarge`]（**零整读、零落盘**——不把超限
+    ///   对象整块拉入内存）；
+    /// - 放行：返回 [`BoundedAttachment::Read`]，`bytes` 直接是对象存储 `Bytes`
+    ///   （不经 `Vec` 复制），digest 校验与展示名口径同 [`Self::read_in_session_with_filename`]。
+    ///
+    /// 错误面同源：NotFound/Forbidden/存储错误与既有读路径一致（授权失败不泄露
+    /// 附件存在性）。
+    pub async fn read_in_session_with_filename_bounded(
+        &self,
+        requester: Uuid,
+        is_platform_admin: bool,
+        attachment_id: Uuid,
+        session_owner_user_id: Uuid,
+        session_can_write: bool,
+        max_bytes: usize,
+    ) -> AppResult<BoundedAttachment> {
+        let m = self
+            .authorize_in_session(
+                requester,
+                is_platform_admin,
+                attachment_id,
+                session_owner_user_id,
+                session_can_write,
+            )
+            .await?;
+        self.read_bytes_with_filename_bounded(&m, max_bytes).await
+    }
+
+    /// 会话代操作读授权门控（[`Self::read_in_session_with_filename`] 与有界变体
+    /// 共用单源）：附件行存在 + D5 判定（属主 ∨ 平台管理员 ∨ 会话可写∧附件属主==
+    /// 会话属主）。NotFound/Forbidden 语义不变。
+    async fn authorize_in_session(
+        &self,
+        requester: Uuid,
+        is_platform_admin: bool,
+        attachment_id: Uuid,
+        session_owner_user_id: Uuid,
+        session_can_write: bool,
+    ) -> AppResult<db_entities::attachments::Model> {
         let m = db_entities::attachments::Entity::find_by_id(attachment_id)
             .one(self.db.conn())
             .await
@@ -384,7 +476,7 @@ impl ArtifactService {
         if !authorized {
             return Err(AppError::Forbidden);
         }
-        self.read_bytes_with_filename(&m).await
+        Ok(m)
     }
 
     /// 删除（硬删纪律）：先删行后删对象。**行 = 删除事实的唯一事实源**——行删
