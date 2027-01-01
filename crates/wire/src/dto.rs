@@ -888,3 +888,46 @@ pub struct PluginDto {
     pub installed_at: String,
     pub updated_at: String,
 }
+
+// ---- 附件/产物库域（item 316 G7；纯 REST 只读面，无 SSE 变体——PROTOCOL_VERSION 不动） ----
+
+/// 附件/产物库投影（item 316 G7）。纯 REST 只读 DTO；下载通道 = 既有
+/// `GET /api/files/{id}`（Bearer），**不含 URL/objectKey**（不暴露存储路径）。
+/// 字段口径：
+/// - `filename`：展示名（`display_name` ∨ 对象 key 末段，存量行）；
+/// - `sessionId/sessionTitle`：绑定会话（**仅当该会话 ∈ 请求者可读会话集时填充**，
+///   防探测）；`teamId`：行 `team_id` ∨ 绑定会话 `team_id`（会话可读才参与）；
+/// - `contextSessionId/contextSessionTitle`：协作可见时命中的可读会话（仅可读会话
+///   填充；展示/跳转用，不接过滤）。
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct AttachmentDto {
+    pub id: String,
+    /// 1 image / 2 doc / 3 file（attachments.kind，同 UploadAck.kind）
+    pub kind: i32,
+    pub mime: String,
+    /// 字节数（i64，TS bigint——前端 Number() 转换，同 UploadAck）
+    pub size: i64,
+    /// 展示名：display_name（sanitize 后原名）∨ 对象 key 末段（存量行）
+    pub filename: String,
+    /// sha256 hex
+    pub digest: String,
+    pub created_at: String,
+    pub tenant_id: String,
+    #[serde(default)]
+    pub team_id: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub session_title: Option<String>,
+    /// 0 unknown(存量) / 1 upload / 2 vision artifact / 3 workspace artifact / 4 framework artifact
+    #[serde(default)]
+    pub origin: i32,
+    pub owner_user_id: String,
+    /// 协作可见时命中的可读会话（仅可读会话填充；展示用）
+    #[serde(default)]
+    pub context_session_id: Option<String>,
+    #[serde(default)]
+    pub context_session_title: Option<String>,
+}
