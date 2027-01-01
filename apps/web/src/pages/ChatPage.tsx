@@ -212,17 +212,22 @@ function ChatInner(props: { sessionId: string }) {
   const queuePaused = useSyncExternalStore(subscribeQueue, () =>
     queueRegistry.isQueuePaused(props.sessionId),
   );
+  // 会话附件抽屉刷新信号（item 316 G7 F-4）：artifact_created（新产物落库）或
+  // run 结束（run_finished）到达时递增——抽屉开启时重拉第一页（不新增 SSE 事件）。
+  // 评审 F-1：主通道（useRunStream / useRunRestore 的 onLifecycleEvent）与队列通道
+  // （steerQueue 经 queueSink.pushEvent → useRunStream.pushEvent，只走 handleRunEvent
+  // 不回调 onLifecycleEvent）两路事件都须触达，故抽公共 helper 两处同调。
+  const bumpAttachmentsRefresh = useCallback((ev: SseEvent) => {
+    if (ev.type === 'artifact_created' || ev.type === 'run_finished') {
+      setAttachmentsRefreshSeq((v) => v + 1);
+    }
+  }, []);
   const onRunLifecycle = useCallback(
     (ev: SseEvent) => {
       queueRegistry.handleStreamEvent(props.sessionId, ev);
-      // 会话附件抽屉刷新信号（item 316 G7 F-4）：artifact_created（新产物落库）
-      // 或 run 结束（run_finished）到达时递增——抽屉开启时重拉第一页（不新增
-      // SSE 事件，复用既有事件消费点）
-      if (ev.type === 'artifact_created' || ev.type === 'run_finished') {
-        setAttachmentsRefreshSeq((v) => v + 1);
-      }
+      bumpAttachmentsRefresh(ev);
     },
-    [queueRegistry, props.sessionId],
+    [queueRegistry, props.sessionId, bumpAttachmentsRefresh],
   );
   const run = useRunStream(client, props.sessionId, { onLifecycleEvent: onRunLifecycle });
   // ask 草稿记忆生产清空入口（评审 M-2：模块级 Map 增长收口）——cleanup 承载
@@ -384,7 +389,13 @@ function ChatInner(props: { sessionId: string }) {
   });
   const queueSink = useMemo<ForegroundSink>(
     () => ({
-      pushEvent: (ev) => runPushEvent(ev),
+      // 队列通道事件（sink.pushEvent → useRunStream.pushEvent 只走 handleRunEvent，
+      // 不经 onLifecycleEvent）：此处补同一刷新信号，队列跑出的 run 产
+      // artifact_created / run_finished 时抽屉同样重拉（评审 F-1）
+      pushEvent: (ev) => {
+        runPushEvent(ev);
+        bumpAttachmentsRefresh(ev);
+      },
       addOptimisticUser: (text, id) => dispatch({ type: 'optimistic_user', text, id }),
       removeItems: (ids) => dispatch({ type: 'remove_items', ids }),
       getReplayedTexts: () => {
@@ -410,7 +421,7 @@ function ChatInner(props: { sessionId: string }) {
         return { assistant, reasoning };
       },
     }),
-    [runPushEvent, dispatch],
+    [runPushEvent, dispatch, bumpAttachmentsRefresh],
   );
   useEffect(() => {
     queueRegistry.attachForeground(props.sessionId, queueSink);
