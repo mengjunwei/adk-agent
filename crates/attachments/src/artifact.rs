@@ -348,6 +348,31 @@ impl ArtifactService {
         session_owner_user_id: Uuid,
         session_can_write: bool,
     ) -> AppResult<(Vec<u8>, String)> {
+        let (bytes, mime, _) = self
+            .read_in_session_with_filename(
+                requester,
+                is_platform_admin,
+                attachment_id,
+                session_owner_user_id,
+                session_can_write,
+            )
+            .await?;
+        Ok((bytes, mime))
+    }
+
+    /// [`Self::read_in_session`] 带展示名变体（item 282 B-3 附件落工作区工具）：
+    /// 返回（字节，mime，文件名）——授权判定与 [`Self::read_in_session`] 完全同源
+    /// （单一判定实现，本方法为其带名形态；`read_in_session` 丢名薄包装）。文件名
+    /// 取对象 key 末段（store 时 `sanitize_filename` + `normalize_key` 形态：空白/
+    /// 控制字符/路径分隔已清洗，整体小写），调用方若要用于宿主路径仍须自行消毒。
+    pub async fn read_in_session_with_filename(
+        &self,
+        requester: Uuid,
+        is_platform_admin: bool,
+        attachment_id: Uuid,
+        session_owner_user_id: Uuid,
+        session_can_write: bool,
+    ) -> AppResult<(Vec<u8>, String, String)> {
         let m = db_entities::attachments::Entity::find_by_id(attachment_id)
             .one(self.db.conn())
             .await
@@ -359,11 +384,7 @@ impl ArtifactService {
         if !authorized {
             return Err(AppError::Forbidden);
         }
-        let bytes = self.storage.get(&m.object_key).await?.to_vec();
-        if Sha256::digest(&bytes)[..] != m.digest[..] {
-            return Err(AppError::ObjectStore("对象摘要不一致（9102 路径）".into()));
-        }
-        Ok((bytes, m.mime))
+        self.read_bytes_with_filename(&m).await
     }
 
     /// 删除（硬删纪律）：先删行后删对象。**行 = 删除事实的唯一事实源**——行删
