@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type { SubagentSnapshot } from '@/api/types';
 import type { TurnHeadItem, UiItem } from '@/state/chat';
@@ -512,6 +520,10 @@ function Row(props: {
   );
 }
 
+/** 贴底阈值（px）：距流末不足该值视为「贴底」。滚动到底钮 / 上翻断开 / 虚拟器
+ *  scrollEndThreshold 三处同源同口径（沿用旧 onScroll near 的 80px）。 */
+const STICK_THRESHOLD = 80;
+
 /** 回放装载骨架屏（对齐 SessionSkeleton：顶部流光进度条 + 气泡占位条 +
  * 扫光 + 底部三点提示，错落延迟淡入上浮）。 */
 function ListSkeleton() {
@@ -597,9 +609,21 @@ export function MessageList(props: {
   const parentRef = useRef<HTMLDivElement>(null);
   // 贴底粘滞（升级清单 8）：仅当用户处于底部附近时新内容才自动滚到底——
   // 读历史时不劫持滚动条。jsdom 无布局（scrollHeight 恒 0）→ 距离恒 0 → 默认贴底
-  const stickRef = useRef(true);
+  //
+  // item 313：旧实现由 onScroll 的几何采样直接改写本标志（near=scrollHeight-
+  // scrollTop-clientHeight<80）。但程序化 `scrollTop=scrollHeight` 写入触发的
+  // 滚动事件是异步派发的——若派发前内容又长高（图片测高/流式字节/虚拟化测量
+  // 补偿），采样读出的落差 >80 → 被误判成「用户上翻」→ 粘滞永久断开，滚动静止
+  // 在中间值（QA O1 实证：T4/T7 停在离底 602/816px，须点「滚动到底」钮）。
+  // 现改为只认「scrollTop 真的变小（用户上翻）」且已离底 > 阈值的采样才断开：
+  // 内容增高 / 虚拟器校正只会让 scrollTop 增大或不变；内容收缩时浏览器钳制
+  // scrollTop 后仍然贴底（near=true）不会误断。
+  const pinnedRef = useRef(true);
+  // 上一拍 scrollTop（上翻方向判定——初始 0，首次程序化落底为增大，不误断）
+  const lastScrollTopRef = useRef(0);
   // 贴底状态镜像（state）：滚动到底钮的显示依据（ref 变更不触发重渲染——按钮
-  // 显隐必须走 state；同值 setAtBottom 被 React 收敛，滚动高频触发零额外渲染）
+  // 显隐必须走 state；同值 setAtBottom 被 React 收敛，滚动高频触发零额外渲染）；
+  // 与 pinnedRef 同步翻转（真值 = 用户贴底意图）
   const [atBottom, setAtBottom] = useState(true);
   // 历史展开态写回触发器（expandedSegs Map 是模块级非响应式——点击状态头后 bump
   // 促使派生 memo 重算输出全行；Map 跨重挂存活所以展开态不因虚拟化丢）
@@ -675,6 +699,14 @@ export function MessageList(props: {
     estimateSize: () => 96,
     overscan: 10,
     initialRect: { width: 800, height: 600 }, // jsdom/SSR 下 scrollElement 未量测时的初始视口
+    // TanStack Virtual 官方 Chat 模式（anchorTo:'end' + followOnAppend +
+    // scrollEndThreshold）：末端锚定——贴底时行高变化（流式正文增高 / 图片与
+    // 缩略图测高 / 展开收起 / 虚拟化测量补偿）按尺寸差自动校正滚动位置，追加
+    // 新行仅当此前已在末端口径内才跟随；scrollEndThreshold 与本地 STICK_THRESHOLD
+    // 同口径。文档：https://tanstack.com/virtual/latest/docs/chat
+    anchorTo: 'end',
+    followOnAppend: true,
+    scrollEndThreshold: STICK_THRESHOLD,
   });
 
   // 空态判定：在途时不算空——流尾工作状态行（整流无轮次的兜底行）仍要渲染
@@ -718,19 +750,32 @@ export function MessageList(props: {
     };
   }, [listMounted]);
 
-  // 贴底自动滚（对齐参照实现 v4 时间线的 following 跟随：内容尺寸变化即回底
-  // ——following && ot()!=='awayFromBottom' && wt()）：items 引用变化（rAF 合帧后
-  // 的每次提交）与流总高变化（图片后加载/钳制过渡/卡展开等不改 items 的变高）
-  // 都检查；读历史（非贴底）不劫持
+  // 首次挂载 / 装载完成（刷新回放、切换会话：骨架屏卸载 → 列表重挂）：一律回到底部
+  // 并恢复贴底（官方 Chat 指南：scroll element 挂载后 scrollToEnd）。scrollToEnd 自带
+  // 持续校正——首帧按估算高度落位后，后续测量 / 图片测高会继续追到真实流末。
+  useLayoutEffect(() => {
+    if (!listMounted) return;
+    pinnedRef.current = true;
+    lastScrollTopRef.current = parentRef.current?.scrollTop ?? 0;
+    setAtBottom(true);
+    virtualizer.scrollToEnd();
+  }, [listMounted, virtualizer]);
+
+  // 贴底跟随：贴底态下任何内容变化（追加新行 / 产物条插入 / 流式正文增高 / 图片与
+  // 缩略图加载测高 / 展开收起 / 虚拟化测量补偿）都把视口重新交给虚拟器的
+  // scrollToEnd——它会持续校正到测量稳定，而不是像旧实现那样只在一拍里写一次
+  // `scrollTop = scrollHeight`（随后布局再变就停在中间值）。读历史（非贴底）不劫持。
   const totalSize = virtualizer.getTotalSize();
-  useEffect(() => {
-    const el = parentRef.current;
-    if (!el || !stickRef.current) return;
-    el.scrollTop = el.scrollHeight;
-  }, [props.items, totalSize]);
+  useLayoutEffect(() => {
+    if (!pinnedRef.current) return;
+    virtualizer.scrollToEnd();
+  }, [renderItems, totalSize, virtualizer]);
 
   // 轮次跳转：msgId → 渲染行 index → scrollToIndex 顶到容器上沿 + turn-flash 1.4s
-  //（JS 侧 1.5s 清 class，对齐参考实现时序）；跳转即离开贴底，粘滞关闭防拉回
+  //（JS 侧 1.5s 清 class，对齐参考实现时序）；跳转落点确实离底才关闭粘滞防拉回。
+  // 短会话（内容不足一屏 max=0 不可滚动）与落点距底 ≤ 阈值时视口仍在贴底窗口内：
+  // 不置 atBottom=false——否则 scrollToIndex 写同值 0 不触发 scroll 事件（短会话会
+  // 留下常驻幽灵「滚动到底」钮且 pinnedRef 停在 false），落点贴底时也会闪一帧钮。
   useEffect(() => {
     const jump = props.turnJump;
     if (!jump) return;
@@ -738,7 +783,19 @@ export function MessageList(props: {
     if (ri < 0) return;
     const row = renderItems[ri];
     if (!row) return;
-    stickRef.current = false;
+    const el = parentRef.current;
+    const landing = virtualizer.getOffsetForIndex(ri, 'start')?.[0];
+    const maxOffset = el ? el.scrollHeight - el.clientHeight : 0;
+    const awayFromBottom =
+      maxOffset > 1 && landing !== undefined && maxOffset - landing > STICK_THRESHOLD;
+    if (awayFromBottom) {
+      pinnedRef.current = false;
+      setAtBottom(false);
+    } else if (!pinnedRef.current) {
+      // 落点已在贴底窗口内（或内容不可滚动）：跳到即重贴，钮不闪现
+      pinnedRef.current = true;
+      setAtBottom(true);
+    }
     virtualizer.scrollToIndex(ri, { align: 'start' });
     setFlashRow(row.key);
     if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
@@ -760,7 +817,7 @@ export function MessageList(props: {
     if (!report) return;
     const vis = virtualizer.getVirtualItems();
     if (!vis.length) return;
-    if (stickRef.current && turnRows.length > 0) {
+    if (pinnedRef.current && turnRows.length > 0) {
       report(turnRows[turnRows.length - 1]?.msgId ?? null);
       return;
     }
@@ -776,9 +833,23 @@ export function MessageList(props: {
   const onScroll = () => {
     const el = parentRef.current;
     if (!el) return;
-    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-    stickRef.current = near;
-    setAtBottom(near);
+    const top = el.scrollTop;
+    const prevTop = lastScrollTopRef.current;
+    lastScrollTopRef.current = top;
+    // 贴底几何判定（元素口径，与虚拟器 scrollEndThreshold 同阈值）
+    const near = el.scrollHeight - top - el.clientHeight < STICK_THRESHOLD;
+    if (near) {
+      // 回到贴底窗口内（含内容收缩被浏览器钳制到末端的场景）：重贴
+      if (!pinnedRef.current) {
+        pinnedRef.current = true;
+        setAtBottom(true);
+      }
+    } else if (pinnedRef.current && top < prevTop - 0.5) {
+      // 只有 scrollTop 真的变小（用户上翻 / 跳转离底）才断开粘滞；内容增高与
+      // 程序化校正不会让 scrollTop 变小，晚到的滚动事件不再误断
+      pinnedRef.current = false;
+      setAtBottom(false);
+    }
     if (!activeRafRef.current) {
       activeRafRef.current = requestAnimationFrame(() => {
         activeRafRef.current = 0;
@@ -789,11 +860,10 @@ export function MessageList(props: {
 
   // 回底（滚动到底钮点击）：滚到流末 + 恢复贴底粘滞 + 钮随 atBottom 收敛隐没
   const scrollToBottom = () => {
-    const el = parentRef.current;
-    if (!el) return;
-    stickRef.current = true;
+    if (!parentRef.current) return;
+    pinnedRef.current = true;
     setAtBottom(true);
-    el.scrollTop = el.scrollHeight;
+    virtualizer.scrollToEnd();
   };
 
   // 卸载清理：rAF 合帧句柄 + flash 计时器
@@ -860,7 +930,10 @@ export function MessageList(props: {
           ——参照 @min-[624px]/conversation） */}
       <div
         ref={parentRef}
-        className="@container/conversation flex-1 overflow-y-auto overflow-x-hidden bg-[var(--bg)] [scrollbar-gutter:stable_both-edges]"
+        // overflow-anchor:none：关掉浏览器原生滚动锚定——贴底跟随与读历史时的
+        // 上移补偿统一由虚拟器（anchorTo:'end'）承担，避免原生锚定与虚拟器的
+        // 尺寸校正各加一次 delta 相互叠加（官方 Chat 示例同款设置）
+        className="@container/conversation flex-1 overflow-y-auto overflow-x-hidden bg-[var(--bg)] [overflow-anchor:none] [scrollbar-gutter:stable_both-edges]"
         data-testid="message-list"
         onScroll={onScroll}
         // 悬停所在轮次追踪（段尾操作条显形源）：落在任一 turn-row 上取其段 key，
