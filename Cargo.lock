@@ -6824,6 +6824,7 @@ dependencies = [
  "adk-core",
  "adk-session",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "config",
  "db-core",

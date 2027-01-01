@@ -675,3 +675,113 @@ async fn fork_large_text_reexternalized() {
     assert_eq!(copied.len(), 1);
     assert_eq!(copied[0].text.as_deref(), Some(big.as_str()));
 }
+
+/// FunctionResponse part 带 inline_data（item 282 C-3：新落库形态 `data` 为 base64 字符串，
+/// 存量形态为 u8 数字数组——两形态 fork 尾部配对都必须识别该应答）。
+fn inline_response_part(id: &str, data: Value) -> Value {
+    json!({
+        "functionResponse": {
+            "name": "screenshot",
+            "response": {"ok": true},
+            "inline_data": [{"mime_type": "image/png", "data": data}]
+        },
+        "id": id
+    })
+}
+
+/// item 282 C-3 回归锁：TOOL_RESULT 行 FunctionResponse 带 inline_data 时，fork 的
+/// 未闭合尾部配对判定仍须把其 id 记为已应答——经 codec::parts_from_meta_json 双读
+/// 兼容（base64 字符串与存量数字数组同解）。修复前 base64 形态解析失败 → 配不上
+/// 对 → 误剪已闭合历史。
+#[tokio::test]
+async fn fork_pairs_inline_data_tool_results_both_storage_forms() {
+    for data in [
+        json!("iVBORw0KGgo="),
+        json!([137, 80, 78, 71, 13, 10, 26, 10]),
+    ] {
+        let Ok((db, storage)) = setup().await else {
+            panic!("夹具失败")
+        };
+        let Ok(parent) = seed_session(&db).await else {
+            panic!("种子父会话失败")
+        };
+        let Ok(child) = seed_session(&db).await else {
+            panic!("种子子会话失败")
+        };
+        let ts = TranscriptStore::new(db.clone(), storage);
+        append_rows(
+            &ts,
+            parent,
+            &mut vec![
+                codec_row(
+                    EventKind::MESSAGE,
+                    Some(EventRole::USER),
+                    Some("看截图"),
+                    codec_meta("inv-1", "user", false, vec![], json!({})),
+                ),
+                codec_row(
+                    EventKind::TOOL_CALL,
+                    Some(EventRole::ASSISTANT),
+                    None,
+                    codec_meta(
+                        "inv-2",
+                        "model",
+                        false,
+                        vec![call_part("call-1")],
+                        json!({}),
+                    ),
+                ),
+                codec_row(
+                    EventKind::TOOL_RESULT,
+                    Some(EventRole::TOOL),
+                    None,
+                    codec_meta(
+                        "inv-3",
+                        "tool",
+                        false,
+                        vec![inline_response_part("call-1", data.clone())],
+                        json!({}),
+                    ),
+                ),
+                codec_row(
+                    EventKind::TOOL_CALL,
+                    Some(EventRole::ASSISTANT),
+                    None,
+                    codec_meta(
+                        "inv-4",
+                        "model",
+                        false,
+                        vec![call_part("call-2")],
+                        json!({}),
+                    ),
+                ),
+                codec_row(
+                    EventKind::TOOL_RESULT,
+                    Some(EventRole::TOOL),
+                    None,
+                    codec_meta(
+                        "inv-5",
+                        "tool",
+                        false,
+                        vec![inline_response_part("call-2", data.clone())],
+                        json!({}),
+                    ),
+                ),
+            ],
+        )
+        .await;
+        let stats = must_copy(&ts, parent, child, FULL_LIMITS).await;
+        assert_eq!(
+            stats.trimmed_tail, 0,
+            "inline_data 工具结果行应计为已应答（形态：{data}）"
+        );
+        assert_eq!(stats.copied_events, 5, "5 行全复制（形态：{data}）");
+        let copied = must_read(&ts, child).await;
+        assert_eq!(copied.len(), 5);
+        let meta = copied[2].meta.clone().unwrap_or(Value::Null);
+        assert_eq!(
+            meta["parts"][0]["functionResponse"]["inline_data"][0]["data"], data,
+            "复制后 meta 原样保留（不重编码、不丢字节）"
+        );
+    }
+}

@@ -3,7 +3,10 @@
 //! 约定：`Event.id = "{session_id}:{ordinal}"`（ordinal 寻址稳定合成，rewind 按 id 解析）。
 //! 正文进 `text`（>64KB 由 transcript 外置），其余元数据进 `meta`（JSON）。
 use adk_core::{Content, Event, EventActions, FinishReason, LlmResponse, Part, UsageMetadata};
-use serde::{Deserialize, Serialize};
+use base64::Engine as _;
+use serde::de::Error as _;
+use serde::ser::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use transcript::{EventKind, EventRole, NewSessionEvent};
 use util::{AppError, AppResult};
 use uuid::Uuid;
@@ -34,7 +37,16 @@ pub struct RowMeta {
     pub branch: String,
     pub author: String,
     pub actions: EventActions,
-    /// 非文本 part（Thinking/InlineData/FunctionCall/FunctionResponse…）随行保存
+    /// 非文本 part（Thinking/InlineData/FunctionCall/FunctionResponse…）随行保存。
+    ///
+    /// `inline_data.data` 落库形态（item 282 C-3）：写路径把 `Part::InlineData.data`
+    /// 与 `FunctionResponse.inline_data[].data` 编为标准 base64（带 padding）字符串，
+    /// 取代 adk-core `Vec<u8>` 默认的 JSON 数字数组（实测 3.63× → 1.33×，约省 2.7×）；
+    /// 读路径双读兼容——存量行的数字数组与新行的 base64 字符串同源还原为同一 `Part`。
+    #[serde(
+        serialize_with = "serialize_parts",
+        deserialize_with = "deserialize_parts"
+    )]
     pub parts: Vec<Part>,
     pub usage: Option<UsageMetadata>,
     /// finish_reason 以 serde JSON 存取（镜像 adk-core FinishReason derive
@@ -46,6 +58,200 @@ pub struct RowMeta {
     pub llm_request: Option<String>,
     pub long_running_tool_ids: Vec<String>,
     pub provider_metadata: std::collections::HashMap<String, String>,
+}
+
+/// `inline_data` 落库体积治理（item 282 C-3）——`inline_data.data` 的 base64 编解码面。
+///
+/// 背景：`RowMeta` 整列落 `session_events.meta`（内联 JSON，仅 `text` >64KB 外置），
+/// adk-core `Part::InlineData.data: Vec<u8>` / `InlineDataPart.data: Vec<u8>` 默认 serde
+/// 为 JSON 数字数组，实测膨胀 3.11×–3.76×（均值 3.63×）；编为 base64 仅 1.33×。
+///
+/// 写路径（`serialize_parts`）：逐 part 精确构造 JSON——只改写 InlineData 形态的
+/// `data` 字段（顶层 `{mime_type,data,…}` 与 `functionResponse.inline_data[].data`），
+/// 其余 part 走 adk-core 原 serde（FunctionCall.args 等任意 JSON 不误伤）。
+/// 读路径（`deserialize_parts`）：把 base64 字符串解回 u8 数字数组后交 adk-core
+/// untagged `Part` 反序列化；存量数字数组原样通过（双读兼容，存量行不回溯）。
+///
+/// 协议边界：纯内部存储面（`meta` 列），wire DTO / SSE / PROTOCOL_VERSION 零改动；
+/// 不删 `inline_data`（多轮视觉历史 / resume / fork 需重建模型上下文）。
+const INLINE_DATA_B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+/// 单条 inline_data 的落库 JSON（与 adk-core `InlineData`/`InlineDataPart` serde 形态
+/// 同键：`mime_type`/`data`/`uri`?/`annotations`?，仅 `data` 为 base64 字符串）。
+fn inline_data_to_json(
+    mime_type: &str,
+    data: &[u8],
+    uri: Option<&str>,
+    annotations: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let mut obj = serde_json::Map::with_capacity(4);
+    obj.insert(
+        "mime_type".to_string(),
+        serde_json::Value::String(mime_type.to_string()),
+    );
+    obj.insert(
+        "data".to_string(),
+        serde_json::Value::String(INLINE_DATA_B64.encode(data)),
+    );
+    if let Some(uri) = uri {
+        obj.insert(
+            "uri".to_string(),
+            serde_json::Value::String(uri.to_string()),
+        );
+    }
+    if let Some(annotations) = annotations {
+        obj.insert("annotations".to_string(), annotations.clone());
+    }
+    serde_json::Value::Object(obj)
+}
+
+/// 单个 `Part` → 落库 JSON（InlineData/FunctionResponse 的 inline 字节 base64 字符串化，
+/// 其余 part 原样 serde）。键形与 adk-core `Part` serde 权威形态一一对应
+/// （`Part::FunctionResponse` 带 `rename_all = "camelCase"` → `functionResponse` 键；
+/// `FunctionResponseData`/`InlineDataPart` 无 rename → snake_case 键）。
+fn part_to_meta_json(part: &Part) -> serde_json::Result<serde_json::Value> {
+    match part {
+        Part::InlineData {
+            mime_type,
+            data,
+            uri,
+            annotations,
+        } => Ok(inline_data_to_json(
+            mime_type,
+            data,
+            uri.as_deref(),
+            annotations.as_ref(),
+        )),
+        Part::FunctionResponse {
+            function_response,
+            id,
+            annotations,
+        } => {
+            let mut fr = serde_json::Map::with_capacity(4);
+            fr.insert(
+                "name".to_string(),
+                serde_json::Value::String(function_response.name.clone()),
+            );
+            fr.insert("response".to_string(), function_response.response.clone());
+            if !function_response.inline_data.is_empty() {
+                let items = function_response
+                    .inline_data
+                    .iter()
+                    .map(|d| {
+                        inline_data_to_json(
+                            &d.mime_type,
+                            &d.data,
+                            d.uri.as_deref(),
+                            d.annotations.as_ref(),
+                        )
+                    })
+                    .collect();
+                fr.insert("inline_data".to_string(), serde_json::Value::Array(items));
+            }
+            if !function_response.file_data.is_empty() {
+                fr.insert(
+                    "file_data".to_string(),
+                    serde_json::to_value(&function_response.file_data)?,
+                );
+            }
+            let mut obj = serde_json::Map::with_capacity(3);
+            obj.insert(
+                "functionResponse".to_string(),
+                serde_json::Value::Object(fr),
+            );
+            if let Some(id) = id {
+                obj.insert("id".to_string(), serde_json::Value::String(id.clone()));
+            }
+            if let Some(annotations) = annotations {
+                obj.insert("annotations".to_string(), annotations.clone());
+            }
+            Ok(serde_json::Value::Object(obj))
+        }
+        other => serde_json::to_value(other),
+    }
+}
+
+/// `RowMeta.parts` 写路径序列化（`#[serde(serialize_with)]`）。
+fn serialize_parts<S: Serializer>(parts: &[Part], serializer: S) -> Result<S::Ok, S::Error> {
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        out.push(part_to_meta_json(part).map_err(S::Error::custom)?);
+    }
+    serde_json::Value::Array(out).serialize(serializer)
+}
+
+/// 把单条 part 的落库 JSON 归一化为 adk-core `Part` 反序列化可吃的数字数组形态：
+/// 新行 base64 字符串 → 解码回 u8 数字数组；存量行数字数组/其它形态原样留给 serde 校验。
+fn normalize_part_json(part: &mut serde_json::Value) -> Result<(), String> {
+    let Some(obj) = part.as_object_mut() else {
+        return Ok(());
+    };
+    // Part::InlineData（untagged 顶层形态）：{mime_type, data, uri?, annotations?}
+    if obj.contains_key("mime_type")
+        && let Some(data) = obj.get_mut("data")
+    {
+        decode_inline_data_field(data)?;
+    }
+    // Part::FunctionResponse（camelCase）：functionResponse.inline_data[].data
+    if let Some(items) = obj
+        .get_mut("functionResponse")
+        .and_then(|v| v.as_object_mut())
+        .and_then(|fr| fr.get_mut("inline_data"))
+        .and_then(|v| v.as_array_mut())
+    {
+        for item in items {
+            if let Some(data) = item.as_object_mut().and_then(|o| o.get_mut("data")) {
+                decode_inline_data_field(data)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `data` 字段：字符串按 base64 解码回 u8 数字数组；非字符串（存量数字数组等）不动。
+fn decode_inline_data_field(data: &mut serde_json::Value) -> Result<(), String> {
+    let serde_json::Value::String(encoded) = data else {
+        return Ok(());
+    };
+    let bytes = INLINE_DATA_B64
+        .decode(encoded.as_str())
+        .map_err(|e| format!("inline_data.data base64 解码失败: {e}"))?;
+    *data = serde_json::Value::Array(bytes.into_iter().map(serde_json::Value::from).collect());
+    Ok(())
+}
+
+/// `RowMeta.parts` 读路径反序列化（`#[serde(deserialize_with)]`）：双读兼容。
+fn deserialize_parts<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Part>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let serde_json::Value::Array(items) = value else {
+        return Err(D::Error::custom("RowMeta.parts 不是数组"));
+    };
+    let mut normalized = Vec::with_capacity(items.len());
+    for mut item in items {
+        normalize_part_json(&mut item).map_err(D::Error::custom)?;
+        normalized.push(item);
+    }
+    serde_json::from_value(serde_json::Value::Array(normalized)).map_err(D::Error::custom)
+}
+
+/// 原始 `meta["parts"]` JSON → `Part` 列表（双读兼容：存量数字数组与新行 base64 字符串
+/// 同源等价）；畸形元素跳过（不阻断整条）。绕过 `RowMeta` 结构体、直读 `meta.parts`
+/// JSON 的消费方（如 subagent fork 的未闭合尾部配对判定）必须经本函数，不得直接
+/// `serde_json::from_value::<Part>`——否则新行 base64 形态解析失败会被误判为缺应答。
+pub fn parts_from_meta_json(parts: &serde_json::Value) -> Vec<Part> {
+    parts
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let mut v = item.clone();
+                    normalize_part_json(&mut v).ok()?;
+                    serde_json::from_value::<Part>(v).ok()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// 事件种类判定（§4.1 映射表；run 生命周期事件由 agent 层显式构造，不经本函数）。
