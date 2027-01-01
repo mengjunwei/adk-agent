@@ -818,3 +818,31 @@ async fn health_check_and_invalid_identifiers() {
         .is_err()
     );
 }
+
+/// item 316 G7（B-3）：框架适配桥 save 写 `origin=4`（ORIGIN_FRAMEWORK_ARTIFACT）+
+/// `display_name`（原件名）；用户级作用域 session NULL、会话级绑定会话。
+#[tokio::test]
+async fn adapter_save_writes_framework_origin_and_display_name() {
+    use attachments::artifact::ORIGIN_FRAMEWORK_ARTIFACT;
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+    let (adk, _inner, db, tenant, owner, _team, session) = setup().await;
+    let (t, u, s) = (tenant.to_string(), owner.to_string(), session.to_string());
+    adk.save(fs_req(&t, &u, &s, "My Report.txt", text("fw"), None))
+        .await
+        .unwrap_or_else(|e| panic!("适配器保存失败: {e}"));
+    let rows = db_entities::attachments::Entity::find()
+        .filter(db_entities::attachments::Column::TenantId.eq(tenant))
+        .order_by_asc(db_entities::attachments::Column::CreatedAt)
+        .all(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查 attachments 行失败: {e}"));
+    assert!(!rows.is_empty(), "保存应落 attachments 行");
+    let last = rows.last().unwrap_or_else(|| panic!("应至少一行"));
+    assert_eq!(last.origin, ORIGIN_FRAMEWORK_ARTIFACT, "适配桥 origin=4");
+    assert_eq!(
+        last.display_name.as_deref(),
+        Some("My_Report.txt"),
+        "display_name = sanitize 后原件名"
+    );
+    assert_eq!(last.session_id, Some(session), "会话级保存绑定会话");
+}

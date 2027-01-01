@@ -106,8 +106,11 @@ async fn appended_migration_down_up_roundtrip() {
         .await
         .unwrap_or_else(|e| panic!("迁移失败: {e}"));
     let total = Migrator::migrations().len();
-    assert_eq!(total, 23, "迁移链 23 层（追加 board_target_text）");
-    // 仅回滚追加迁移 itself（down(1)=回退末层 m23，no-op：列型不回退，表数据不丢）
+    assert_eq!(
+        total, 24,
+        "迁移链 24 层（追加 board_target_text 后再追加 attachment_library）"
+    );
+    // 仅回滚末层（down(1)=当前末层 m20270101_000001_attachment_library；board 表不受影响）
     Migrator::down(db.conn(), Some(1))
         .await
         .unwrap_or_else(|e| panic!("回滚末层失败: {e:?}"));
@@ -132,7 +135,7 @@ async fn appended_migration_down_up_roundtrip() {
         .await
         .map(|v| v.len())
         .unwrap_or(0);
-    assert_eq!(applied, 23, "重放后已应用迁移数应回到 23");
+    assert_eq!(applied, 24, "重放后已应用迁移数应回到 24");
 }
 
 #[test]

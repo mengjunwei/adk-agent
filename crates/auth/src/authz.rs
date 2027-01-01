@@ -23,7 +23,8 @@ const CACHE_TTL_SECS: u64 = 30;
 const EPOCH_TTL_SECS: u64 = 24 * 3600;
 
 /// `grants.subject_type` 取值：本引擎只产生、只认 user(1)。
-const SUBJECT_TYPE_USER: i16 = 1;
+/// （item 316 G7：http-api 的 S1 协作臂 `R` SQL 镜像复用同一常量，防字面量漂移。）
+pub const SUBJECT_TYPE_USER: i16 = 1;
 
 /// 实例级授权关系：可查看（含被共享资源的读路径）。
 pub const RELATION_VIEWER: &str = "viewer";

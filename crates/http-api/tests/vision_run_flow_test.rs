@@ -384,6 +384,40 @@ impl Rig {
         v["data"]["id"].as_str().unwrap_or_default().to_string()
     }
 
+    /// 上传真 PDF（multipart）→ (UploadAck.id, 字节数)。item 316 G2 非图锚用例。
+    async fn upload_pdf(&self) -> (String, usize) {
+        let boundary = "----visionpdf";
+        let pdf: &[u8] = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n";
+        let mut body: Vec<u8> = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\ncontent-disposition: form-data; name=\"file\"; filename=\"report.pdf\"\r\ncontent-type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(pdf);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/teams/{}/uploads", self.team))
+            .header("authorization", &self.token)
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body))
+            .unwrap_or_else(|e| panic!("上传请求构造失败: {e}"));
+        let resp = self.send(req).await;
+        assert_eq!(resp.status(), StatusCode::OK, "上传 200");
+        let v = Self::body_json(resp).await;
+        assert_eq!(v["data"]["kind"], 2, "sniff 判文档类");
+        assert_eq!(v["data"]["mime"], "application/pdf");
+        (
+            v["data"]["id"].as_str().unwrap_or_default().to_string(),
+            pdf.len(),
+        )
+    }
+
     /// POST /run（带附件）→ SSE 帧列表（终态帧在内）。
     async fn run_with_attachments(
         &self,
@@ -456,6 +490,7 @@ async fn read_sse_frames(resp: axum::response::Response) -> Vec<(String, serde_j
 async fn vision_run_flow_full_chain_and_gate() {
     vision_positive_leg().await;
     non_vision_gate_leg().await;
+    non_image_anchor_leg().await;
 }
 
 async fn vision_positive_leg() {
@@ -595,6 +630,113 @@ async fn non_vision_gate_leg() {
         mock.recorded().len(),
         0,
         "入口门在模型调用前拒绝，零 provider 流量"
+    );
+
+    llm::test_support::reset_default();
+    rig.cleanup().await;
+}
+
+/// item 316 G2 非图注锚（T-2 / 验收 12）：上传 PDF → run（vision 模型，非图不触
+/// D1 图门）→ 模型请求的 PDF InlineData 带 annotations{fileId,mime,size,digest}、
+/// **uri=None**（OpenAI convert PDF 文件名红线）、无 adkVision 键；与落库
+/// session_events USER 行 meta.parts 同形（G6 反向锚判据可命中）。
+async fn non_image_anchor_leg() {
+    let mock = Arc::new(llm::test_support::MockLlm::new(
+        "g2-pdf-http-llm",
+        vec![vec![LlmResponse::new(
+            adk_core::Content::new("model").with_text("收到 PDF"),
+        )]],
+    ));
+    llm::test_support::install_default(mock.clone() as Arc<dyn Llm>);
+
+    let rig = Rig::new(
+        serde_json::json!({
+            "context_window": 128_000u64,
+            "vision": true,
+            "thinking": true,
+        }),
+        true,
+    )
+    .await;
+
+    let session = rig.new_session().await;
+    let (file_id, pdf_len) = rig.upload_pdf().await;
+    let frames = rig
+        .run_with_attachments(session, std::slice::from_ref(&file_id))
+        .await;
+    let terminal = frames
+        .iter()
+        .filter(|(n, _)| n == "run_finished" || n == "run_error" || n == "run_interrupted")
+        .count();
+    assert_eq!(terminal, 1, "恰一个终态帧：{frames:?}");
+    let rows = rig.run_rows(session).await;
+    assert!(
+        rows.iter().all(|r| r.state == RunState::Completed),
+        "PDF 附件 run 全部 Completed：{rows:?}"
+    );
+    let reqs = mock.recorded();
+    assert_eq!(reqs.len(), 1, "恰一次模型调用");
+    let mut saw_pdf = false;
+    for c in &reqs[0].contents {
+        for part in &c.parts {
+            if let Part::InlineData {
+                mime_type,
+                uri,
+                annotations,
+                data,
+            } = part
+                && mime_type == "application/pdf"
+            {
+                saw_pdf = true;
+                assert!(
+                    uri.is_none(),
+                    "G2 红线：非图 InlineData 不得设 uri（OpenAI PDF 文件名取 uri 末段）：{uri:?}"
+                );
+                assert_eq!(data.len(), pdf_len, "PDF 字节原样内联");
+                let ann = annotations.as_ref().unwrap_or_else(|| panic!("非图应注锚"));
+                assert_eq!(ann["fileId"], file_id);
+                assert_eq!(ann["mime"], "application/pdf");
+                assert_eq!(ann["size"], pdf_len);
+                assert_eq!(
+                    ann["digest"].as_str().unwrap_or_default().len(),
+                    64,
+                    "digest 为 sha256 hex：{ann}"
+                );
+                assert!(
+                    ann.get("adkVision").is_none(),
+                    "非图锚不得带 adkVision 键：{ann}"
+                );
+            }
+        }
+    }
+    assert!(saw_pdf, "模型请求应含 PDF InlineData part");
+
+    // 落库面：USER 行 meta.parts 同形锚（G6 session_ids_of_row 反向判据可命中）
+    let resp = rig
+        .send(rig.req(
+            Method::GET,
+            format!("/api/sessions/{session}/events"),
+            String::new(),
+        ))
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK, "events 200");
+    let v = Rig::body_json(resp).await;
+    let items = v["data"]["items"].as_array().cloned().unwrap_or_default();
+    let anchored = items.iter().any(|it| {
+        it["meta"]["parts"]
+            .as_array()
+            .map(|parts| {
+                parts.iter().any(|p| {
+                    p["mime_type"] == "application/pdf"
+                        && p.get("uri").is_none()
+                        && p["annotations"]["fileId"] == file_id
+                })
+            })
+            .unwrap_or(false)
+    });
+    assert!(
+        anchored,
+        "USER 行 meta.parts 应落非图锚（uri 缺省 + annotations.fileId）：{items:?}"
     );
 
     llm::test_support::reset_default();

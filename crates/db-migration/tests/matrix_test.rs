@@ -110,6 +110,130 @@ async fn assert_target_text_fresh(db: &db_core::Database) {
     }
 }
 
+/// item 316 G7 附件库迁移（T-5 PG 面）：回滚末层 → 造旧 schema 存量行（PG uuid/
+/// bytea/NOW()）→ 重放迁移 → 三列/两索引在位 + display_name Rust 分页回填 +
+/// origin `vision-` 启发回填（Value::Uuid/Value::BigInt 绑定在 PG 方言可用）。
+async fn assert_attachment_library_migration(db: &db_core::Database) {
+    let backend = db.backend();
+    assert_eq!(
+        backend,
+        DatabaseBackend::Postgres,
+        "附件库迁移断言仅 PG 面（MySQL 支持已下线）"
+    );
+    Migrator::down(db.conn(), Some(1))
+        .await
+        .unwrap_or_else(|e| panic!("回滚 attachment_library 失败: {e:?}"));
+    let suffix = Uuid::now_v7().simple().to_string();
+    let tenant = Uuid::now_v7();
+    let user = Uuid::now_v7();
+    let att_plain = Uuid::now_v7();
+    let att_vision = Uuid::now_v7();
+    let setup = format!(
+        "INSERT INTO tenants (id, name, created_by, status, created_at) \
+           VALUES ('{tenant}', 'g7-pg-{suffix}', NULL, 1, NOW());\
+         INSERT INTO users (id, username, password_hash, display_name, is_platform_admin, created_at) \
+           VALUES ('{user}', 'g7-pg-u-{suffix}', 'x', 'g7', false, NOW());\
+         INSERT INTO attachments (id, tenant_id, owner_user_id, session_id, kind, mime, size, object_key, digest, created_at) VALUES \
+           ('{att_plain}', '{tenant}', '{user}', NULL, 1, 'image/png', 4, \
+            'uploads/{tenant}/{user}/{att_plain}/my_photo.png', decode(repeat('00', 32), 'hex'), NOW()), \
+           ('{att_vision}', '{tenant}', '{user}', NULL, 1, 'image/png', 4, \
+            'uploads/{tenant}/{user}/{att_vision}/vision-crop-1.png', decode(repeat('00', 32), 'hex'), NOW());"
+    );
+    db.conn()
+        .execute_unprepared(&setup)
+        .await
+        .unwrap_or_else(|e| panic!("PG 旧 schema 存量行造数失败: {e}"));
+    Migrator::up(db.conn(), None)
+        .await
+        .unwrap_or_else(|e| panic!("PG 重放 attachment_library 失败: {e:?}"));
+    let applied = Migrator::get_applied_migrations(db.conn())
+        .await
+        .map(|v| v.len())
+        .unwrap_or(0);
+    assert_eq!(applied, 24, "PG 重放后 24 层全应用");
+    // 列与索引
+    let cols = db
+        .conn()
+        .query_all_raw(Statement::from_string(
+            backend,
+            "SELECT column_name FROM information_schema.columns \
+             WHERE table_schema = current_schema() AND table_name = 'attachments' \
+             AND column_name IN ('origin','display_name','team_id')"
+                .to_string(),
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("查列失败: {e}"));
+    let col_names: Vec<String> = cols
+        .iter()
+        .map(|r| r.try_get_by_index::<String>(0).unwrap_or_default())
+        .collect();
+    for c in ["origin", "display_name", "team_id"] {
+        assert!(
+            col_names.contains(&c.to_string()),
+            "PG 迁移后应有 {c} 列：{col_names:?}"
+        );
+    }
+    let idx = db
+        .conn()
+        .query_all_raw(Statement::from_string(
+            backend,
+            "SELECT indexname FROM pg_indexes WHERE tablename = 'attachments' \
+             AND indexname IN ('idx_attachments_owner_created','idx_attachments_session_created')"
+                .to_string(),
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("查索引失败: {e}"));
+    let idx_names: Vec<String> = idx
+        .iter()
+        .map(|r| r.try_get_by_index::<String>(0).unwrap_or_default())
+        .collect();
+    for i in [
+        "idx_attachments_owner_created",
+        "idx_attachments_session_created",
+    ] {
+        assert!(
+            idx_names.contains(&i.to_string()),
+            "PG 索引 {i} 在位：{idx_names:?}"
+        );
+    }
+    // 回填：display_name 分页回填 + origin 启发
+    let read_row = |id: Uuid| {
+        let sql = format!("SELECT origin, display_name FROM attachments WHERE id = '{id}'");
+        async move {
+            let row = db
+                .conn()
+                .query_one_raw(Statement::from_string(backend, sql))
+                .await
+                .unwrap_or_else(|e| panic!("读回填行失败: {e}"))
+                .unwrap_or_else(|| panic!("回填行丢失: {id}"));
+            (
+                row.try_get_by_index::<i16>(0).unwrap_or_default(),
+                row.try_get_by_index::<Option<String>>(1)
+                    .unwrap_or_default(),
+            )
+        }
+    };
+    assert_eq!(
+        read_row(att_plain).await,
+        (0, Some("my_photo.png".into())),
+        "PG 普通存量行 display_name=key 末段 / origin 0"
+    );
+    assert_eq!(
+        read_row(att_vision).await,
+        (2, Some("vision-crop-1.png".into())),
+        "PG vision- 前缀 PNG → origin 2"
+    );
+    // 清理造数（后续 down 全链前保持干净）
+    db.conn()
+        .execute_unprepared(&format!(
+            "DELETE FROM attachments WHERE id IN ('{att_plain}', '{att_vision}');\
+             DELETE FROM users WHERE id = '{user}';\
+             DELETE FROM tenants WHERE id = '{tenant}';"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("PG 造数清理失败: {e}"));
+}
+
 /// 存量表 ALTER 路径断言（PG 面；down 后表已清空，手工复刻旧 schema 后执行
 /// 迁移本体 `upgrade_statements`）：旧 UUID 行转小写标准文本 + 文本写入/检索
 /// 闭合 + 列型终态。
@@ -228,6 +352,7 @@ async fn roundtrip(cfg: config::DatabaseSection) {
     // DF-2：target 文本型新装路径断言（PG 面；MySQL 支持已下线）
     if is_pg {
         assert_target_text_fresh(&db).await;
+        assert_attachment_library_migration(&db).await;
     }
     let down = Migrator::down(db.conn(), None).await.map(|_| ()).is_ok();
     assert!(down, "矩阵库 down 可执行");

@@ -422,7 +422,9 @@ impl adk_artifact::ArtifactService for AdkArtifactAdapter {
             Some(addr.session_id)
         };
         self.inner
-            .store(
+            .store_with_origin(
+                crate::artifact::ORIGIN_FRAMEWORK_ARTIFACT,
+                None,
                 addr.tenant_id,
                 addr.user_id,
                 session,
