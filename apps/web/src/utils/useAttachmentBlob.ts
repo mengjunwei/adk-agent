@@ -56,8 +56,10 @@ interface BlobResult {
  *   释放后条目移除，下次挂载自然重新拉取；
  * - 登出 / 切换用户：tokenStore.clear()（登出、refresh 被拒、替换会话）通知本模块
  *   整体清空缓存并 revoke 全部 objectURL（见 `clearAttachmentBlobCache`），上一
- *   用户的 blob URL 不会留给下一用户；token 轮换（refresh 成功 save）不清缓存
- *   （同一用户，已就绪 objectURL 继续有效）。
+ *   用户的 blob URL 不会留给下一用户；清空前先通知在挂消费者把状态收敛为
+ *   failed 占位（url null），原地清会话（refresh 被拒）不再留下持死链的消费者；
+ *   token 轮换（refresh 成功 save）不清缓存（同一用户，已就绪 objectURL 继续
+ *   有效）。
  */
 interface BlobEntry {
   fileId: string;
@@ -139,9 +141,12 @@ function releaseEntry(entry: BlobEntry): void {
 
 /**
  * 清空共享缓存（登出 / 切换用户 / 凭据被拒）：revoke 全部已就绪 objectURL 并移除
- * 条目，在途拉取的迟到结果因条目不在缓存而丢弃。在挂消费者不自动重拉（真实登出
- * 流程随即卸载；重新挂载 / 切 fileId 时按新会话重新拉取），其后续卸载调用 release
- * 对已移除条目是幂等空操作（不会二次 revoke）。由 tokenStore.clear() 经订阅触发。
+ * 条目，在途拉取的迟到结果因条目不在缓存而丢弃。
+ * 在挂消费者先被通知收敛为 failed 占位（url 置空 + failed=true，不再持 revoked
+ * blob URL）——原地清会话（refresh 被拒、RequireAuth 不重渲染）时消费方自动回落
+ * 占位而非死图；不自动重拉（重新挂载 / 切 fileId 时按新会话重新拉取），其后续卸载
+ * 调用 release 对已移除条目是幂等空操作（不会二次 revoke）。由 tokenStore.clear()
+ * 经订阅触发（item 318 F-1）。
  */
 export function clearAttachmentBlobCache(): void {
   const entries = [...blobCache.values()];
@@ -150,9 +155,11 @@ export function clearAttachmentBlobCache(): void {
     const hadUrl = entry.url;
     entry.url = null;
     entry.loading = false;
-    entry.failed = false;
+    entry.failed = true;
     entry.pending = null;
     entry.refs = 0;
+    // 先通知在挂监听者（读到 url=null / failed=true 并写回 hook 状态），再清监听
+    notifyEntry(entry);
     entry.listeners.clear();
     if (hadUrl) URL.revokeObjectURL(hadUrl);
   }

@@ -236,4 +236,64 @@ describe('useAttachmentBlob 同 fileId 共享缓存（item 318 F1）', () => {
     expect(b.result.current.url).not.toBe(urlA);
     b.unmount();
   });
+
+  it('F-1 原地清会话（refresh 被拒 / RequireAuth 不重渲染）：在挂消费者收敛为 failed 占位，不持 dead URL', async () => {
+    tokenStore.save('token-a', 'refresh-a');
+    const blob = new Blob(['png-bytes'], { type: 'image/png' });
+    vi.stubGlobal('fetch', okFetch(blob));
+    const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const a = renderHook(() => useAttachmentBlob('file-inplace'));
+    const b = renderHook(() => useAttachmentBlob('file-inplace'));
+    await waitFor(() => {
+      expect(a.result.current.url).not.toBeNull();
+      expect(b.result.current.url).not.toBeNull();
+    });
+    const deadUrl = a.result.current.url as string;
+    // tokenStore.clear() 原地清会话（不卸载消费者）：缓存清空通知在挂监听者
+    act(() => {
+      tokenStore.clear();
+    });
+    // 缓存清空即 revoke
+    expect(revoke).toHaveBeenCalledTimes(1);
+    expect(revoke).toHaveBeenCalledWith(deadUrl);
+    // 两处在挂消费者状态立即收敛为 failed 占位：url 清空（不持 revoked blob URL）、loading 归零
+    expect(a.result.current).toEqual({ url: null, loading: false, failed: true });
+    expect(b.result.current).toEqual({ url: null, loading: false, failed: true });
+    // 卸载幂等：不二次 revoke
+    a.unmount();
+    b.unmount();
+    expect(revoke).toHaveBeenCalledTimes(1);
+  });
+
+  it('F-1 在途挂载遇原地清会话：收敛为 failed 占位，迟到成功结果被丢弃不建 URL', async () => {
+    let resolveFetch!: (v: unknown) => void;
+    const fetchMock = vi.fn().mockReturnValue(
+      new Promise((resolve) => {
+        resolveFetch = resolve;
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const create = vi.spyOn(URL, 'createObjectURL').mockImplementation(() => 'blob:late-url');
+    const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const a = renderHook(() => useAttachmentBlob('file-inplace-pending'));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    expect(a.result.current).toEqual({ url: null, loading: true, failed: false });
+    act(() => {
+      tokenStore.clear();
+    });
+    // 在挂消费者收敛为 failed 占位（不再 loading）
+    expect(a.result.current).toEqual({ url: null, loading: false, failed: true });
+    // 迟到成功结果：条目已不在缓存 → 丢弃（不建 objectURL、不把 failed 态覆盖回 url）
+    await act(async () => {
+      resolveFetch({
+        ok: true,
+        blob: () => Promise.resolve(new Blob(['late'], { type: 'image/png' })),
+      });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(create).not.toHaveBeenCalled();
+    expect(revoke).not.toHaveBeenCalled();
+    expect(a.result.current).toEqual({ url: null, loading: false, failed: true });
+    a.unmount();
+  });
 });
