@@ -1901,6 +1901,33 @@ describe('replayToItems', () => {
     expect(it.attachments?.[0]?.fileId).toBe('f-pdf');
   });
 
+  // item 316 G7 F-5（G2 前端收口回归锁）：后端注锚泛化后非图 InlineData 无 uri、
+  // 纯文件消息（无正文）回放不再整行丢弃；多非图按「文件 N」分计数。
+  it('F-5 G2 纯文件消息（无正文、非图锚、无 uri）：回放保留并产出 文件 1/文件 2', () => {
+    const items = replayToItems(
+      g2UserRow(46n, '', [
+        {
+          mime_type: 'application/pdf',
+          data: [1, 2],
+          annotations: { fileId: 'f-pdf-1', mime: 'application/pdf', size: 2 },
+        },
+        {
+          mime_type: 'application/zip',
+          data: [3, 4, 5],
+          annotations: { fileId: 'f-zip-1', mime: 'application/zip', size: 3 },
+        },
+      ]),
+    );
+    expect(items).toHaveLength(1);
+    const it = items[0];
+    if (it?.kind !== 'message' || it.role !== 'user') throw new Error('应为用户消息行');
+    expect(it.text).toBe('');
+    expect(it.attachments?.map((a) => ({ fileId: a.fileId, name: a.name, kind: a.kind }))).toEqual([
+      { fileId: 'f-pdf-1', name: '文件 1', kind: 3 },
+      { fileId: 'f-zip-1', name: '文件 2', kind: 3 },
+    ]);
+  });
+
   it('审批行双键提取：questions JSON 串数组取首项 question（unknown 相位卡 question 字段）', () => {
     const events: EventDto[] = [
       {

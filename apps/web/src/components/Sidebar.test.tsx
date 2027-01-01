@@ -47,6 +47,7 @@ function renderSidebar(initialEntries: string[] = ['/']) {
               <Route path="/" element={<div>主页空态</div>} />
               <Route path="/sessions" element={<div>会话管理页</div>} />
               <Route path="/sessions/:id" element={<div>聊天页</div>} />
+              <Route path="/attachments" element={<div>附件库页</div>} />
               <Route path="/account" element={<div>账户页</div>} />
             </Route>
           </Routes>
@@ -79,6 +80,22 @@ describe('AppSidebar（会话区退役精简版）', () => {
     expect(entry.closest('a')).toHaveAttribute('href', '/sessions');
     await userEvent.click(entry);
     expect(screen.getByText('会话管理页')).toBeInTheDocument();
+  });
+
+  it('「附件库」菜单入口：持 menu:sessions 团队可见，点击跳 /attachments 库页（item 316 G7 F-1）', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['menu:sessions'] }));
+    renderSidebar(['/attachments']);
+    const entry = screen.getByText('附件库');
+    expect(entry.closest('a')).toHaveAttribute('href', '/attachments');
+    expect(entry.closest('a')).toHaveClass('active');
+    await userEvent.click(entry);
+    expect(screen.getByText('附件库页')).toBeInTheDocument();
+  });
+
+  it('「附件库」入口无 menu:sessions 不可见', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['provider:read'] }));
+    renderSidebar();
+    expect(screen.queryByText('附件库')).not.toBeInTheDocument();
   });
 
   it('「会话」菜单入口：平台管理员（团队码源为空）可见（终验缺陷修复——聚合面入口不依赖团队上下文）', async () => {

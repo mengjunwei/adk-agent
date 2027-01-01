@@ -1,7 +1,8 @@
 // 附件展示辅助单测：大小格式化、图片形态双口径判定、Content-Disposition
 // 下载名解析（item 272 G2 回放下载链的回退链口径）。
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  downloadAttachmentFile,
   downloadNameOf,
   filenameFromDisposition,
   formatSize,
@@ -109,5 +110,56 @@ describe('downloadNameOf（item 272 G2 任务书回退链）', () => {
       'file-01800000-0000-7000-8000-000000000009',
     );
     expect(downloadNameOf('inline', 'file-2')).toBe('file-file-2');
+  });
+});
+
+// item 316 G7 F-3：下载实现自 MessageBubble 抽至 downloadAttachmentFile（库页/
+// 抽屉/回放胶囊共用）——直出语义回归锁（Bearer fetch → Blob → a[download]）。
+describe('downloadAttachmentFile（item 316 G7 F-3 抽取）', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('拉 /api/files/{id} → a[download] 下载名取 Content-Disposition filename*', async () => {
+    const anchors: HTMLAnchorElement[] = [];
+    vi.spyOn(HTMLElement.prototype, 'click').mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      anchors.push(this);
+    });
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      headers: new Headers({ 'content-disposition': `attachment; filename*=UTF-8''%E6%8A%A5%E5%91%8A.pdf` }),
+      blob: () => Promise.resolve(new Blob(['pdf'], { type: 'application/pdf' })),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    await downloadAttachmentFile('f-9');
+    expect(fetchMock).toHaveBeenCalledWith('/api/files/f-9', { headers: undefined });
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0]?.download).toBe('报告.pdf');
+    expect(anchors[0]?.href).toMatch(/^blob:/);
+  });
+
+  it('响应头缺席回退 file-{id}；!ok 抛出（调用方落失败态）', async () => {
+    const anchors: HTMLAnchorElement[] = [];
+    vi.spyOn(HTMLElement.prototype, 'click').mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      anchors.push(this);
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        headers: new Headers(),
+        blob: () => Promise.resolve(new Blob(['x'])),
+      }),
+    );
+    await downloadAttachmentFile('f-10');
+    expect(anchors[0]?.download).toBe('file-f-10');
+
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, headers: new Headers() }));
+    await expect(downloadAttachmentFile('f-11')).rejects.toThrow();
   });
 });

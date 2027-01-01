@@ -5,8 +5,8 @@ import type { MessageAttachment, MessageItem } from '@/state/chat';
 import { parseSubagentNotice } from '@/utils/subagentNotice';
 import { splitBoardInjected, type BoardEnvelope } from '@/utils/boardDigest';
 import { Icon, ICON_MAIL } from '@/components/icons';
-import { downloadNameOf, formatSize, isImageAttachment } from '@/utils/attachments';
-import { fetchFile, useAttachmentBlob } from '@/utils/useAttachmentBlob';
+import { downloadAttachmentFile, formatSize, isImageAttachment } from '@/utils/attachments';
+import { useAttachmentBlob } from '@/utils/useAttachmentBlob';
 import { normalizeStreamingNewlines } from '@/utils/markdown';
 import { copyText } from '@/utils/clipboard';
 import { msg } from '@/feedback';
@@ -302,18 +302,9 @@ function ReplayFileAttachment(props: { att: MessageAttachment }) {
     if (!fileId || busy) return;
     setBusy(true);
     try {
-      const res = await fetchFile(fileId);
-      const blob = await res.blob();
-      const name = downloadNameOf(res.headers.get('content-disposition'), fileId);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = name;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      // 点击同帧 revoke 会与下载起始抢跑（浏览器时序差异）——延迟释放
-      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      // 字节下载实现抽至 utils/attachments.downloadAttachmentFile（item 316 G7
+      // F-3）：库页卡/会话抽屉/回放胶囊三处共用同一 Content-Disposition 下载名链
+      await downloadAttachmentFile(fileId);
       setFailed(false);
     } catch {
       setFailed(true);
@@ -548,7 +539,11 @@ export function MessageBubble(props: {
     const userText = hasInjected ? injected.userText : item.text;
     const hasBubble = userText.trim().length > 0 || !!item.streaming;
     const letters = injected.envelopes;
-    if (!hasBubble && letters.length === 0) return null;
+    // item 316 G7 F-5（G2 回放收口）：纯附件消息（无正文，仅 [附件 file …] 标记行
+    // 被剥离后的空文本 + 非图 InlineData 锚）不得整行丢弃——有附件即出附件区
+    // （「文件 N」下载胶囊）；无正文无附件无来信才隐藏。
+    const hasAttachments = (item.attachments?.length ?? 0) > 0;
+    if (!hasBubble && letters.length === 0 && !hasAttachments) return null;
     return (
       <div
         className={`group/row flex flex-col items-end${pad}`}

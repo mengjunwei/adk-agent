@@ -143,6 +143,29 @@ describe('FE-5 平路径路由（/providers /projects /capabilities /members）'
   });
 });
 
+describe('附件库路由（item 316 G7 F-1：/attachments 复用 menu:sessions 门）', () => {
+  beforeEach(() => {
+    resetMe();
+  });
+  afterEach(() => {
+    tokenStore.clear();
+  });
+
+  it('平路径直达：/attachments → 附件库页', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['menu:sessions'] }));
+    renderAppAt('/attachments');
+    expect(await screen.findByRole('heading', { name: '附件库' })).toBeInTheDocument();
+    await expectLocation('/attachments');
+  });
+
+  it('无 menu:sessions → ForbiddenPage（路由级守卫 403）', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['provider:read'] }));
+    renderAppAt('/attachments');
+    expect(await screen.findByTestId('forbidden-page')).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: '附件库' })).not.toBeInTheDocument();
+  });
+});
+
 describe('FE-5 旧路径 redirect 保深链（/teams/:teamId/* → 平路径）', () => {
   beforeEach(() => {
     resetMe();

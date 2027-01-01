@@ -3,6 +3,7 @@ import { consumeSseStream, SseHttpError, type SseMessage } from '@/api/sse';
 import type {
   AccountDto,
   AskAnswerRequest,
+  AttachmentDto,
   Envelope,
   ErrorEnvelope,
   GrantDto,
@@ -73,6 +74,41 @@ export type HttpFetchInit = RequestInit & {
   /** 是否携带 Bearer（默认 true；login/refresh 自身由内部强制关闭防死循环） */
   auth?: boolean;
 };
+
+/** 库页附件列表查询（item 316 G7 F-3，GET /api/attachments）：query 按后端契约
+ * snake_case 序列化（session_id），仅传有值字段。scope 缺省=全量（省略参数）。 */
+export interface ListAttachmentsQuery {
+  /** 可见范围筛选：mine=我的 / shared=协作 / all（或省略）=全部 */
+  scope?: 'mine' | 'shared' | 'all';
+  /** attachments.kind：1 图片 / 2 文档 / 3 文件 */
+  kind?: number;
+  /** 来源类型：0..4 */
+  origin?: number;
+  /** 绑定会话精确过滤（uuid）或 'none'（未关联） */
+  session_id?: string;
+  /** 文件名关键词 */
+  q?: string;
+  /** 游标 "<rfc3339>|<uuid>" */
+  before?: string;
+  limit?: number;
+}
+
+/** 会话附件列表查询（GET /api/sessions/{id}/attachments）：无 session_id/scope。 */
+export type ListSessionAttachmentsQuery = Omit<ListAttachmentsQuery, 'session_id' | 'scope'>;
+
+/** 附件列表 query → query string（snake_case；undefined/空串省略）。 */
+function attachmentQueryString(query: ListAttachmentsQuery): string {
+  const p = new URLSearchParams();
+  if (query.scope) p.set('scope', query.scope);
+  if (query.kind !== undefined) p.set('kind', String(query.kind));
+  if (query.origin !== undefined) p.set('origin', String(query.origin));
+  if (query.session_id) p.set('session_id', query.session_id);
+  if (query.q) p.set('q', query.q);
+  if (query.before) p.set('before', query.before);
+  if (query.limit !== undefined) p.set('limit', String(query.limit));
+  const qs = p.toString();
+  return qs ? `?${qs}` : '';
+}
 
 export class ApiError extends Error {
   constructor(
@@ -298,6 +334,29 @@ export class ApiClient {
    */
   async deleteFile(id: string): Promise<void> {
     await this.httpFetch<void>(`/api/files/${id}`, { method: 'DELETE' });
+  }
+
+  /**
+   * 附件库列表（item 316 G7 S1）：GET /api/attachments——本人属主 + 我可读会话
+   * 协作臂（GLOBALVIEW 聚合，游标分页，无 total）。响应 Page<AttachmentDto>
+   * （{items, nextCursor}）；过滤参数只收窄已可见行集（服务端过滤为准）。
+   */
+  listAttachments(query: ListAttachmentsQuery = {}): Promise<Page<AttachmentDto>> {
+    return this.httpFetch(`/api/attachments${attachmentQueryString(query)}`);
+  }
+
+  /**
+   * 会话附件清单（item 316 G7 S2）：GET /api/sessions/{id}/attachments——绑定行 ∪
+   * 会话内标记行/锚候选 ∩ 可读（与 GET /api/files/{id} 同源判定）。404/403 经
+   * httpFetch 归一 ApiError 抛出；响应 Page<AttachmentDto>。
+   */
+  listSessionAttachments(
+    sessionId: string,
+    query: ListSessionAttachmentsQuery = {},
+  ): Promise<Page<AttachmentDto>> {
+    return this.httpFetch(
+      `/api/sessions/${encodeURIComponent(sessionId)}/attachments${attachmentQueryString(query)}`,
+    );
   }
 
   /**

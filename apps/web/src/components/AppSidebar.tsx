@@ -52,6 +52,16 @@ function MenuIcon({ menuKey }: { menuKey: string }) {
       </svg>
     );
   }
+  if (menuKey === 'attachments') {
+    // 附件库（item 316 G7 F-1）：叠层文件/图框母题（线性化）
+    return (
+      <svg {...common}>
+        <path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7Z" />
+        <path d="M8 12.5h5" />
+        <path d="M8 15.5h8" />
+      </svg>
+    );
+  }
   if (menuKey === 'tenants') {
     return (
       <svg {...common}>

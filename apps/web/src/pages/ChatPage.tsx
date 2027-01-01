@@ -55,7 +55,8 @@ import { resetToolExpandMemo } from '@/components/ToolCard';
 import { resetToolGroupExpandMemo } from '@/components/ToolCallGroup';
 import { resetReasoningExpandMemo } from '@/components/ReasoningRow';
 import { SessionTitle } from '@/components/SessionTitle';
-import { Icon, ICON_HAND } from '@/components/icons';
+import { SessionAttachmentsDrawer } from '@/components/SessionAttachmentsDrawer';
+import { Icon, ICON_FILE_TEXT, ICON_HAND } from '@/components/icons';
 
 // 分屏面板宽度钳制（分隔带可拖拽调宽批）：右栏占比 30%~60%——下限保父会话
 // 消息流可用（分屏是辅助视角），上限保左栏可读
@@ -133,6 +134,10 @@ function ChatInner(props: { sessionId: string }) {
   const dispatch = useChatDispatch();
   const [approvalBusy, setApprovalBusy] = useState(false);
   const [resumeBusy, setResumeBusy] = useState(false);
+  // 会话附件抽屉（item 316 G7 F-4）：顶栏「附件」按钮 + Drawer；refreshSeq 在
+  // artifact_created / run_finished 到达时递增，抽屉开启时重拉第一页
+  const [attachmentsOpen, setAttachmentsOpen] = useState(false);
+  const [attachmentsRefreshSeq, setAttachmentsRefreshSeq] = useState(0);
   // steer 提示消账稳定引用（SteerNotice 计时器依赖）
   const dismissSteerNote = useCallback(() => dispatch({ type: 'steer_note_dismiss' }), [dispatch]);
   // ── 拖拽文件入会话（对齐参照实现 Z2）──
@@ -208,7 +213,15 @@ function ChatInner(props: { sessionId: string }) {
     queueRegistry.isQueuePaused(props.sessionId),
   );
   const onRunLifecycle = useCallback(
-    (ev: SseEvent) => queueRegistry.handleStreamEvent(props.sessionId, ev),
+    (ev: SseEvent) => {
+      queueRegistry.handleStreamEvent(props.sessionId, ev);
+      // 会话附件抽屉刷新信号（item 316 G7 F-4）：artifact_created（新产物落库）
+      // 或 run 结束（run_finished）到达时递增——抽屉开启时重拉第一页（不新增
+      // SSE 事件，复用既有事件消费点）
+      if (ev.type === 'artifact_created' || ev.type === 'run_finished') {
+        setAttachmentsRefreshSeq((v) => v + 1);
+      }
+    },
     [queueRegistry, props.sessionId],
   );
   const run = useRunStream(client, props.sessionId, { onLifecycleEvent: onRunLifecycle });
@@ -984,8 +997,20 @@ function ChatInner(props: { sessionId: string }) {
         </div>
         {/* 会话设置入口退役（owner 裁定：设置页功能已全被 composer 底栏两控件
             覆盖——模型绑定+思考/审批在会话配置；页面与路由随批退役）。
-            header-right 空壳保留维持顶栏三段布局（标题居中） */}
-        <div className="header-right" />
+            header-right 挂会话附件抽屉入口（item 316 G7 F-4） */}
+        <div className="header-right">
+          <button
+            type="button"
+            className="header-link inline-flex items-center gap-1 border-0 bg-transparent text-xs"
+            data-testid="chat-attachments-btn"
+            aria-label="会话附件"
+            title="查看本会话的附件与产物"
+            onClick={() => setAttachmentsOpen(true)}
+          >
+            <Icon size={14}>{ICON_FILE_TEXT}</Icon>
+            <span>附件</span>
+          </button>
+        </div>
       </header>
       {/* board 通知条（登记项 3）：BoardMessageArrived 提示信号的最小消费——
           仅在有通知时挂载，× 关闭走 board_notice_dismiss 消账 */}
@@ -1168,6 +1193,13 @@ function ChatInner(props: { sessionId: string }) {
           </>
         ) : null}
       </div>
+      {/* 会话附件抽屉（F-4）：不占 ?child= 分屏槽位，与分屏宽度比/记忆零耦合 */}
+      <SessionAttachmentsDrawer
+        open={attachmentsOpen}
+        sessionId={props.sessionId}
+        refreshSeq={attachmentsRefreshSeq}
+        onClose={() => setAttachmentsOpen(false)}
+      />
     </div>
   );
 }
