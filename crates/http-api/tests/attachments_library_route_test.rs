@@ -1713,3 +1713,150 @@ async fn s2_session_attachments_owner_collab_nonmember_and_probe_guards() {
         "属主直读 200（列表 ⊆ 直链）"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 5. F-1 回归（安全评审 Low）：候选行先可读判定再计数（不可读候选不得挤掉可读旧行）
+// ---------------------------------------------------------------------------
+
+/// F-1 判别回归：erin（S1 editor）上传 41 个未绑定未锚定附件并在 S1 文本里植入合法
+/// 标记行（对 bob 全部 `is_readable_by=false`，且均比 X 新）；alice 在 S1 锚定的旧 PDF X
+/// 必须仍出现在 bob(viewer) 的 S1 `limit=5` 与 S2 `limit=5` 列表中（修复前 Arm C / S2
+/// Arm 2 候选先 `.limit(limit+1)` 截断窗口，被 6 条 erin 新行占满 → X 被挤出且
+/// nextCursor 提前 null）。
+#[tokio::test]
+async fn f1_unreadable_candidate_padding_does_not_evict_readable_older_rows() {
+    let org = minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let alice = org.add_account("g7-f1-alice").await;
+    org.add_team_member(alice, "team_member").await;
+    let bob = org.add_account("g7-f1-bob").await;
+    org.add_team_member(bob, "team_member").await;
+    let erin = org.add_account("g7-f1-erin").await;
+    org.add_team_member(erin, "team_member").await;
+    let alice_token = token_of(&org, "g7-f1-alice").await;
+    let bob_token = token_of(&org, "g7-f1-bob").await;
+    let erin_token = token_of(&org, "g7-f1-erin").await;
+
+    let project = seed_project(&org.state, org.tenant, org.team, org.admin_user).await;
+    let provider = seed_provider(&org.state, org.tenant, org.team, org.admin_user).await;
+    let s1 = create_session(&app, &alice_token, org.team, project, provider, "F-1 会话").await;
+    put_grants(
+        &app,
+        &alice_token,
+        org.team,
+        s1,
+        serde_json::json!([
+            { "userId": bob.to_string(), "relation": "viewer" },
+            { "userId": erin.to_string(), "relation": "editor" },
+        ]),
+    )
+    .await;
+
+    // ① X：alice 在 S1 锚定的旧 PDF（较旧，F-1 靶行）
+    let x = upload_ok(&app, &alice_token, org.team, "old-shared.pdf", PDF).await;
+    append_event(
+        &org.state,
+        s1,
+        transcript::EventKind::MESSAGE,
+        transcript::EventRole::USER,
+        note_line(&x, "application/pdf"),
+        anchor_meta(&x, "application/pdf"),
+    )
+    .await;
+
+    // ② erin（editor）上传 41 个未绑定未锚定附件（均比 X 新），并在 S1 文本植入合法标记行
+    let mut erin_ids: Vec<String> = Vec::new();
+    for i in 0..41 {
+        erin_ids
+            .push(upload_ok(&app, &erin_token, org.team, &format!("pad-{i:02}.pdf"), PDF).await);
+    }
+    let pad_text = erin_ids
+        .iter()
+        .map(|id| note_line(id, "application/pdf"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    append_event(
+        &org.state,
+        s1,
+        transcript::EventKind::MESSAGE,
+        transcript::EventRole::USER,
+        pad_text,
+        serde_json::json!({ "parts": [] }),
+    )
+    .await;
+
+    // 对照：X 对 bob 可直链下载；erin 的未锚定填充行对 bob 403（不可读候选来源）
+    assert_eq!(
+        get_status(&app, &format!("/api/files/{x}"), &bob_token).await,
+        StatusCode::OK,
+        "X 对 bob（S1 viewer）可下载"
+    );
+    assert_eq!(
+        get_status(&app, &format!("/api/files/{}", erin_ids[0]), &bob_token).await,
+        StatusCode::FORBIDDEN,
+        "erin 的未锚定填充行对 bob 不可下载"
+    );
+
+    // ③ S1：bob limit=5 列表须含 X（修复前窗口=limit+1=6 条全被 erin 新行占满 → 空且
+    // nextCursor=null）
+    let s1_data = list_ok(&app, &bob_token, "limit=5").await;
+    let s1_items = items_of(&s1_data);
+    assert_eq!(
+        s1_items.len(),
+        1,
+        "bob S1 仅 X 一条可读行（填充行被可读判定过滤、不占窗口）：{s1_data}"
+    );
+    assert_eq!(
+        s1_items[0]["id"], x,
+        "F-1：不可读候选不得挤掉较旧的可读锚定行 X：{s1_data}"
+    );
+    assert!(
+        s1_data["nextCursor"].is_null(),
+        "过滤后无更多可读行 → nextCursor null：{s1_data}"
+    );
+    // 对照：大页 limit=200 同样只含 X（填充行从不入列——列表 ⊆ 可下载不变式）
+    let s1_full = list_ok(&app, &bob_token, "limit=200").await;
+    assert_eq!(id_set(&s1_full), one(&x), "bob S1 limit=200 全集 = {{X}}");
+
+    // ④ S2 会话版同型：bob limit=5 会话附件列表须含 X
+    let (status, body) = get_json(
+        &app,
+        &format!("/api/sessions/{s1}/attachments?limit=5"),
+        &bob_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "bob S2 200: {body}");
+    let s2_items = items_of(&body["data"]);
+    assert_eq!(
+        s2_items.len(),
+        1,
+        "bob S2 仅 X 一条可读行（填充行被可读判定过滤）：{body}"
+    );
+    assert_eq!(
+        s2_items[0]["id"], x,
+        "F-1（S2）：不可读候选不得挤掉较旧的可读锚定行 X：{body}"
+    );
+    assert!(
+        body["data"]["nextCursor"].is_null(),
+        "S2 过滤后无更多可读行 → nextCursor null：{body}"
+    );
+
+    // 属主视角对照：alice S2 limit=5 亦含 X（erin 的未锚定填充行对 alice 同样不可读）
+    let (status, body_owner) = get_json(
+        &app,
+        &format!("/api/sessions/{s1}/attachments?limit=5"),
+        &alice_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "alice S2 200: {body_owner}");
+    let owner_items = items_of(&body_owner["data"]);
+    assert_eq!(
+        owner_items.len(),
+        1,
+        "alice S2 limit=5 仅 X（不可读填充行不占窗口）：{body_owner}"
+    );
+    assert_eq!(
+        owner_items[0]["id"], x,
+        "属主 alice S2 limit=5 亦须含 X：{body_owner}"
+    );
+}

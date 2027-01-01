@@ -3,11 +3,13 @@
 //! - **S1 `GET /api/attachments`**：附件库。可见集 = 本人臂（`owner=me ∧ 活租户成员`）
 //!   ∪ 绑定臂（`attachments.session_id ∈ R(me)`）∪ 锚候选臂（`R(me)` 会话内 USER 的
 //!   `MESSAGE|STEER` 标记行候选 ∩ `is_readable_by(me, admin=false)`）。三臂同 filters /
-//!   同游标 `(created_at, id) < (c_ts, c_id)` / 各取 `limit+1`，内存归并排序按 id 去重。
+//!   同游标 `(created_at, id) < (c_ts, c_id)`；Arm O/B 各取 `limit+1`，Arm C 候选行
+//!   按同一游标分批扫描、**先逐行可读判定再计数**直到凑满 `limit+1` 可读行（有界；
+//!   安全评审 F-1）；三臂内存归并排序按 id 去重。
 //! - **S2 `GET /api/sessions/{id}/attachments`**：会话附件。门 = `load_session_ctx`
 //!   （404 不存在/死租户）+ `require_read`（403）；候选 = 绑定 `session_id=S` ∪ 该会话
-//!   USER 标记行候选，逐行 `is_readable_by`（与 `GET /api/files/{id}` 同函数——不变式
-//!   「列出 ⇒ 可下载」）。
+//!   USER 标记行候选（同 Arm C 分批先可读判定再计数，F-1），逐行 `is_readable_by`
+//!   （与 `GET /api/files/{id}` 同函数——不变式「列出 ⇒ 可下载」）。
 //!
 //! `R(me)` 是 `context::load_session_ctx(...).can_read()` 的精确 SQL 镜像（见
 //! [`readable_session_predicate`]）：属主 ∪ 显式 grant viewer/editor ∪
@@ -50,6 +52,14 @@ const DEFAULT_LIMIT: u32 = 40;
 const MAX_LIMIT: u32 = 200;
 /// `q` 关键词最大字符数（>64 截断）。
 const MAX_Q_CHARS: usize = 64;
+/// 候选行分批扫描批大小下限（S1 Arm C / S2 Arm 2；安全评审 F-1）：候选行先逐行
+/// 可读判定再计数，不再以 `limit+1` 先截断候选窗口——防不可读候选（会话写权者植入
+/// 的未锚定上传标记行）把较旧的可读锚定行挤出窗口 / 使 nextCursor 提前 null。
+const CANDIDATE_SCAN_BATCH_MIN: u64 = 64;
+/// 候选扫描单请求上限（行数上限 / 批数上限——有界：候选集放大成本与安全评审 O-1
+/// 同族登记；触达上限后的残余窗口仅在候选数远超上限时可达）。
+const CANDIDATE_SCAN_MAX_ROWS: usize = 4096;
+const CANDIDATE_SCAN_MAX_BATCHES: usize = 64;
 
 // ---------------------------------------------------------------------------
 // 请求解析
@@ -170,16 +180,20 @@ impl CommonFilters {
             ));
         }
         if let Some((ts, id)) = self.cursor {
-            sel = sel.filter(
-                Condition::any().add(att::Column::CreatedAt.lt(ts)).add(
-                    Condition::all()
-                        .add(att::Column::CreatedAt.eq(ts))
-                        .add(att::Column::Id.lt(id)),
-                ),
-            );
+            sel = sel.filter(keyset_before(ts, id));
         }
         sel
     }
+}
+
+/// 复合 keyset 游标条件 `(created_at, id) < (ts, id)`（DESC 翻页同序；请求游标
+/// `before` 与候选分批循环内二次收窄共用同一形态）。
+fn keyset_before(ts: DateTime<Utc>, id: Uuid) -> Condition {
+    Condition::any().add(att::Column::CreatedAt.lt(ts)).add(
+        Condition::all()
+            .add(att::Column::CreatedAt.eq(ts))
+            .add(att::Column::Id.lt(id)),
+    )
 }
 
 fn parse_kind(raw: Option<&str>) -> util::AppResult<Option<i16>> {
@@ -510,56 +524,86 @@ async fn list_mine_inner(
         }
 
         // Arm C：R 内会话 USER 的 MESSAGE|STEER 标记行候选 → 行取数 → is_readable_by
+        //（安全评审 F-1：候选行按 (created_at, id) DESC 游标分批扫描，先逐行可读判定
+        // 再计数，凑满 limit+1 个可读行（或候选耗尽/触达扫描上限）才停——不再以
+        // `.limit(limit+1)` 先截断候选窗口，防不可读候选（会话写权者植入的未锚定上传
+        // 标记行）把较旧的可读锚定行挤出窗口 / 使 nextCursor 提前 null）。
         let cand_map = anchor_candidate_map(state, me, &manage_any).await?;
         if !cand_map.is_empty() {
             let cand_ids: Vec<Uuid> = cand_map.keys().copied().collect();
-            let r_sub = readable_sessions_subquery(me, &manage_any);
-            let sel =
-                att::Entity::find()
-                    .filter(att::Column::Id.is_in(cand_ids))
-                    // 绑定会话 ∈ R 的行由 Arm B 覆盖（绑定短路语义下二者同权）
-                    .filter(Condition::any().add(att::Column::SessionId.is_null()).add(
-                        Expr::col((att::Entity, att::Column::SessionId)).not_in_subquery(r_sub),
-                    ));
-            let mut sel = q.apply_binding(q.common.apply(state.db.backend(), sel));
-            if q.scope == Scope::Shared {
-                sel = sel.filter(att::Column::OwnerUserId.ne(me));
-            }
-            let sel = sel
-                .order_by_desc(att::Column::CreatedAt)
-                .order_by_desc(att::Column::Id)
-                .limit(fetch_n);
-            let cand_rows = sel.all(state.db.conn()).await.map_err(db_err)?;
             let artifacts = state
                 .artifacts
                 .clone()
                 .ok_or_else(|| util::AppError::Invalid("本节点未装配 attachments 能力".into()))?;
             let check = session_read_check(state, p);
-            for row in cand_rows {
-                // Arm O 已覆盖的本人行（tenant ∈ aliveMemberTenants）跳过——不重复
-                // 调判定；本人但 tenant ∉ aliveMemberTenants（离队/租户创建者非成员）
-                // 且锚在其可读会话的行保留：走 is_associated_with_readable_session
-                // 的协作臂关联判定列出（addendum §1.6 方向二完备性；死租户锚的
-                // session_ids_of_row 只在附件租户内反查，无 R 会话 → 不列）。
-                if row.owner_user_id == me && alive_tenants.contains(&row.tenant_id) {
-                    continue;
+            let batch_size = std::cmp::max(fetch_n, CANDIDATE_SCAN_BATCH_MIN);
+            let mut batch_cursor = q.common.cursor;
+            let mut kept: u64 = 0;
+            let mut scanned: usize = 0;
+            for _batch in 0..CANDIDATE_SCAN_MAX_BATCHES {
+                if kept >= fetch_n || scanned >= CANDIDATE_SCAN_MAX_ROWS {
+                    break;
                 }
-                // 逐行可读判定单源：非本人行 = is_readable_by（与 GET /api/files/{id}
-                // 同函数；admin=false 平台管理员不经列表旁路）；本人但 OwnArm 未覆盖
-                // 的行 = 协作臂关联判定（∃ 可读归属会话——含属主直通短路会把死租户锚
-                // 行错误上浮，故走 is_associated_with_readable_session）。
-                let readable = if row.owner_user_id == me {
-                    artifacts
-                        .is_associated_with_readable_session(&row, &check)
-                        .await?
-                } else {
-                    artifacts.is_readable_by(me, false, &row, &check).await?
-                };
-                if readable {
-                    if let Some(ctx_sid) = cand_map.get(&row.id) {
-                        context_of.insert(row.id, *ctx_sid);
+                let r_sub = readable_sessions_subquery(me, &manage_any);
+                let sel = att::Entity::find()
+                    .filter(att::Column::Id.is_in(cand_ids.clone()))
+                    // 绑定会话 ∈ R 的行由 Arm B 覆盖（绑定短路语义下二者同权）
+                    .filter(Condition::any().add(att::Column::SessionId.is_null()).add(
+                        Expr::col((att::Entity, att::Column::SessionId)).not_in_subquery(r_sub),
+                    ));
+                let mut sel = q.apply_binding(q.common.apply(state.db.backend(), sel));
+                if q.scope == Scope::Shared {
+                    sel = sel.filter(att::Column::OwnerUserId.ne(me));
+                }
+                if let Some((ts, id)) = batch_cursor {
+                    sel = sel.filter(keyset_before(ts, id));
+                }
+                let sel = sel
+                    .order_by_desc(att::Column::CreatedAt)
+                    .order_by_desc(att::Column::Id)
+                    .limit(batch_size);
+                let batch = sel.all(state.db.conn()).await.map_err(db_err)?;
+                let batch_len = batch.len() as u64;
+                let mut last_cursor: Option<(DateTime<Utc>, Uuid)> = None;
+                for row in batch {
+                    last_cursor = Some((row.created_at, row.id));
+                    scanned += 1;
+                    // Arm O 已覆盖的本人行（tenant ∈ aliveMemberTenants）跳过——不重复
+                    // 调判定；本人但 tenant ∉ aliveMemberTenants（离队/租户创建者非成员）
+                    // 且锚在其可读会话的行保留：走 is_associated_with_readable_session
+                    // 的协作臂关联判定列出（addendum §1.6 方向二完备性；死租户锚的
+                    // session_ids_of_row 只在附件租户内反查，无 R 会话 → 不列）。
+                    if row.owner_user_id == me && alive_tenants.contains(&row.tenant_id) {
+                        continue;
                     }
-                    rows.push(row);
+                    // 逐行可读判定单源：非本人行 = is_readable_by（与 GET /api/files/{id}
+                    // 同函数；admin=false 平台管理员不经列表旁路）；本人但 OwnArm 未覆盖
+                    // 的行 = 协作臂关联判定（∃ 可读归属会话——含属主直通短路会把死租户锚
+                    // 行错误上浮，故走 is_associated_with_readable_session）。
+                    let readable = if row.owner_user_id == me {
+                        artifacts
+                            .is_associated_with_readable_session(&row, &check)
+                            .await?
+                    } else {
+                        artifacts.is_readable_by(me, false, &row, &check).await?
+                    };
+                    if readable {
+                        if let Some(ctx_sid) = cand_map.get(&row.id) {
+                            context_of.insert(row.id, *ctx_sid);
+                        }
+                        rows.push(row);
+                        kept += 1;
+                        if kept >= fetch_n {
+                            break;
+                        }
+                    }
+                }
+                if batch_len < batch_size || kept >= fetch_n {
+                    break;
+                }
+                match last_cursor {
+                    Some(c) => batch_cursor = Some(c),
+                    None => break,
                 }
             }
         }
@@ -735,6 +779,8 @@ async fn list_session_inner(
     }
 
     // Arm 2：会话内 USER 标记行候选（kind ∈ ANCHOR_SCAN_KINDS 单源）→ 逐行可读判定
+    //（安全评审 F-1：与 S1 Arm C 同型——按 (created_at, id) DESC 游标分批扫描，
+    // 先逐行可读判定再计数，凑满 limit+1 可读行或候选耗尽/触达上限才停）
     {
         let texts: Vec<Option<String>> = se::Entity::find()
             .select_only()
@@ -757,30 +803,57 @@ async fn list_session_inner(
             }
         }
         if !cand_ids.is_empty() {
-            let sel = att::Entity::find()
-                .filter(att::Column::Id.is_in(cand_ids))
-                // 绑定 S 的行已由 Arm 1 覆盖（session_id NULL 或 ≠ S 才留 Arm 2）
-                .filter(
-                    Condition::any()
-                        .add(att::Column::SessionId.is_null())
-                        .add(att::Column::SessionId.ne(sid)),
-                );
-            let sel = common.apply(state.db.backend(), sel);
-            let sel = sel
-                .order_by_desc(att::Column::CreatedAt)
-                .order_by_desc(att::Column::Id)
-                .limit(fetch_n);
-            let cand_rows = sel.all(state.db.conn()).await.map_err(db_err)?;
             let check = session_read_check(state, p);
-            for row in cand_rows {
-                // 单源可读判定（与 GET /api/files/{id} 同函数）：本人/管理员直通；
-                // 协作者沿锚/绑定查找可读会话（G2 后非图上传与 STEER 附件亦放行）；
-                // 伪造标记行/非协作者/跨租户锚 false → 不列
-                if artifacts
-                    .is_readable_by(me, p.is_platform_admin, &row, &check)
-                    .await?
-                {
-                    rows.push(row);
+            let batch_size = std::cmp::max(fetch_n, CANDIDATE_SCAN_BATCH_MIN);
+            let mut batch_cursor = common.cursor;
+            let mut kept: u64 = 0;
+            let mut scanned: usize = 0;
+            for _batch in 0..CANDIDATE_SCAN_MAX_BATCHES {
+                if kept >= fetch_n || scanned >= CANDIDATE_SCAN_MAX_ROWS {
+                    break;
+                }
+                let sel = att::Entity::find()
+                    .filter(att::Column::Id.is_in(cand_ids.clone()))
+                    // 绑定 S 的行已由 Arm 1 覆盖（session_id NULL 或 ≠ S 才留 Arm 2）
+                    .filter(
+                        Condition::any()
+                            .add(att::Column::SessionId.is_null())
+                            .add(att::Column::SessionId.ne(sid)),
+                    );
+                let mut sel = common.apply(state.db.backend(), sel);
+                if let Some((ts, id)) = batch_cursor {
+                    sel = sel.filter(keyset_before(ts, id));
+                }
+                let sel = sel
+                    .order_by_desc(att::Column::CreatedAt)
+                    .order_by_desc(att::Column::Id)
+                    .limit(batch_size);
+                let batch = sel.all(state.db.conn()).await.map_err(db_err)?;
+                let batch_len = batch.len() as u64;
+                let mut last_cursor: Option<(DateTime<Utc>, Uuid)> = None;
+                for row in batch {
+                    last_cursor = Some((row.created_at, row.id));
+                    scanned += 1;
+                    // 单源可读判定（与 GET /api/files/{id} 同函数）：本人/管理员直通；
+                    // 协作者沿锚/绑定查找可读会话（G2 后非图上传与 STEER 附件亦放行）；
+                    // 伪造标记行/非协作者/跨租户锚 false → 不列
+                    if artifacts
+                        .is_readable_by(me, p.is_platform_admin, &row, &check)
+                        .await?
+                    {
+                        rows.push(row);
+                        kept += 1;
+                        if kept >= fetch_n {
+                            break;
+                        }
+                    }
+                }
+                if batch_len < batch_size || kept >= fetch_n {
+                    break;
+                }
+                match last_cursor {
+                    Some(c) => batch_cursor = Some(c),
+                    None => break,
                 }
             }
         }
