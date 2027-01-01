@@ -772,7 +772,10 @@ export function MessageList(props: {
   }, [renderItems, totalSize, virtualizer]);
 
   // 轮次跳转：msgId → 渲染行 index → scrollToIndex 顶到容器上沿 + turn-flash 1.4s
-  //（JS 侧 1.5s 清 class，对齐参考实现时序）；跳转即离开贴底，粘滞关闭防拉回
+  //（JS 侧 1.5s 清 class，对齐参考实现时序）；跳转落点确实离底才关闭粘滞防拉回。
+  // 短会话（内容不足一屏 max=0 不可滚动）与落点距底 ≤ 阈值时视口仍在贴底窗口内：
+  // 不置 atBottom=false——否则 scrollToIndex 写同值 0 不触发 scroll 事件（短会话会
+  // 留下常驻幽灵「滚动到底」钮且 pinnedRef 停在 false），落点贴底时也会闪一帧钮。
   useEffect(() => {
     const jump = props.turnJump;
     if (!jump) return;
@@ -780,8 +783,19 @@ export function MessageList(props: {
     if (ri < 0) return;
     const row = renderItems[ri];
     if (!row) return;
-    pinnedRef.current = false;
-    setAtBottom(false);
+    const el = parentRef.current;
+    const landing = virtualizer.getOffsetForIndex(ri, 'start')?.[0];
+    const maxOffset = el ? el.scrollHeight - el.clientHeight : 0;
+    const awayFromBottom =
+      maxOffset > 1 && landing !== undefined && maxOffset - landing > STICK_THRESHOLD;
+    if (awayFromBottom) {
+      pinnedRef.current = false;
+      setAtBottom(false);
+    } else if (!pinnedRef.current) {
+      // 落点已在贴底窗口内（或内容不可滚动）：跳到即重贴，钮不闪现
+      pinnedRef.current = true;
+      setAtBottom(true);
+    }
     virtualizer.scrollToIndex(ri, { align: 'start' });
     setFlashRow(row.key);
     if (flashTimerRef.current) clearTimeout(flashTimerRef.current);

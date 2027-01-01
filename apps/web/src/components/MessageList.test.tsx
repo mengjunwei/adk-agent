@@ -1027,6 +1027,107 @@ describe('MessageList 贴底跟随状态机（item 313）', () => {
     await waitFor(() => expect(el.scrollTop).toBe(1600)); // 2100 - 500
     expect(screen.queryByTestId('scroll-to-bottom')).not.toBeInTheDocument();
   });
+
+  // ---- 评审 L1：轮次导航离底判定（短会话 max=0 不留幽灵钮；落点贴底不闪钮）----
+  describe('轮次导航贴底口径（评审 L1）', () => {
+    let originalOffsets: PropertyDescriptor | undefined;
+    beforeEach(() => {
+      originalOffsets = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight');
+      Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+        configurable: true,
+        get(this: HTMLElement) {
+          return this.hasAttribute('data-index') ? 100 : (originalOffsets?.get?.call(this) ?? 0);
+        },
+      });
+    });
+    afterEach(() => {
+      if (originalOffsets) {
+        Object.defineProperty(HTMLElement.prototype, 'offsetHeight', originalOffsets);
+      }
+    });
+    /** 虚拟器 sizer 高度（内联 style.height = getTotalSize()）——与真实 DOM
+     * scrollHeight 同口径，保证 mock 的流总高与虚拟测量一致。 */
+    const sizerHeight = (el: HTMLElement) =>
+      Number.parseFloat((el.firstElementChild as HTMLElement | null)?.style.height ?? '0') || 0;
+
+    it('短会话（max=0 不可滚动）点轮次导航：不显幽灵回底钮、贴底粘滞保持（后续增高仍跟随）', () => {
+      const geo = { sh: 500 }; // clientHeight = 500 → max = 0（内容不足一屏）
+      const items: UiItem[] = [msg('u1', 'user'), msg('a1')];
+      const { container, rerender } = render(<MessageList items={items} />);
+      const el = container.querySelector('[data-testid="message-list"]') as HTMLElement;
+      mockGeometry(el, () => geo.sh, 500);
+      // 点轮次导航：跳转落点 0 与当前 scrollTop 0 同值——scrollToIndex 写同值不触发
+      // scroll 事件（旧窄修前无条件 setAtBottom(false) 会留下常驻幽灵钮）
+      rerender(<MessageList items={items} turnJump={{ msgId: 'u1', seq: 1 }} />);
+      expect(screen.queryByTestId('scroll-to-bottom')).not.toBeInTheDocument();
+      // 粘滞仍为 true：后续内容增高自动回底（若 pinnedRef 停在 false 则停在 0）
+      geo.sh = 1200;
+      rerender(
+        <MessageList
+          items={[msg('u1', 'user'), msg('a1'), msg('a2'), msg('a3')]}
+          turnJump={{ msgId: 'u1', seq: 1 }}
+        />,
+      );
+      expect(el.scrollTop).toBe(700); // 1200 - 500
+      expect(screen.queryByTestId('scroll-to-bottom')).not.toBeInTheDocument();
+    });
+
+    it('长会话点轮次跳转到贴底窗口内：落点钳到流末，不显钮、保持贴底', () => {
+      const longItems: UiItem[] = Array.from({ length: 28 }, (_, i) => msg(`m${i + 1}`));
+      longItems.push(msg('u-last', 'user'), msg('a-last'));
+      const { container, rerender } = render(<MessageList items={longItems} />);
+      const el = container.querySelector('[data-testid="message-list"]') as HTMLElement;
+      mockGeometry(el, () => sizerHeight(el), 500);
+      expect(sizerHeight(el)).toBeGreaterThan(500);
+      el.scrollTop = el.scrollHeight - 500; // 贴底
+      fireEvent.scroll(el);
+      expect(el.scrollTop).toBeGreaterThan(80);
+      // 跳到倒数第二个用户轮（行 28，align start：目标 start 已越过 max → 钳到流末）
+      rerender(<MessageList items={longItems} turnJump={{ msgId: 'u-last', seq: 1 }} />);
+      expect(el.scrollTop).toBe(el.scrollHeight - 500);
+      expect(screen.queryByTestId('scroll-to-bottom')).not.toBeInTheDocument();
+      // 落点在贴底窗口内 → 粘滞保持：后续追加仍跟随到新的流末
+      rerender(
+        <MessageList
+          items={[...longItems, msg('a-more')]}
+          turnJump={{ msgId: 'u-last', seq: 1 }}
+        />,
+      );
+      expect(el.scrollTop).toBe(sizerHeight(el) - 500);
+      expect(screen.queryByTestId('scroll-to-bottom')).not.toBeInTheDocument();
+    });
+
+    it('长会话点轮次跳到远离底部：显钮并断开粘滞（新内容不拉回）', () => {
+      // 12 个完整轮次（user + assistant，各带隐式状态头）——全部恒显、行数充足
+      const longItems: UiItem[] = [];
+      for (let i = 1; i <= 12; i += 1) {
+        longItems.push(msg(`u${i}`, 'user'), msg(`a${i}`));
+      }
+      const { container, rerender } = render(<MessageList items={longItems} />);
+      const el = container.querySelector('[data-testid="message-list"]') as HTMLElement;
+      mockGeometry(el, () => sizerHeight(el), 500);
+      expect(sizerHeight(el)).toBeGreaterThan(500);
+      el.scrollTop = el.scrollHeight - 500; // 贴底
+      fireEvent.scroll(el);
+      const bottom = el.scrollTop;
+      expect(bottom).toBeGreaterThan(80);
+      rerender(<MessageList items={longItems} turnJump={{ msgId: 'u1', seq: 1 }} />);
+      // 跳到首个用户轮：落点确离底 > 阈值 → 出钮、粘滞断开
+      const jumped = el.scrollTop;
+      expect(bottom - jumped).toBeGreaterThan(80);
+      expect(screen.getByTestId('scroll-to-bottom')).toBeInTheDocument();
+      fireEvent.scroll(el); // 跳转写入落地的 scroll 事件（真浏览器异步派发）
+      // 跳转离底后不劫持：内容增高仍停在跳转落点
+      rerender(
+        <MessageList
+          items={[...longItems, msg('u13', 'user'), msg('a13')]}
+          turnJump={{ msgId: 'u1', seq: 1 }}
+        />,
+      );
+      expect(el.scrollTop).toBe(jumped);
+      expect(screen.getByTestId('scroll-to-bottom')).toBeInTheDocument();
+    });
+  });
 });
 
 describe('MessageList 回放孤儿与空气泡', () => {
