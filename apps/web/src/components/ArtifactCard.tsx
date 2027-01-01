@@ -66,17 +66,52 @@ function sizeText(size?: number): string | null {
   return `${s} B`;
 }
 
-export function ArtifactCard(props: { item: ArtifactItem }) {
-  const { item } = props;
-  const filename = item.filename || item.objectKey.split('/').filter(Boolean).pop() || item.objectKey;
+/** 产物展示名派生：显式 filename 优先；回放行（meta 只带工作区相对 path）回落
+ *  objectKey/path 末段（item 282 A-4 产物条与完整卡共用同一出口）。 */
+export function artifactFilename(item: ArtifactItem): string {
+  return item.filename || item.objectKey.split('/').filter(Boolean).pop() || item.objectKey;
+}
+
+export function ArtifactCard(props: { item: ArtifactItem; compact?: boolean }) {
+  const { item, compact } = props;
+  const filename = artifactFilename(item);
   const shortDigest = item.digest.slice(0, 12);
-  const isImage = (item.mime ?? '').startsWith('image/');
+  const isImage = (item.mime ?? '').toLowerCase().startsWith('image/');
   const hasFile = Boolean(item.fileId);
   // 图片预览 objectURL（共享通道 useAttachmentBlob：Bearer fetch → blob，卸载
   // revoke；下载链接同 objectURL——失败静默回落纯展示卡）
   const { url } = useAttachmentBlob(item.fileId);
   // 放大查看模态（item 282 A-2：共享 ImageLightbox——不再 target=_blank 开新标签）
   const [zoomed, setZoomed] = useState(false);
+  // 紧凑变体（item 282 A-4：turn 产物条复用——图标 + 文件名 + 下载钮；无外框
+  // 卡面/元信息/预览，图片缩略图由产物条 grid 承载，此处供非图产物与图片回落）
+  if (compact) {
+    return (
+      <div
+        className="flex max-w-[240px] min-w-0 items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--tool-bg)] px-2 py-1 text-xs [box-shadow:var(--shadow-sm)]"
+        data-testid="artifact-compact"
+        title={filename}
+      >
+        <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded bg-[var(--accent-dim)] text-[var(--accent)]">
+          <ArtifactIcon mime={item.mime} />
+        </span>
+        <span className="min-w-0 flex-1 truncate font-semibold text-[var(--text-h)]">
+          {filename}
+        </span>
+        {hasFile && url ? (
+          <a
+            href={url}
+            download={filename}
+            className="shrink-0 cursor-pointer rounded-[var(--radius-sm)] border border-[var(--border)] px-1.5 py-0.5 text-[11px] text-[var(--muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+            data-testid="artifact-compact-download"
+            title="下载产物"
+          >
+            下载
+          </a>
+        ) : null}
+      </div>
+    );
+  }
   return (
     <div
       className="my-1.5 max-w-[88%] overflow-hidden rounded-[var(--radius)] border border-[var(--border)] border-l-[3px] border-l-[var(--accent)] bg-[var(--tool-bg)] text-sm [box-shadow:var(--shadow-sm),var(--edge-hi)]"

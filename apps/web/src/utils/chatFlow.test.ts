@@ -1,6 +1,11 @@
 // 会话流渲染编排纯函数测试：噪声过滤 + 相邻折叠分组边界。
 import { describe, expect, it } from 'vitest';
-import { deriveRenderItems, formatLiveElapsed, formatWorkDuration, isMediaRow } from '@/utils/chatFlow';
+import {
+  deriveRenderItems,
+  formatLiveElapsed,
+  formatWorkDuration,
+  isAlwaysVisibleRow,
+} from '@/utils/chatFlow';
 import type { UiItem } from '@/state/chat';
 
 function tool(
@@ -1089,9 +1094,9 @@ describe('deriveRenderItems 思考行与摘要组（参照 Vhn / Jhn / l2e 尾�
   });
 });
 
-describe('deriveRenderItems 图片媒体行折叠豁免（item 282 A-1 / D-282-1 仅图片类）', () => {
-  function head(id: string): UiItem {
-    return { kind: 'turn_head', id, state: 'done', durationMs: 45_000 };
+describe('deriveRenderItems 产物/带图工具行折叠豁免（item 282 A-4：全部产物恒显）', () => {
+  function head(id: string, state: 'done' | 'running' = 'done'): UiItem {
+    return { kind: 'turn_head', id, state, durationMs: 45_000 };
   }
   const B64 = 'A'.repeat(200);
   function imgArtifact(id: string): UiItem {
@@ -1116,6 +1121,39 @@ describe('deriveRenderItems 图片媒体行折叠豁免（item 282 A-1 / D-282-1
       mime: 'text/markdown',
       size: 300,
       fileId: 'file-2',
+    };
+  }
+  function pdfArtifact(id: string): UiItem {
+    return {
+      kind: 'artifact',
+      id,
+      objectKey: '',
+      digest: 'd'.repeat(64),
+      filename: 'report.pdf',
+      mime: 'application/pdf',
+      size: 900,
+      fileId: 'file-4',
+    };
+  }
+  function codeArtifact(id: string): UiItem {
+    return {
+      kind: 'artifact',
+      id,
+      objectKey: '',
+      digest: 'd'.repeat(64),
+      filename: 'main.rs',
+      mime: 'text/x-rust',
+      size: 120,
+      fileId: 'file-5',
+    };
+  }
+  function bareArtifact(id: string): UiItem {
+    // 旧事件形态：mime 缺席
+    return {
+      kind: 'artifact',
+      id,
+      objectKey: 'uploads/t1/u1/out.bin',
+      digest: 'd'.repeat(64),
     };
   }
   function shotTool(id: string): UiItem {
@@ -1152,7 +1190,7 @@ describe('deriveRenderItems 图片媒体行折叠豁免（item 282 A-1 / D-282-1
     };
   }
 
-  it('完成轮不展开：图片产物卡恒显（history 落位），非图产物仍折叠', () => {
+  it('完成轮不展开：全部产物（图片/非图）恒显（history 落位）；≥2 产物轮次末尾挂产物条', () => {
     const items = [
       head('th1'),
       msg('u1', 'user', '裁一张图'),
@@ -1161,14 +1199,32 @@ describe('deriveRenderItems 图片媒体行折叠豁免（item 282 A-1 / D-282-1
       msg('a1', 'assistant', '处理完成'),
     ];
     const collapsed = deriveRenderItems(items);
-    // 收起态只留：用户行、状态头、图片产物卡、最终正文、操作条（md 产物折进历史）
-    expect(collapsed.map((r) => r.key)).toEqual(['u1', 'th1', 'art-img', 'a1', 'th1:actions']);
-    const art = collapsed.find((r) => r.key === 'art-img');
-    expect(art?.kind).toBe('single');
-    expect(art?.wrap).toMatchObject({ role: 'history', segKey: 'th1' });
+    // 收起态只留：用户行、状态头、图片/非图产物卡、最终正文、产物条、操作条
+    expect(collapsed.map((r) => r.key)).toEqual([
+      'u1',
+      'th1',
+      'art-img',
+      'art-md',
+      'a1',
+      'th1:artifacts',
+      'th1:actions',
+    ]);
+    const artImg = collapsed.find((r) => r.key === 'art-img');
+    expect(artImg?.kind).toBe('single');
+    expect(artImg?.wrap).toMatchObject({ role: 'history', segKey: 'th1' });
+    const artMd = collapsed.find((r) => r.key === 'art-md');
+    expect(artMd?.kind).toBe('single');
+    expect(artMd?.wrap).toMatchObject({ role: 'history', segKey: 'th1' });
+    // 产物条：聚合本轮 2 个产物，落在最终正文之后、操作条之前
+    const bar = collapsed.find((r) => r.kind === 'turnArtifacts');
+    expect(bar?.kind).toBe('turnArtifacts');
+    if (bar?.kind === 'turnArtifacts') {
+      expect(bar.items.map((it) => it.id)).toEqual(['art-img', 'art-md']);
+    }
+    expect(bar?.wrap).toMatchObject({ role: 'final', segKey: 'th1' });
     // 状态头仍可折叠（历史非空）
     expect(collapsed.find((r) => r.key === 'th1')?.wrap?.collapsible).toBe(true);
-    // 展开态：图片卡在整体块内同样只出现一次（展开/收起同源不重复）
+    // 展开态：产物卡在整体块内同样只出现一次（展开/收起同源不重复）；产物条仍在
     const expanded = deriveRenderItems(items, { expandedSegs: new Set(['th1']) });
     const block = expanded.find((r) => r.kind === 'turnBlock');
     expect(block?.kind).toBe('turnBlock');
@@ -1176,9 +1232,17 @@ describe('deriveRenderItems 图片媒体行折叠豁免（item 282 A-1 / D-282-1
       expect(block.rows.map((r) => r.key)).toEqual(['art-img', 'art-md']);
     }
     expect(expanded.filter((r) => r.key === 'art-img')).toHaveLength(0);
+    expect(expanded.filter((r) => r.kind === 'turnArtifacts')).toHaveLength(1);
+    expect(expanded.map((r) => r.key)).toEqual([
+      'u1',
+      'th1:open',
+      'a1',
+      'th1:artifacts',
+      'th1:actions',
+    ]);
   });
 
-  it('实时 ArtifactCreated 晚于最终正文（after 区竞态）：图片产物仍恒显，非图折叠', () => {
+  it('实时 ArtifactCreated 晚于最终正文（after 区竞态）：产物卡与产物条均恒显', () => {
     const items = [
       head('th1'),
       msg('u1', 'user', '做图'),
@@ -1187,15 +1251,31 @@ describe('deriveRenderItems 图片媒体行折叠豁免（item 282 A-1 / D-282-1
       mdArtifact('art-md-late'),
     ];
     const collapsed = deriveRenderItems(items);
-    expect(collapsed.map((r) => r.key)).toEqual(['u1', 'th1', 'a1', 'art-late', 'th1:actions']);
+    expect(collapsed.map((r) => r.key)).toEqual([
+      'u1',
+      'th1',
+      'a1',
+      'art-late',
+      'art-md-late',
+      'th1:artifacts',
+      'th1:actions',
+    ]);
     expect(collapsed.find((r) => r.key === 'art-late')?.wrap).toMatchObject({
       role: 'history',
       segKey: 'th1',
     });
-    expect(collapsed.some((r) => r.key === 'art-md-late')).toBe(false);
+    expect(collapsed.find((r) => r.key === 'art-md-late')?.wrap).toMatchObject({
+      role: 'history',
+      segKey: 'th1',
+    });
+    // after 区产物同样计入产物条
+    const bar = collapsed.find((r) => r.kind === 'turnArtifacts');
+    if (bar?.kind === 'turnArtifacts') {
+      expect(bar.items.map((it) => it.id)).toEqual(['art-late', 'art-md-late']);
+    }
   });
 
-  it('带图工具行恒显（screenshot 内联 / vision 产物 fileId），非图工具仍折叠', () => {
+  it('带图工具行恒显（screenshot 内联 / vision 产物 fileId），非图工具仍折叠；无产物不挂条', () => {
     const items = [
       head('th1'),
       msg('u1', 'user', '截图并裁剪'),
@@ -1215,6 +1295,7 @@ describe('deriveRenderItems 图片媒体行折叠豁免（item 282 A-1 / D-282-1
     ]);
     expect(collapsed.find((r) => r.key === 't-shot')?.wrap?.role).toBe('history');
     expect(collapsed.find((r) => r.key === 't-vision')?.wrap?.role).toBe('history');
+    expect(collapsed.some((r) => r.kind === 'turnArtifacts')).toBe(false);
     // 展开态：非图工具回到块内（同源不重复）
     const expanded = deriveRenderItems(items, { expandedSegs: new Set(['th1']) });
     const block = expanded.find((r) => r.kind === 'turnBlock');
@@ -1223,21 +1304,91 @@ describe('deriveRenderItems 图片媒体行折叠豁免（item 282 A-1 / D-282-1
     }
   });
 
-  it('isMediaRow 谓词：仅图片产物与带图工具行命中', () => {
+  it('单产物 turn 不挂产物条：图片/非图产物卡行内恒显（避免重复）', () => {
+    const imgOnly = deriveRenderItems([
+      head('th1'),
+      msg('u1', 'user', '裁一张图'),
+      imgArtifact('art-img'),
+      msg('a1', 'assistant', '完成'),
+    ]);
+    expect(imgOnly.some((r) => r.kind === 'turnArtifacts')).toBe(false);
+    expect(imgOnly.some((r) => r.key === 'art-img')).toBe(true);
+    const mdOnly = deriveRenderItems([
+      head('th1'),
+      msg('u1', 'user', '写报告'),
+      mdArtifact('art-md'),
+      msg('a1', 'assistant', '完成'),
+    ]);
+    expect(mdOnly.some((r) => r.kind === 'turnArtifacts')).toBe(false);
+    expect(mdOnly.some((r) => r.key === 'art-md')).toBe(true);
+  });
+
+  it('产物条只聚合本轮产物（跨轮不混入）；运行中挂在 working 行之前且不破坏尾部组 live', () => {
+    const twoTurns = deriveRenderItems([
+      head('th1'),
+      msg('u1', 'user', '第一轮'),
+      mdArtifact('art-1'),
+      msg('a1', 'assistant', '第一轮完成'),
+      head('th2'),
+      msg('u2', 'user', '第二轮'),
+      imgArtifact('art-2'),
+      pdfArtifact('art-3'),
+      msg('a2', 'assistant', '第二轮完成'),
+    ]);
+    const bars = twoTurns.filter((r) => r.kind === 'turnArtifacts');
+    expect(bars).toHaveLength(1);
+    if (bars[0]?.kind === 'turnArtifacts') {
+      expect(bars[0].key).toBe('th2:artifacts');
+      expect(bars[0].items.map((it) => it.id)).toEqual(['art-2', 'art-3']);
+    }
+    // 运行中：产物条在 working 行之前；尾部摘要组仍取真实内容行标 live
+    const running = deriveRenderItems([
+      head('th1', 'running'),
+      msg('u1', 'user', '边跑边产'),
+      imgArtifact('art-r1'),
+      mdArtifact('art-r2'),
+      shellTool('t-1'),
+      shellTool('t-2'),
+    ]);
+    expect(running.map((r) => r.key)).toEqual([
+      'u1',
+      'art-r1',
+      'art-r2',
+      't-1',
+      'th1:artifacts',
+      'th1-working',
+    ]);
+    const group = running.find((r) => r.kind === 'toolGroup');
+    expect(group?.kind === 'toolGroup' ? group.live : undefined).toBe(true);
+    expect(running.find((r) => r.key === 'th1:artifacts')?.wrap?.role).toBe('final');
+    expect(running.find((r) => r.key === 'th1-working')?.wrap?.gap).toBe('slot');
+  });
+
+  it('isAlwaysVisibleRow 谓词：任意 mime 产物与带图工具行命中，非产物工具行不命中', () => {
     const single = (item: UiItem) => ({ kind: 'single' as const, item, key: item.id });
-    expect(isMediaRow(single(imgArtifact('a')))).toBe(true);
-    expect(isMediaRow(single(mdArtifact('a')))).toBe(false);
-    expect(isMediaRow(single(shotTool('t')))).toBe(true);
-    expect(isMediaRow(single(visionTool('t')))).toBe(true);
-    expect(isMediaRow(single(shellTool('t')))).toBe(false);
-    expect(isMediaRow(single(head('th')))).toBe(false);
-    expect(isMediaRow(single(msg('u', 'user', 'x')))).toBe(false);
-    // 非 single 行（组/块/操作条）不命中
+    expect(isAlwaysVisibleRow(single(imgArtifact('a')))).toBe(true);
+    expect(isAlwaysVisibleRow(single(mdArtifact('a')))).toBe(true);
+    expect(isAlwaysVisibleRow(single(pdfArtifact('a')))).toBe(true);
+    expect(isAlwaysVisibleRow(single(codeArtifact('a')))).toBe(true);
+    expect(isAlwaysVisibleRow(single(bareArtifact('a')))).toBe(true);
+    expect(isAlwaysVisibleRow(single(shotTool('t')))).toBe(true);
+    expect(isAlwaysVisibleRow(single(visionTool('t')))).toBe(true);
+    expect(isAlwaysVisibleRow(single(shellTool('t')))).toBe(false);
+    expect(isAlwaysVisibleRow(single(head('th')))).toBe(false);
+    expect(isAlwaysVisibleRow(single(msg('u', 'user', 'x')))).toBe(false);
+    // 非 single 行（组/块/操作条/产物条）不命中
     expect(
-      isMediaRow({
+      isAlwaysVisibleRow({
         kind: 'toolGroup',
         key: 'g',
         items: [shellTool('t1'), shellTool('t2')] as never,
+      }),
+    ).toBe(false);
+    expect(
+      isAlwaysVisibleRow({
+        kind: 'turnArtifacts',
+        key: 'b',
+        items: [imgArtifact('a1'), mdArtifact('a2')] as never,
       }),
     ).toBe(false);
   });

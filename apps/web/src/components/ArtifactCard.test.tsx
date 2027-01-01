@@ -133,4 +133,38 @@ describe('ArtifactCard 产物卡（批 4 完整形态）', () => {
     });
     expect(screen.queryByTestId('artifact-preview')).not.toBeInTheDocument();
   });
+
+  it('compact 变体（item 282 A-4 产物条复用）：图标+文件名+下载钮，无预览/元信息/全卡外框', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        blob: () => Promise.resolve(new Blob(['text'], { type: 'text/markdown' })),
+      }),
+    );
+    render(
+      <ArtifactCard
+        item={{
+          ...item,
+          id: 'a-c',
+          filename: 'notes.md',
+          mime: 'text/markdown',
+          size: 300,
+          fileId: 'file-c',
+        }}
+        compact
+      />,
+    );
+    const compact = screen.getByTestId('artifact-compact');
+    expect(compact).toHaveTextContent('notes.md');
+    expect(screen.queryByTestId('artifact-card')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('artifact-preview')).not.toBeInTheDocument();
+    expect(screen.queryByText(/产物已生成/)).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByTestId('artifact-compact-download')).toHaveAttribute(
+        'download',
+        'notes.md',
+      );
+    });
+  });
 });
