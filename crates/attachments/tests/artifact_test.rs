@@ -601,6 +601,75 @@ async fn read_in_session_allows_collaborator_with_write_access() {
     );
 }
 
+/// item 282 B-3：read_in_session_with_filename 带展示名变体——授权判定与
+/// read_in_session 完全同源（属主直读/D5 协作者放行/第三方 403/不存在 NotFound），
+/// 文件名取对象 key 末段（上传 sanitize + 小写化形态）。
+#[tokio::test]
+async fn read_in_session_with_filename_shares_auth_and_returns_object_name() {
+    let (svc, tenant, owner, db, _team) = setup_full().await;
+    let collab = seed_second_user(&db, tenant).await;
+    let bytes = b"\x89PNG\r\n\x1a\nb3".to_vec();
+    let dto = svc
+        .store(tenant, owner, None, "Report Final.PNG", bytes.clone())
+        .await
+        .unwrap_or_else(|e| panic!("上传失败: {e}"));
+    let id = Uuid::parse_str(&dto.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
+
+    // 属主直读：字节/mime/文件名（sanitize 空白→'_' + normalize_key 小写）
+    let (got, mime, filename) = svc
+        .read_in_session_with_filename(owner, false, id, owner, true)
+        .await
+        .unwrap_or_else(|e| panic!("属主带名读应放行: {e}"));
+    assert_eq!(got, bytes);
+    assert_eq!(mime, "image/png");
+    assert_eq!(filename, "report_final.png");
+    // D5 协作者 + 会话写权放行；无写权拒绝
+    let (_, _, name_d5) = svc
+        .read_in_session_with_filename(collab, false, id, owner, true)
+        .await
+        .unwrap_or_else(|e| panic!("D5 代操作带名读应放行: {e}"));
+    assert_eq!(name_d5, "report_final.png");
+    assert!(
+        svc.read_in_session_with_filename(collab, false, id, owner, false)
+            .await
+            .is_err(),
+        "无会话写权不放大"
+    );
+    // 第三方（既非属主也非会话代操作）：无会话写权拒绝；有会话写权（D5 协作者）
+    // 则按「附件属主==会话属主」放行——与 read_in_session 同一判定面。
+    let third = seed_second_user(&db, tenant).await;
+    assert!(
+        svc.read_in_session_with_filename(third, false, id, owner, false)
+            .await
+            .is_err(),
+        "第三方无会话写权读他人附件应拒绝"
+    );
+    let (_, _, name_collab) = svc
+        .read_in_session_with_filename(third, false, id, owner, true)
+        .await
+        .unwrap_or_else(|e| panic!("D5 会话可写协作者带名读应放行: {e}"));
+    assert_eq!(name_collab, "report_final.png");
+    // 反向：会话属主读第三方上传的附件仍拒绝（不给枚举放大面）
+    let third_file = svc
+        .store(tenant, third, None, "third.bin", b"x".to_vec())
+        .await
+        .unwrap_or_else(|e| panic!("第三方上传失败: {e}"));
+    let third_id = Uuid::parse_str(&third_file.id).unwrap_or_else(|e| panic!("id 解析: {e}"));
+    assert!(
+        svc.read_in_session_with_filename(owner, false, third_id, owner, true)
+            .await
+            .is_err(),
+        "附件属主≠会话属主≠请求者不放行"
+    );
+    // 不存在附件 → 拒绝（与 Forbidden 同为 Err，由上层统一文案）
+    assert!(
+        svc.read_in_session_with_filename(owner, false, Uuid::now_v7(), owner, true)
+            .await
+            .is_err(),
+        "不存在附件应拒绝"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // item 282 G6 协作者读（read_with_filename_for_session_reader）：附件归属会话
 // 可读者放行 / 孤儿与伪造文本拒绝——会话可读判定由调用方注入（单源=http-api

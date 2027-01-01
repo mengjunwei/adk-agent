@@ -45,6 +45,8 @@ use uuid::Uuid;
 
 use attachments::artifact::ArtifactService;
 
+use crate::tool_workspace::write_tool_result_copy;
+
 /// 编辑工具产物 PNG 编码上限（与 screenshot inline 预算同档；确定性编辑产物
 /// 通常小于源图——超限拒绝并指路缩小裁剪/区域）。
 const EDIT_OUTPUT_BUDGET_BYTES: usize = 4 * 1024 * 1024;
@@ -570,9 +572,26 @@ async fn store_edited(
         .map_err(|e| adk_tool_error("tool.vision.store_failed", e.to_string()))?;
     // 工作区副本落盘（服务端工具进程直写，不经 shell/不给沙盒凭证）：写失败
     // warn 旁路——attachments/对象存储仍是权威存储（fileId/digest 不变）。
+    // 落盘 helper 与 B-3 附件工具共用（item 282 tool_workspace：逐段符号链接
+    // 拒绝 + canonical 包含断言 + 原子写）。
     let workspace_path = match (workspace_root, png_for_workspace) {
         (Some(root), Some(bytes)) => {
-            write_workspace_copy(&root, ctx.session_id(), &filename, &bytes)
+            match write_tool_result_copy(
+                &root,
+                ctx.session_id(),
+                std::slice::from_ref(&filename),
+                &bytes,
+            ) {
+                Ok(rel) => Some(rel),
+                Err(error) => {
+                    tracing::warn!(
+                        session = %ctx.session_id(),
+                        error = %error,
+                        "[vision] 工作区副本落盘失败（旁路，不阻断工具）"
+                    );
+                    None
+                }
+            }
         }
         _ => None,
     };
@@ -585,7 +604,7 @@ async fn store_edited(
         // B-2：最终回复内嵌图约定（wire 零改——纯文本 markdown，adk-attachment://
         // 与用户贴图 InlineData uri 锚同 scheme；前端 MdImage 解析拉取）。
         "markdown": format!("![{filename}](adk-attachment://{})", ack.id),
-        "note": "产物已自动展示给用户（产物卡）；需要内嵌到回复时把 markdown 字段原样写进正文；沙盒内不要请求 /api/files（无用户登录凭证，必为 401）；不要重画或按坐标重建产物图；若响应含 path，工作区副本可直接用工具/命令读取。",
+        "note": "产物已自动展示给用户（产物卡）；需要内嵌到回复时把 markdown 字段原样写进正文；沙盒内不要请求 /api/files（无用户登录凭证，必为 401）；不要重画或按坐标重建产物图；若响应含 path，工作区副本可直接用工具/命令读取。需要把用户上传的图片/文件放到工作区供沙盒处理时，调用 save_attachment_to_workspace 工具（fileId 取消息中的 [附件 file …] 标记）获取 path。",
     });
     if let Some(rel) = workspace_path
         && let Some(obj) = out.as_object_mut()
@@ -593,58 +612,6 @@ async fn store_edited(
         obj.insert("path".into(), Value::String(rel));
     }
     Ok(out)
-}
-
-/// 会话 id 路径片段净化（只留 ASCII 字母数字/`-`/`_`，超 64 截断——与
-/// tools::tool_results 会话目录命名同口径；防路径穿越/非法字符）。
-fn sanitize_session_part(raw: &str) -> String {
-    let s: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(64)
-        .collect();
-    if s.is_empty() { "anon".into() } else { s }
-}
-
-/// 编辑产物工作区副本（item 282 B-1）：写 `<root>/.tool-results/{sid}/{filename}`，
-/// 返回工作区相对路径（统一 `/` 分隔）——`.tool-results` 是框架排除区（不进
-/// git 回写/检查点）、跨 run 保留、沙盒授权根内可读。建目录/写盘失败 warn
-/// 旁路返回 None（不阻断工具主链）。
-fn write_workspace_copy(
-    root: &std::path::Path,
-    session_key: &str,
-    filename: &str,
-    png: &[u8],
-) -> Option<String> {
-    let dir = root
-        .join(".tool-results")
-        .join(sanitize_session_part(session_key));
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        tracing::warn!(
-            dir = %dir.display(),
-            error = %e,
-            "[vision] 工作区副本建目录失败（旁路，不阻断工具）"
-        );
-        return None;
-    }
-    let abs = dir.join(filename);
-    if let Err(e) = std::fs::write(&abs, png) {
-        tracing::warn!(
-            path = %abs.display(),
-            error = %e,
-            "[vision] 工作区副本落盘失败（旁路，不阻断工具）"
-        );
-        return None;
-    }
-    abs.strip_prefix(root)
-        .ok()
-        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
 }
 
 /// 数字宽容读取（owner 口径「数字字符串宽容 coerce」）：JSON 数字直取；数字
@@ -1328,6 +1295,12 @@ mod tests {
         assert_eq!((w, h), (4, 6), "工作区副本应为裁剪后 4×6 PNG");
         let note = out["note"].as_str().unwrap_or_default();
         assert!(note.contains("path"), "note 应指路工作区副本 path: {note}");
+        // item 282 B-3 措辞同步：用户上传的图/文件需要工作区副本时指向新工具
+        // （fileId 取 [附件 file …] 标记）——沙盒仍无凭证、不走 /api/files。
+        assert!(
+            note.contains("save_attachment_to_workspace") && note.contains("[附件 file"),
+            "note 应指路用户上传附件经 save_attachment_to_workspace 保存到工作区: {note}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

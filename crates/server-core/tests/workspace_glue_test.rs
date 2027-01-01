@@ -1972,3 +1972,194 @@ async fn vision_edit_artifact_lands_in_session_worktree_tool_results() {
 
     hook(&fx.glue).release(&sid_str);
 }
+
+// ── item 282 B-3 装配面：save_attachment_to_workspace 落会话 worktree ──
+// `.tool-results/{sid}/`（复用 B-1 同款 workspace glue 注入；attachments feature
+// 门控）。校验：响应相对 path、真实 worktree 内落盘字节一致、path 落在沙盒会话
+// 可写授权根（writable[0]=会话 worktree）之内——沙盒 shell 按相对 path 可读。
+
+#[cfg(feature = "attachments")]
+#[tokio::test]
+async fn save_attachment_lands_in_session_worktree_tool_results() {
+    use adk_core::{CallbackContext, Content, ReadonlyContext, ToolContext, Toolset};
+    use server_core::attachment_tools::{AttachmentToolDeps, register_attachment_tools};
+
+    workspace::ensure_git_available().unwrap_or_else(|e| panic!("git 自检失败: {e}"));
+    let fx = fixture().await;
+    let sid = Uuid::now_v7();
+    seed_session(&fx, sid, fx.project).await;
+    let sid_str = sid.to_string();
+    acquire(&fx.glue, &sid_str).await;
+
+    struct AttachmentTestCtx {
+        app: String,
+        user: String,
+        session: String,
+    }
+    impl ReadonlyContext for AttachmentTestCtx {
+        fn invocation_id(&self) -> &str {
+            "t"
+        }
+        fn agent_name(&self) -> &str {
+            "t"
+        }
+        fn user_id(&self) -> &str {
+            &self.user
+        }
+        fn app_name(&self) -> &str {
+            &self.app
+        }
+        fn session_id(&self) -> &str {
+            &self.session
+        }
+        fn branch(&self) -> &str {
+            ""
+        }
+        fn user_content(&self) -> &Content {
+            static EMPTY: std::sync::OnceLock<Content> = std::sync::OnceLock::new();
+            EMPTY.get_or_init(|| Content::new("user"))
+        }
+    }
+    impl CallbackContext for AttachmentTestCtx {
+        fn artifacts(&self) -> Option<Arc<dyn adk_core::Artifacts>> {
+            None
+        }
+    }
+    #[async_trait::async_trait]
+    impl ToolContext for AttachmentTestCtx {
+        fn function_call_id(&self) -> &str {
+            "t-call"
+        }
+        fn actions(&self) -> adk_core::EventActions {
+            adk_core::EventActions::default()
+        }
+        fn set_actions(&self, _actions: adk_core::EventActions) {}
+        async fn search_memory(
+            &self,
+            _query: &str,
+        ) -> adk_core::Result<Vec<adk_core::MemoryEntry>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let storage = transcript::storage::ObjectStorage::new(&config::StorageSection {
+        backend: "local".into(),
+        endpoint: fx
+            .root
+            .join("attachment-obj")
+            .to_string_lossy()
+            .into_owned(),
+        bucket: String::new(),
+        ..Default::default()
+    })
+    .unwrap_or_else(|e| panic!("storage: {e}"));
+    let artifacts = Arc::new(attachments::artifact::ArtifactService::new(
+        storage,
+        fx.db.as_ref().clone(),
+    ));
+    // 装配同款注入：workspace_glue 即 SessionRootResolver。
+    let deps = Arc::new(
+        AttachmentToolDeps::new(Arc::clone(&artifacts), fx.db.as_ref().clone())
+            .with_root_resolver(resolver(&fx.glue)),
+    );
+    let mut reg = tools::ToolRegistry::new().with_name("attachment-assembly");
+    register_attachment_tools(&mut reg, Arc::clone(&deps));
+
+    let rctx: Arc<dyn ReadonlyContext> = Arc::new(AttachmentTestCtx {
+        app: fx.tenant.to_string(),
+        user: fx.owner.to_string(),
+        session: sid_str.clone(),
+    });
+    let tools = reg
+        .tools(rctx)
+        .await
+        .unwrap_or_else(|e| panic!("枚举注册工具失败: {e}"));
+    let save = tools
+        .into_iter()
+        .find(|t| t.name() == "save_attachment_to_workspace")
+        .unwrap_or_else(|| panic!("save_attachment_to_workspace 应已注册"));
+    let ctx: Arc<dyn ToolContext> = Arc::new(AttachmentTestCtx {
+        app: fx.tenant.to_string(),
+        user: fx.owner.to_string(),
+        session: sid_str.clone(),
+    });
+
+    let payload = b"attachment-bytes-for-sandbox-shell".to_vec();
+    let ack = artifacts
+        .store(
+            fx.tenant,
+            fx.owner,
+            Some(sid),
+            "Report Final.txt",
+            payload.clone(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("上传: {e}"));
+    let out = save
+        .execute(
+            ctx,
+            serde_json::json!({
+                "fileId": ack.id,
+                "path": "inbox/Report Final.txt",
+            }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("save 执行: {e}"));
+
+    let rel = out
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| panic!("应带相对 path: {out}"));
+    assert_eq!(
+        rel,
+        format!(".tool-results/{sid}/inbox/Report_Final.txt"),
+        "path 应为 .tool-results/{{sid}}/ 下消毒后相对形态: {rel}"
+    );
+    assert!(
+        !rel.contains('\\') && !rel.starts_with('/') && !rel.contains(':'),
+        "path 必须相对且 `/` 分隔（宿主绝对根零出面）: {rel}"
+    );
+    // 真实 worktree 内落盘且字节 = 附件原字节
+    let wt = wt_dir(&fx, fx.project, sid);
+    let abs = wt.join(rel);
+    assert!(
+        abs.is_file(),
+        "附件副本应落真实会话 worktree 内: {}",
+        abs.display()
+    );
+    assert_eq!(
+        std::fs::read(&abs).unwrap_or_else(|e| panic!("读副本: {e}")),
+        payload,
+        "落盘字节应等于附件原字节"
+    );
+    // 返回 path 落在沙盒会话可写授权根（writable[0]=worktree）之内——shell 按
+    // 相对 path 可读（.tool-results 位于可写根内部；legacy `.tool-results` 亦在
+    // 只读授权面，见本文件 read_grant_surface_is_narrowed_to_consumer_subtrees）。
+    let exec = approval::sandbox::SandboxShellExecutor::with_workspace_root(
+        fx.glue.legacy_root().to_path_buf(),
+    )
+    .with_root_resolver(resolver(&fx.glue));
+    let roots = exec
+        .resolved_roots_for(Some(&sid_str))
+        .unwrap_or_else(|e| panic!("resolved_roots_for: {e}"));
+    let abs_canon = abs
+        .canonicalize()
+        .unwrap_or_else(|e| panic!("canonicalize: {e}"));
+    assert!(
+        roots.writable.iter().any(|w| abs_canon.starts_with(w)),
+        "落点应在沙盒可写授权根内（shell 可读）: {} vs {:?}",
+        abs.display(),
+        roots.writable
+    );
+    assert_eq!(
+        out["filename"], "Report_Final.txt",
+        "filename 为末段消毒名: {out}"
+    );
+    assert_eq!(
+        out["size"].as_u64(),
+        Some(payload.len() as u64),
+        "size = 字节数: {out}"
+    );
+
+    hook(&fx.glue).release(&sid_str);
+}

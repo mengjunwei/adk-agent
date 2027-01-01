@@ -63,6 +63,10 @@ pub async fn serve(cfg: config::AppConfig, shutdown: CancellationToken) -> AppRe
     }
 }
 
+/// 附件落工作区工具（item 282 B-3）：`save_attachment_to_workspace`——attachments
+/// feature 在场即挂（不依赖 vision feature/开关：用户上传的非图文件同是目标场景）。
+#[cfg(feature = "attachments")]
+pub mod attachment_tools;
 pub mod board_dispatch;
 #[cfg(feature = "cluster")]
 pub mod cluster_setup;
@@ -70,6 +74,9 @@ pub mod native_setup;
 #[cfg(feature = "screenshot")]
 pub mod screenshot;
 pub mod tool_hooks;
+/// 工具产物落会话 worktree `.tool-results/{session}/` 共用 helper（B-1/B-3 同源）。
+#[cfg(any(feature = "vision", feature = "attachments"))]
+pub(crate) mod tool_workspace;
 #[cfg(feature = "vision")]
 pub mod vision_guard;
 #[cfg(feature = "vision")]
@@ -624,6 +631,25 @@ pub(crate) async fn build_domain_services(
         #[cfg(feature = "vision")]
         if let Some(deps) = &vision_tool_deps {
             vision_tools::register_vision_tools(&mut reg, Arc::clone(deps));
+        }
+        // item 282 B-3：附件落工作区工具（user 上传图/文件 → 会话 worktree
+        // `.tool-results/{sid}/`；沙盒 shell 按相对 path 本地处理）。装配锚与
+        // vision B-1 同源（workspace glue 作 SessionRootResolver 注入）；attachments
+        // feature 恒在默认面（域无独立 kill switch——能力位随 attachments 上报）。
+        #[cfg(feature = "attachments")]
+        if let Some(artifacts) = &artifacts {
+            attachment_tools::register_attachment_tools(
+                &mut reg,
+                Arc::new(
+                    attachment_tools::AttachmentToolDeps::new(
+                        Arc::clone(artifacts),
+                        db.as_ref().clone(),
+                    )
+                    .with_root_resolver(
+                        Arc::clone(&workspace_glue) as Arc<dyn tools::SessionRootResolver>
+                    ),
+                ),
+            );
         }
         reg
     };
