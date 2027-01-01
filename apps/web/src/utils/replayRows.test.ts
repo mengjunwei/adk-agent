@@ -97,13 +97,88 @@ function frWithInline(
   return { functionResponse: { name: 'screenshot', response, inline_data: inline }, id: 'fc-1' };
 }
 
-describe('inlineImageOf inline_data 首图解析（item 282 C-1）', () => {
+describe('inlineImageOf inline_data 首图解析（item 282 C-1，C-3 双读 number[]/base64 字符串）', () => {
   it('snake_case 首图：number[] 字节 → base64（PNG 魔数字节正确）', () => {
     const png = [137, 80, 78, 71];
     expect(inlineImageOf({ inline_data: [{ mime_type: 'image/png', data: png }] })).toEqual({
       mimeType: 'image/png',
       base64: 'iVBORw==',
     });
+  });
+
+  it('C-3 新行：data 为 base64 字符串直接使用；与同字节 number[] 形态结果一致', () => {
+    // PNG 魔数 8 字节的 STANDARD base64（padding '=' 合法）
+    const pngB64 = 'iVBORw0KGgo=';
+    expect(inlineImageOf({ inline_data: [{ mime_type: 'image/png', data: pngB64 }] })).toEqual({
+      mimeType: 'image/png',
+      base64: pngB64,
+    });
+    // 双读等价：存量 number[] 路径编码结果 == 新行 base64 直读结果
+    const pngBytes = [137, 80, 78, 71, 13, 10, 26, 10];
+    expect(inlineImageOf({ inline_data: [{ mime_type: 'image/png', data: pngBytes }] })).toEqual(
+      inlineImageOf({ inline_data: [{ mime_type: 'image/png', data: pngB64 }] }),
+    );
+    // camelCase 形态 + 跳过前置非图项同样适用字符串 data
+    expect(
+      inlineImageOf({
+        inlineData: [
+          { mimeType: 'application/pdf', data: 'JVBERi0=' },
+          { mimeType: 'image/jpeg', data: 'AQI=' },
+        ],
+      }),
+    ).toEqual({ mimeType: 'image/jpeg', base64: 'AQI=' });
+  });
+
+  it('C-3 大 base64 字符串直用（不再重编码/分块），输出与输入逐字一致', () => {
+    const big = btoa('A'.repeat(40_000));
+    expect(big.length).toBeGreaterThan(0x8000);
+    const img = inlineImageOf({ inline_data: [{ mime_type: 'image/png', data: big }] });
+    expect(img).toEqual({ mimeType: 'image/png', base64: big });
+    // 与 number[] 大数组分块路径产物一致（双读同源）
+    const bytes = Array.from({ length: 40_000 }, () => 65);
+    expect(inlineImageOf({ inline_data: [{ mime_type: 'image/png', data: bytes }] })).toEqual(img);
+  });
+
+  it('C-3 字符串异常形态防御：空串/非法 base64/错位 padding/空白/错位长度一律 null', () => {
+    const badStrings = [
+      '', // 空串（对应空数组语义）
+      'abc', // 长度非 4 对齐（既有 malformed 用例延续）
+      'QQ', // 未 padding（后端 STANDARD 恒带 padding）
+      'not base64!', // 非法字符
+      '====', // 纯 padding
+      'AB=C', // padding 内嵌
+      'A===', // 超长 padding
+      'iVBORw==\n', // 尾部换行
+      ' iVBORw==', // 前导空白
+      'iVBORw== ', // 尾部空白
+    ];
+    for (const data of badStrings) {
+      expect(
+        inlineImageOf({ inline_data: [{ mime_type: 'image/png', data }] }),
+        `data=${JSON.stringify(data)}`,
+      ).toBeNull();
+    }
+    // 非 string / 非数组 data（number/object/null）同样 malformed
+    for (const data of [42, {}, { length: 4 }, null, true]) {
+      expect(inlineImageOf({ inline_data: [{ mime_type: 'image/png', data }] })).toBeNull();
+    }
+    // 首个字符串 malformed 时继续看后续合法项（字符串/数组混合形态）
+    expect(
+      inlineImageOf({
+        inline_data: [
+          { mime_type: 'image/png', data: 'abc' },
+          { mime_type: 'image/png', data: [65] },
+        ],
+      }),
+    ).toEqual({ mimeType: 'image/png', base64: 'QQ==' });
+    expect(
+      inlineImageOf({
+        inline_data: [
+          { mime_type: 'image/png', data: [1, 'x'] },
+          { mime_type: 'image/png', data: 'QQ==' },
+        ],
+      }),
+    ).toEqual({ mimeType: 'image/png', base64: 'QQ==' });
   });
 
   it('跳过非图项取首个 image/* 项；camelCase inlineData / mimeType 兼容', () => {
@@ -172,6 +247,25 @@ describe('codecPartsOf / codecResultsOf 内联图 UI 视图（item 282 C-1）', 
     const results = codecResultsOf(meta);
     expect(results[0]?.uiResponse).toMatchObject({ base64: 'iVBORw==', mimeType: 'image/png' });
     expect(results[0]?.response).toEqual({ width: 8, height: 8, path: 'a.png' });
+  });
+
+  it('C-3 字符串 data 形态：uiResponse 同形注入 {base64, mimeType}，原始 response 不污染', () => {
+    const meta = rowMeta([
+      frWithInline([{ mime_type: 'image/png', data: 'iVBORw==' }], { width: 8, height: 8 }),
+    ]);
+    const part = codecPartsOf(meta)[0];
+    expect(part?.type).toBe('result');
+    if (part?.type === 'result') {
+      expect(part.response).toEqual({ width: 8, height: 8 });
+      expect(part.uiResponse).toEqual({
+        width: 8,
+        height: 8,
+        base64: 'iVBORw==',
+        mimeType: 'image/png',
+      });
+    }
+    const results = codecResultsOf(meta);
+    expect(results[0]?.uiResponse).toMatchObject({ base64: 'iVBORw==', mimeType: 'image/png' });
   });
 
   it('response 非对象（字符串/null）：uiResponse 只含 {base64, mimeType}', () => {
@@ -336,6 +430,101 @@ describe('userAttachmentRefsOf 附件轻引用（item 272 G2 泛化：不再限 
     expect(refs).toHaveLength(2);
     expect(refs[0]).toMatchObject({ fileId: 'f-1', size: 2, kind: 1 });
     expect(refs[1]).toMatchObject({ fileId: 'f-2', size: 5, kind: 3 });
+  });
+
+  it('C-3 双读：data 为 base64 字符串时 size 回退=解码字节数（与同字节 number[] 一致）', () => {
+    const refs = userAttachmentRefsOf(
+      rowMeta([
+        {
+          mime_type: 'image/png',
+          data: 'iVBORw==', // 8 字符 / 2 padding → 4 字节
+          annotations: { fileId: 'f-str-1' },
+        },
+        {
+          mime_type: 'image/png',
+          data: 'iVBORw0KGgo=', // 12 字符 / 1 padding → 8 字节
+          annotations: { fileId: 'f-str-2' },
+        },
+        {
+          mime_type: 'application/pdf',
+          data: 'QUFB', // 4 字符 / 0 padding → 3 字节
+          annotations: { fileId: 'f-str-3' },
+        },
+        {
+          mime_type: 'image/png',
+          data: [137, 80, 78, 71, 13, 10, 26, 10], // number[] 存量：原 data.length
+          annotations: { fileId: 'f-arr' },
+        },
+      ]),
+    );
+    expect(refs).toHaveLength(4);
+    expect(refs[0]).toMatchObject({ fileId: 'f-str-1', size: 4, kind: 1 });
+    expect(refs[1]).toMatchObject({ fileId: 'f-str-2', size: 8, kind: 1 });
+    expect(refs[2]).toMatchObject({ fileId: 'f-str-3', size: 3, kind: 3 });
+    expect(refs[3]).toMatchObject({ fileId: 'f-arr', size: 8, kind: 1 });
+    // 字符串与同字节 number[] 双读 size 等价
+    const strRef = userAttachmentRefsOf(
+      rowMeta([{ mime_type: 'image/png', data: 'iVBORw==', annotations: { fileId: 'same' } }]),
+    );
+    const arrRef = userAttachmentRefsOf(
+      rowMeta([
+        {
+          mime_type: 'image/png',
+          data: [137, 80, 78, 71],
+          annotations: { fileId: 'same' },
+        },
+      ]),
+    );
+    expect(strRef[0]?.size).toBe(arrRef[0]?.size);
+  });
+
+  it('C-3 双读：大 base64 字符串（40000 字节）size=解码长度；异常字符串回退 0', () => {
+    const big = btoa('A'.repeat(40_000));
+    const refs = userAttachmentRefsOf(
+      rowMeta([{ mime_type: 'image/png', data: big, annotations: { fileId: 'f-big' } }]),
+    );
+    expect(refs[0]?.size).toBe(40_000);
+    // 与 number[] 大数组路径一致
+    const bigArr = userAttachmentRefsOf(
+      rowMeta([
+        {
+          mime_type: 'image/png',
+          data: Array.from({ length: 40_000 }, () => 65),
+          annotations: { fileId: 'f-big' },
+        },
+      ]),
+    );
+    expect(bigArr[0]?.size).toBe(refs[0]?.size);
+
+    // 异常字符串（空串/非 4 对齐/非法字符/异常 padding）回退 0（既有非数组 data 容错语义）
+    const bad = ['', 'abc', 'not base64!', '====', 'AB=C', 'A===', 'QQ', 'iVBORw==\n'];
+    const badRefs = userAttachmentRefsOf(
+      rowMeta(
+        bad.map((data, i) => ({
+          mime_type: 'image/png',
+          data,
+          annotations: { fileId: `f-bad-${i}` },
+        })),
+      ),
+    );
+    expect(badRefs.map((r) => r.size)).toEqual(bad.map(() => 0));
+
+    // annotations.size 显式存在时恒优先（不受字符串形态/合法性影响）
+    const explicit = userAttachmentRefsOf(
+      rowMeta([
+        { mime_type: 'image/png', data: 'iVBORw==', annotations: { fileId: 'f-a', size: 99 } },
+        { mime_type: 'image/png', data: 'bad', annotations: { fileId: 'f-b', size: 7 } },
+      ]),
+    );
+    expect(explicit.map((r) => r.size)).toEqual([99, 7]);
+    // 其余非 string/array 形态仍回退 0
+    const other = userAttachmentRefsOf(
+      rowMeta([
+        { mime_type: 'image/png', data: 42, annotations: { fileId: 'f-n' } },
+        { mime_type: 'image/png', annotations: { fileId: 'f-u' } },
+      ]),
+    );
+    expect(other.map((r) => r.size)).toEqual([0, 0]);
   });
 
   it('无 fileId 锚的 part 跳过（存量行口径）；非 InlineData part 不误收', () => {

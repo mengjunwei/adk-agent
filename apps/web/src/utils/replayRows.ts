@@ -76,11 +76,15 @@ function argsTextOf(args: unknown): string {
 }
 
 /**
- * codec FunctionResponse part 的 inline_data 首图解析（item 282 C-1）：
- * adk-core InlineData 落库形态 `{mime_type, data: number[]}`（snake_case 真实
- * 形态；防御性兼看 camelCase `inlineData` / `mimeType`）。取 inline_data 数组
- * 首个 mime 以 image/ 开头且字节非空的元素；字节以 ~0x8000 分块 String.fromCharCode
- * + btoa 编码（防大数组 apply 栈溢出）。无图 / 空数组 / malformed → null。
+ * codec FunctionResponse part 的 inline_data 首图解析（item 282 C-1，C-3 双读）：
+ * adk-core InlineData 落库形态 `{mime_type, data}`（snake_case 真实形态；防御性
+ * 兼看 camelCase `inlineData` / `mimeType`）。取 inline_data 数组首个 mime 以
+ * image/ 开头且字节/文本非空的元素。`data` 双形态兼容（C-3 治理 base64 字符串化）：
+ * - string（后端新行）：标准 base64 文本，校验合法后直接使用（不重编码）；
+ * - number[]（存量行）：字节数组按 ~0x8000 分块 String.fromCharCode + btoa
+ *   编码（防大数组 apply 栈溢出）。
+ * 无图 / 空数组 / 空串 / 非法 base64 / 非数值元素等 malformed → 跳过该元素；
+ * 全部不合法 → null。
  */
 export function inlineImageOf(
   fr: Record<string, unknown>,
@@ -92,15 +96,30 @@ export function inlineImageOf(
     if (!o) continue;
     const mime = str(o['mime_type']) || str(o['mimeType']);
     if (!mime.toLowerCase().startsWith('image/')) continue;
-    const base64 = base64OfBytes(o['data']);
+    const base64 = base64OfInlineData(o['data']);
     if (!base64) continue;
     return { mimeType: mime, base64 };
   }
   return null;
 }
 
-/** number[] 字节 → base64（分块编码防栈溢出；非数值元素视为 malformed 返回 null）。 */
-function base64OfBytes(data: unknown): string | null {
+/** 标准 base64 文本形态：主体字母表 + 至多两个尾部 '='（长度 4 对齐另判——空串/错位
+ * padding/内嵌空白一律非法）。 */
+const BASE64_TEXT_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+function isBase64Text(s: string): boolean {
+  return s.length > 0 && s.length % 4 === 0 && BASE64_TEXT_RE.test(s);
+}
+
+/**
+ * inline_data.data → base64（双读）：
+ * - string：合法标准 base64 文本直接返回（后端 STANDARD engine 产物）；
+ *   空串 / 非 4 对齐 / 非法字符 / 异常 padding 视为 malformed → null；
+ * - number[]：分块编码（防栈溢出；非数值/非有限元素视为 malformed → null）；
+ * - 其余类型（number/object/null/undefined）→ null。
+ */
+function base64OfInlineData(data: unknown): string | null {
+  if (typeof data === 'string') return isBase64Text(data) ? data : null;
   if (!Array.isArray(data) || data.length === 0) return null;
   const CHUNK = 0x8000;
   let binary = '';
@@ -369,10 +388,7 @@ export function userAttachmentRefsOf(meta: unknown): UserAttachmentRef[] {
     const ann = asObject(o['annotations']);
     const fileId = ann ? str(ann['fileId']) : '';
     if (!fileId) continue;
-    const size =
-      typeof o['data'] === 'object' && o['data'] !== null && 'length' in (o['data'] as object)
-        ? Number((o['data'] as unknown[]).length ?? 0)
-        : 0;
+    const size = inlineDataByteLength(o['data']);
     out.push({
       fileId,
       mime,
@@ -381,6 +397,26 @@ export function userAttachmentRefsOf(meta: unknown): UserAttachmentRef[] {
     });
   }
   return out;
+}
+
+/**
+ * inline_data.data 字节数（C-3 治理双读，annotations.size 缺失时的回退口径）：
+ * - string（后端新行，标准 base64 文本）：解码长度 = floor(chars*3/4) − padding；
+ *   非法 base64（同 inlineImageOf 校验口径：空串/非 4 对齐/非法字符/异常 padding）
+ *   回退 0（对齐既有非数组 data 的容错语义）；
+ * - number[]（存量行）：原 data.length（沿用旧对象 length 回退口径，零语义漂移）；
+ * - 其余形态：0。
+ */
+function inlineDataByteLength(data: unknown): number {
+  if (typeof data === 'string') {
+    if (!isBase64Text(data)) return 0;
+    const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
+    return Math.floor((data.length * 3) / 4) - padding;
+  }
+  if (typeof data === 'object' && data !== null && 'length' in data) {
+    return Number((data as unknown[]).length ?? 0);
+  }
+  return 0;
 }
 
 /**
