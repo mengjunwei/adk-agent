@@ -781,6 +781,7 @@ impl ArtifactService {
             mime: ack.mime.clone(),
             size: u64::try_from(ack.size).unwrap_or_default(),
             file_id: ack.id.clone(),
+            origin: ORIGIN_WORKSPACE_ARTIFACT,
         };
         let row = transcript::NewSessionEvent {
             kind: transcript::EventKind::ARTIFACT,
@@ -795,6 +796,7 @@ impl ArtifactService {
                 "mime": ack.mime,
                 "size": ack.size,
                 "path": rel,
+                "origin": ORIGIN_WORKSPACE_ARTIFACT,
             })),
             input_tokens: None,
             output_tokens: None,
@@ -847,6 +849,7 @@ fn vision_artifact_pair(
         mime: mime.clone(),
         size,
         file_id: file_id.clone(),
+        origin: ORIGIN_VISION_ARTIFACT,
     };
     let row = transcript::NewSessionEvent {
         kind: transcript::EventKind::ARTIFACT,
@@ -861,6 +864,7 @@ fn vision_artifact_pair(
             "mime": mime,
             "size": size,
             "path": filename,
+            "origin": ORIGIN_VISION_ARTIFACT,
         })),
         input_tokens: None,
         output_tokens: None,
