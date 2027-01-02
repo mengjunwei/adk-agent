@@ -181,8 +181,8 @@ function typeAndEnter(text: string): void {
   fireEvent.keyDown(box(), { key: 'Enter' });
 }
 
-/** 显式切「排队」档（item 331 Q1：默认去向已改立即发=入队置队首——FIFO 回归
- *  语义须显式选「排队」承载；去向菜单=composer-plan-menu-*）。 */
+/** 显式切「排队」档（item 331：默认去向=注入当前轮（POST /steer 不入队）——
+ *  FIFO 回归语义须显式选「排队」承载；去向菜单=composer-plan-menu-*）。 */
 function pickQueuePlan(): void {
   fireEvent.click(screen.getByTestId('composer-plan-menu-trigger'));
   fireEvent.click(screen.getByTestId('composer-plan-menu-item-queue'));
@@ -516,7 +516,7 @@ describe('返工回归锁：4 项 High + 切回在途队列轮', () => {
 
     // 打断钮恢复、占位文案运行中
     expect(screen.getByTestId('composer-stop')).toBeInTheDocument();
-    expect((box() as HTMLTextAreaElement).placeholder).toBe('继续输入以排队后续修改');
+    expect((box() as HTMLTextAreaElement).placeholder).toBe('输入将注入当前轮');
     // 队列自有流在代管显示：未额外挂重复 GET /run/stream（无双通道双字）
     expect(m.getRunStreams('s-a').length).toBe(getRunStreamsBeforeReturn);
 

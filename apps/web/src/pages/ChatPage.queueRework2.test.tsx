@@ -184,8 +184,8 @@ function typeAndEnter(text: string): void {
   fireEvent.keyDown(box(), { key: 'Enter' });
 }
 
-/** 显式切「排队」档（item 331 Q1：默认去向已改立即发=入队置队首——FIFO 回归
- *  语义须显式选「排队」承载；去向菜单=composer-plan-menu-*）。 */
+/** 显式切「排队」档（item 331：默认去向=注入当前轮（POST /steer 不入队）——
+ *  FIFO 回归语义须显式选「排队」承载；去向菜单=composer-plan-menu-*）。 */
 function pickQueuePlan(): void {
   fireEvent.click(screen.getByTestId('composer-plan-menu-trigger'));
   fireEvent.click(screen.getByTestId('composer-plan-menu-item-queue'));

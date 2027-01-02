@@ -368,7 +368,7 @@ describe('审批挂起降噪（item 331 §三.4 页面装配）', () => {
       expect(screen.getByTestId('steer-queue-count').textContent).toContain('下轮自动处理'),
     );
     expect(screen.getAllByTestId('steer-queue-insert-now')).toHaveLength(4);
-    expect(box().placeholder).toBe('继续输入以排队后续修改');
+    expect(box().placeholder).toBe('输入将注入当前轮');
     expect(
       (screen.getByTestId('composer-plan-menu-trigger') as HTMLButtonElement).disabled,
     ).toBe(false);

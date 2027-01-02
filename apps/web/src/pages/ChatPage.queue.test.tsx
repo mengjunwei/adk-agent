@@ -174,8 +174,8 @@ function typeAndEnter(text: string): void {
   fireEvent.keyDown(box(), { key: 'Enter' });
 }
 
-/** 显式切「排队」档（item 331 Q1：默认去向已改立即发=入队置队首——本文件回归
- *  的 FIFO 队列语义须显式选「排队」承载；去向菜单=composer-plan-menu-*）。 */
+/** 显式切「排队」档（item 331：默认去向=注入当前轮（POST /steer 不入队）——本
+ *  文件回归的 FIFO 队列语义须显式选「排队」承载；去向菜单=composer-plan-menu-*）。 */
 function pickQueuePlan(): void {
   fireEvent.click(screen.getByTestId('composer-plan-menu-trigger'));
   fireEvent.click(screen.getByTestId('composer-plan-menu-item-queue'));
@@ -606,7 +606,7 @@ describe('ChatPage 本地消息队列（steer 改真实 FIFO 排队语义）', (
     expect(screen.getByTestId('message-list').textContent).toContain('前台正在回答的正文');
     expect((box() as HTMLTextAreaElement).value).toBe('前台未发草稿');
     // 前台仍在运行（输入框占位仍为运行中文案），未被后台状态覆盖成 idle
-    expect((box() as HTMLTextAreaElement).placeholder).toBe('继续输入以排队后续修改');
+    expect((box() as HTMLTextAreaElement).placeholder).toBe('输入将注入当前轮');
 
     // 后台 bg排队1 到终态后再发 bg排队2（后台 FIFO 自身推进）
     await emitStream(bgNextRun, { type: 'run_finished', runId: 'r-bg2' });

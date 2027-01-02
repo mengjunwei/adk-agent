@@ -662,10 +662,10 @@ describe('Composer 占位文案三态', () => {
     view.unmount();
     return ph;
   }
-  it('新任务「向 adk-agent 提问」/ 有历史「提出后续修改要求」/ 运行中「继续输入以排队后续修改」', () => {
+  it('新任务「向 adk-agent 提问」/ 有历史「提出后续修改要求」/ 运行中「输入将注入当前轮」', () => {
     expect(placeholderOf({})).toBe('向 adk-agent 提问');
     expect(placeholderOf({ hasHistory: true })).toBe('提出后续修改要求');
-    expect(placeholderOf({ running: true, hasHistory: true })).toBe('继续输入以排队后续修改');
+    expect(placeholderOf({ running: true, hasHistory: true })).toBe('输入将注入当前轮');
   });
 });
 
