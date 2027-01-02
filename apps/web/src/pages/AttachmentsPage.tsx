@@ -32,9 +32,11 @@ import {
   KIND_FILTER_OPTIONS,
   kindLabel,
   ORIGIN_FILTER_OPTIONS,
+  originGroupOf,
 } from '@/utils/attachmentView';
 import { formatSize } from '@/utils/attachments';
 import { formatTime } from '@/utils/format';
+import { Icon as RowIcon, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT } from '@/components/icons';
 
 /** 每页条数（与后端缺省 40 一致；游标 nextCursor 驱动加载更多） */
 const PAGE_SIZE = 40;
@@ -265,6 +267,23 @@ export function AttachmentsPage() {
 
   const meUserId = me?.user.id ?? null;
   const collabOf = (att: AttachmentDto) => isCollabAttachment(att, meUserId);
+
+  // 来源分组（item 331 UX 329 P-C）：交付面=上传(1)∪视觉产物(2)、过程面=
+  // workspace(3)∪框架(4)（默认折叠——模型工作过程的临时脚本/中间文件收纳不消失，
+  // 下载/删除照常）、其他=存量 0/未知值兜底；空组不渲染。列表端点/DTO 零改动。
+  const [processCollapsed, setProcessCollapsed] = useState(true);
+  const originSections = useMemo(() => {
+    const buckets: AttachmentDto[][] = [[], [], []];
+    for (const a of items ?? []) buckets[originGroupOf(a.origin)]!.push(a);
+    return [
+      { key: 'deliverable', title: '上传与交付', list: buckets[0]!, collapsible: false },
+      { key: 'process', title: '过程产物', list: buckets[1]!, collapsible: true },
+      { key: 'other', title: '其他', list: buckets[2]!, collapsible: false },
+    ].filter((s) => s.list.length > 0);
+  }, [items]);
+  // 来源筛选显式命中过程面（origin=3/4）时强制展开（用户点名要看过程产物，
+  // 折叠成默认态反而藏目标）
+  const processForcedOpen = origin === 3 || origin === 4;
 
   const columns: ColumnsType<AttachmentDto> = [
     {
@@ -509,33 +528,86 @@ export function AttachmentsPage() {
                 />
               )}
             </div>
-          ) : view === 'grid' ? (
-            <div
-              data-testid="attachments-grid"
-              className="grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(180px,1fr))]"
-            >
-              {items.map((att) => (
-                <AttachmentCard
-                  key={att.id}
-                  att={att}
-                  view="grid"
-                  collab={collabOf(att)}
-                  ownership={ownership}
-                  onDelete={setDeleting}
-                />
-              ))}
-            </div>
           ) : (
-            <div data-testid="attachments-table" className="flex-1 overflow-auto">
-              <Table
-                size="middle"
-                columns={columns}
-                dataSource={items}
-                rowKey="id"
-                pagination={false}
-                locale={{ emptyText: <EmptyState icon="inbox" title="还没有附件或产物" /> }}
-              />
-            </div>
+            /* 来源分组视图（item 331 P-C）：各空组不渲染；过程产物组默认折叠
+                （origin 筛选显式命中 3/4 时强制展开）；网格/列表两视图组内同构 */
+            <>
+              {originSections.map((s) => {
+                const collapsed = s.collapsible && processCollapsed && !processForcedOpen;
+                const content =
+                  view === 'grid' ? (
+                    <div
+                      data-testid="attachments-grid"
+                      className="grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(180px,1fr))]"
+                    >
+                      {s.list.map((att) => (
+                        <AttachmentCard
+                          key={att.id}
+                          att={att}
+                          view="grid"
+                          collab={collabOf(att)}
+                          ownership={ownership}
+                          onDelete={setDeleting}
+                        />
+                      ))}
+                    </div>
+                  ) : (
+                    <div data-testid="attachments-table" className="flex-1 overflow-auto">
+                      <Table
+                        size="middle"
+                        columns={columns}
+                        dataSource={s.list}
+                        rowKey="id"
+                        pagination={false}
+                        locale={{ emptyText: <EmptyState icon="inbox" title="还没有附件或产物" /> }}
+                      />
+                    </div>
+                  );
+                return (
+                  <section
+                    key={s.key}
+                    className="mb-5 last:mb-0"
+                    data-testid={`attachments-section-${s.key}`}
+                  >
+                    {s.collapsible ? (
+                      <button
+                        type="button"
+                        data-testid="attachments-group-process"
+                        aria-expanded={!collapsed}
+                        onClick={() => setProcessCollapsed((v) => !v)}
+                        title={
+                          collapsed
+                            ? '展开过程产物（模型工作过程的临时脚本/中间文件）'
+                            : '收起过程产物'
+                        }
+                        className="mb-2 flex w-full items-center gap-1.5 text-left text-[13px] font-semibold text-[var(--text-h)]"
+                      >
+                        <RowIcon size={14} className="shrink-0 text-[var(--muted)]">
+                          {collapsed ? ICON_CHEVRON_RIGHT : ICON_CHEVRON_DOWN}
+                        </RowIcon>
+                        过程产物
+                        <span className="text-xs font-normal text-[var(--muted)]">
+                          （{s.list.length}）
+                        </span>
+                        {collapsed ? (
+                          <span className="text-xs font-normal text-[var(--muted)]">
+                            ——默认收纳，点开查看（下载/删除不受影响）
+                          </span>
+                        ) : null}
+                      </button>
+                    ) : (
+                      <div className="mb-2 flex items-center gap-2 text-[13px] font-semibold text-[var(--text-h)]">
+                        {s.title}
+                        <span className="text-xs font-normal text-[var(--muted)]">
+                          （{s.list.length}）
+                        </span>
+                      </div>
+                    )}
+                    {!collapsed ? content : null}
+                  </section>
+                );
+              })}
+            </>
           )}
         </div>
 

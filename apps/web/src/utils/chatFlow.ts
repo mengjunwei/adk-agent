@@ -10,6 +10,7 @@
 // 落地点（切段纯函数在 utils/turnSegments）。
 import type { ArtifactItem, ToolCallItem, TurnHeadItem, UiItem } from '@/state/chat';
 import { isBoardDigestOnly } from '@/utils/boardDigest';
+import { isProcessOrigin } from '@/utils/attachmentView';
 import { parseSubagentNotice } from '@/utils/subagentNotice';
 import { isNoiseTool, toolImageOf } from '@/utils/toolDisplay';
 import { mergeSubagentPolls, subagentToolFamily } from '@/utils/subagentRows';
@@ -195,8 +196,10 @@ function isUserInputRow(row: RenderItem): boolean {
 
 /**
  * 恒显行判定（item 282 A-4 = A-1 折叠豁免扩面；owner 拍板采纳设计书 line 105
- * 「全部产物恒显」）：
- * 1. **所有**产物卡行（artifact，任意 mime：markdown/pdf/文本/代码/图片…）；
+ * 「全部产物恒显」；item 331 UX 329 P-A 对过程产物例外）：
+ * 1. 产物卡行（artifact）——**origin=workspace(3)/framework(4) 的过程产物例外**：
+ *    不恒显，收进「已工作」展开区（折叠历史行内可见，下载保留——D-329-6 不裁剪）；
+ *    vision(2) 交付物与存量行（origin 缺席/0——D-329-5 兜底）照旧恒显；
  * 2. 带图工具行（screenshot / browser_screenshot 内联 data URL、vision_crop/
  *    redact/annotate 产物 fileId——判定单一出口 toolImageOf）。
  * 非产物工具行（shell/read/head 等）返回 false（仍随工作过程折叠）。导出供测。
@@ -204,7 +207,7 @@ function isUserInputRow(row: RenderItem): boolean {
 export function isAlwaysVisibleRow(row: RenderItem): boolean {
   if (row.kind !== 'single') return false;
   const it = row.item;
-  if (it.kind === 'artifact') return true;
+  if (it.kind === 'artifact') return !isProcessOrigin(it.origin);
   if (it.kind === 'tool') return toolImageOf(it.tool, it.response) !== null;
   return false;
 }
@@ -252,10 +255,14 @@ function segmentRows(
     if (it && isAssistantText(it)) finalIdx = bodyRows.findIndex((r) => r.key === it.id);
   }
   const hasFinal = finalIdx >= 0;
-  // 本轮全部产物（任意 mime，行内序）——≥2 时轮次末尾挂产物条（见下）
+  // 本轮进产物条的产物（任意 mime，行内序；item 331 P-A：origin=workspace(3)/
+  // framework(4) 过程产物不进条——owner 点名的 turn 产物条噪声同步消失，过滤后
+  // <2 自动不挂条；vision 交付物与存量行照旧）——过程卡本体保留在历史区行内
+  //（展开「已工作」可见，下载保留）
   const artifacts: ArtifactItem[] = [];
   for (const r of bodyRows) {
-    if (r.kind === 'single' && r.item.kind === 'artifact') artifacts.push(r.item);
+    if (r.kind === 'single' && r.item.kind === 'artifact' && !isProcessOrigin(r.item.origin))
+      artifacts.push(r.item);
   }
   const before = hasFinal ? bodyRows.slice(0, finalIdx) : bodyRows;
   const finalRows: RenderItem[] = hasFinal ? [bodyRows[finalIdx] as RenderItem] : [];
@@ -307,8 +314,9 @@ function segmentRows(
   place(visible(after), 'history');
   // 轮次产物条（item 282 A-4；设计书 line 135）：本轮产出 ≥2 个产物时在轮次
   // 末尾（最终正文与正文后恒显行之后、操作条之前）挂一条聚合产物条；单产物
-  // 不挂（行内产物卡已恒显，避免重复）。产物来源 = 段内全部 artifact 行（任意
-  // mime、before/after 两区同收——实时 ArtifactCreated 晚到落 after 区也计入）。
+  // 不挂（行内产物卡已恒显，避免重复）。产物来源 = 段内交付面 artifact 行
+  //（任意 mime、before/after 两区同收——实时 ArtifactCreated 晚到落 after 区也
+  // 计入；过程产物已在上游收集面滤除——item 331 P-A）
   if (artifacts.length >= 2)
     placed.push({
       row: { kind: 'turnArtifacts', key: `${seg.key}:artifacts`, items: artifacts },

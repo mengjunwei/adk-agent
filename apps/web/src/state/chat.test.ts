@@ -10,6 +10,7 @@ import {
   stripGoalVerdictPrefix,
   stripUnattendedDirective,
   type ChatState,
+  type UiItem,
 } from '@/state/chat';
 import type { EventDto, JsonValue, SseEvent, SubagentSnapshot } from '@/api/types';
 import { deriveRenderItems } from '@/utils/chatFlow';
@@ -2591,6 +2592,60 @@ describe('chatReducer artifact_created 产物卡（审计 P2）', () => {
     } as SseEvent);
     expect(s.items.filter((it) => it.kind === 'artifact')).toHaveLength(2);
   });
+
+  it('origin 锚贯通两路（item 331 分流）：实时事件 origin 落卡、回放读 meta.origin、存量缺席 undefined 兜底', () => {
+    // 实时：origin 原样落卡（origin 即 TS 契约必填 number——滚动升级窗旧服务端
+    // 缺席运行时 undefined，落卡同为 undefined 走兜底全量）
+    const live = applySseEvent(empty, {
+      type: 'artifact_created',
+      objectKey: 'u/p.py',
+      digest: 'aa',
+      filename: 'p.py',
+      mime: 'text/x-python',
+      size: 1n,
+      fileId: 'f-p',
+      origin: 3,
+    } as SseEvent);
+    const li = live.items[0];
+    expect(li?.kind).toBe('artifact');
+    if (li?.kind === 'artifact') expect(li.origin).toBe(3);
+
+    // 回放：meta.origin 读出（4=framework 过程）；存量行缺席 → undefined
+    const at = (sec: number) => `2026-01-01T00:00:0${sec}Z`;
+    const rows = replayToItems([
+      {
+        ordinal: 1n,
+        kind: 'artifact',
+        role: 3,
+        text: 'p.py',
+        meta: {
+          fileId: 'f-p',
+          digest: 'aa',
+          mime: 'text/x-python',
+          size: 1,
+          path: 'p.py',
+          origin: 4,
+        },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: at(0),
+      },
+      {
+        ordinal: 2n,
+        kind: 'artifact',
+        role: 3,
+        text: 'old.bin',
+        meta: { fileId: 'f-o', digest: 'bb', mime: 'application/octet-stream', size: 2, path: 'old.bin' },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: at(1),
+      },
+    ] as EventDto[]);
+    const arts = rows.filter(
+      (r): r is Extract<UiItem, { kind: 'artifact' }> => r.kind === 'artifact',
+    );
+    expect(arts.map((a) => a.origin)).toEqual([4, undefined]);
+  });
 });
 
 describe('chatReducer usage_restore 回放用量恢复（审计 P2 销账）', () => {
@@ -3513,7 +3568,7 @@ describe('turn 产物条 live 与 replay 同源（item 282 A-4）', () => {
       mime: 'image/png',
       size: 2048n,
       fileId: 'f-a',
-      origin: 3,
+      origin: 2,
     } as SseEvent);
     live = applySseEvent(live, {
       type: 'artifact_created',
@@ -3523,7 +3578,7 @@ describe('turn 产物条 live 与 replay 同源（item 282 A-4）', () => {
       mime: 'text/markdown',
       size: 300n,
       fileId: 'f-b',
-      origin: 3,
+      origin: 2,
     } as SseEvent);
     live = applySseEvent(live, { type: 'text_delta', delta: '两份产物已生成' } as SseEvent);
     live = applySseEvent(live, { type: 'run_finished', runId: 'r-1' });
@@ -3547,7 +3602,7 @@ describe('turn 产物条 live 与 replay 同源（item 282 A-4）', () => {
         kind: 'artifact',
         role: 3,
         text: 'out/a.png',
-        meta: { fileId: 'f-a', digest: 'd1', mime: 'image/png', size: 2048, path: 'out/a.png' },
+        meta: { fileId: 'f-a', digest: 'd1', mime: 'image/png', size: 2048, path: 'out/a.png', origin: 2 },
         inputTokens: null,
         outputTokens: null,
         createdAt: at(1),
@@ -3563,6 +3618,7 @@ describe('turn 产物条 live 与 replay 同源（item 282 A-4）', () => {
           mime: 'text/markdown',
           size: 300,
           path: 'out/report.md',
+          origin: 2,
         },
         inputTokens: null,
         outputTokens: null,

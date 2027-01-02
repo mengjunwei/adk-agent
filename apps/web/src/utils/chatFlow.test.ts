@@ -1393,6 +1393,101 @@ describe('deriveRenderItems 产物/带图工具行折叠豁免（item 282 A-4：
     ).toBe(false);
   });
 
+  /** 过程产物夹具（item 331 P-A：origin=workspace 3 / framework 4——write_file
+   *  产物桥抄送/框架桥面）。 */
+  function processArtifact(id: string, origin: 3 | 4): UiItem {
+    return {
+      kind: 'artifact',
+      id,
+      objectKey: '',
+      digest: 'd'.repeat(64),
+      filename: origin === 3 ? 'analyze.py' : 'bridge-out.txt',
+      mime: 'text/x-python',
+      size: 10,
+      fileId: `file-${id}`,
+      origin,
+    };
+  }
+  /** 带显式 origin 的通用产物夹具（origin 数值契约对齐 attachments ORIGIN_*）。 */
+  function originArtifact(id: string, origin: number): UiItem {
+    return {
+      kind: 'artifact',
+      id,
+      objectKey: '',
+      digest: 'd'.repeat(64),
+      filename: 'vision-crop-1.png',
+      mime: 'image/png',
+      size: 2048,
+      fileId: `file-${id}`,
+      origin,
+    };
+  }
+
+  it('item 331 P-A：isAlwaysVisibleRow 对过程产物（origin=workspace 3/framework 4）不命中——恒显口径的过程例外；vision/存量/0 兜底照旧恒显', () => {
+    const single = (item: UiItem) => ({ kind: 'single' as const, item, key: item.id });
+    expect(isAlwaysVisibleRow(single(processArtifact('p3', 3)))).toBe(false);
+    expect(isAlwaysVisibleRow(single(processArtifact('p4', 4)))).toBe(false);
+    // vision 编辑产物（2）=交付物照旧恒显；显式 0 与缺席（存量行）=D-329-5 兜底全量
+    expect(isAlwaysVisibleRow(single(originArtifact('v2', 2)))).toBe(true);
+    expect(isAlwaysVisibleRow(single(originArtifact('z0', 0)))).toBe(true);
+    expect(isAlwaysVisibleRow(single(mdArtifact('legacy')))).toBe(true);
+    expect(isAlwaysVisibleRow(single(originArtifact('u1o', 1)))).toBe(true);
+  });
+
+  it('item 331 P-A：过程产物不进恒显区——完成轮收起态不外露，点开「已工作」即见（下载保留）', () => {
+    const items = [
+      head('th1'),
+      msg('u1', 'user', '跑个脚本'),
+      processArtifact('proc-1', 3),
+      processArtifact('proc-2', 4),
+      msg('a1', 'assistant', '处理完成'),
+    ];
+    const collapsed = deriveRenderItems(items);
+    // 收起态：过程卡与产物条均不外露（origin 例外——B5「任意 mime 恒显」的过程口径）
+    expect(collapsed.map((r) => r.key)).toEqual(['u1', 'th1', 'a1', 'th1:actions']);
+    // 展开态：过程卡在整体块历史区行内可见（compact 卡形态不变）
+    const expanded = deriveRenderItems(items, { expandedSegs: new Set(['th1']) });
+    const block = expanded.find((r) => r.kind === 'turnBlock');
+    expect(block?.kind).toBe('turnBlock');
+    if (block?.kind === 'turnBlock') {
+      expect(block.rows.map((r) => r.key)).toEqual(['proc-1', 'proc-2']);
+    }
+    expect(expanded.some((r) => r.kind === 'turnArtifacts')).toBe(false);
+  });
+
+  it('item 331 P-A：turn 产物条只收交付面——双过程不挂条；过程+交付混合按交付计数；双 vision 照旧；存量行兜底全量', () => {
+    const turn = (th: string, u: string, arts: UiItem[], a: string): UiItem[] => [
+      head(th),
+      msg(u, 'user', '做点事'),
+      ...arts,
+      msg(a, 'assistant', 'done'),
+    ];
+    // 双过程产物（3/4）：收集面过滤 → <2 不挂条
+    expect(
+      deriveRenderItems(turn('th1', 'u1', [processArtifact('p1', 3), processArtifact('p2', 4)], 'a1')).some(
+        (r) => r.kind === 'turnArtifacts',
+      ),
+    ).toBe(false);
+    // 过程+交付混合：只按交付计数（1 < 2 不挂条——owner 点名的条噪声同步消失）
+    expect(
+      deriveRenderItems(turn('th2', 'u2', [processArtifact('p3', 3), imgArtifact('d1')], 'a2')).some(
+        (r) => r.kind === 'turnArtifacts',
+      ),
+    ).toBe(false);
+    // 双 vision 交付物：照旧挂条
+    expect(
+      deriveRenderItems(turn('th3', 'u3', [imgArtifact('d2'), imgArtifact('d3')], 'a3')).some(
+        (r) => r.kind === 'turnArtifacts',
+      ),
+    ).toBe(true);
+    // 存量行（origin 缺席）×2：D-329-5 现行为兜底全量 → 照旧挂条
+    expect(
+      deriveRenderItems(turn('th4', 'u4', [mdArtifact('l1'), mdArtifact('l2')], 'a4')).some(
+        (r) => r.kind === 'turnArtifacts',
+      ),
+    ).toBe(true);
+  });
+
   it('F4-a 运行中且无最终正文（hasFinal=false）：产物条仍落位在 working 行之前', () => {
     const out = deriveRenderItems([
       head('th1', 'running'),

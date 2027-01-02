@@ -19,6 +19,24 @@ export function originLabel(origin: number | null | undefined): string {
   }
 }
 
+/** 过程产物判定（item 331 UX 329 判定面 J1 单源）：origin 3=workspace 抄送 ∪
+ *  4=框架桥 为过程产物——会话页不进恒显区/turn 产物条（P-A 分流）、库页归
+ *  「过程产物」分组默认折叠（P-C）。数值契约与 crates/attachments/src/artifact.rs
+ *  ORIGIN_* 对齐（勿自造枚举名）：1=upload（用户上传，非产物口径）、2=vision
+ *  编辑产物（交付物）；0/缺席=存量行（迁移 DEFAULT/旧事件无字段）——按 D-329-5
+ *  现行为兜底全量呈现，不算过程。 */
+export function isProcessOrigin(origin: number | null | undefined): boolean {
+  return origin === 3 || origin === 4;
+}
+
+/** 库页来源分组（item 331 P-C）：0=上传与交付（origin 1 ∪ 2）、1=过程产物
+ *  （3 ∪ 4）、2=其他（存量 0/未知值兜底）。 */
+export function originGroupOf(origin: number | null | undefined): 0 | 1 | 2 {
+  if (isProcessOrigin(origin)) return 1;
+  if (origin === 1 || origin === 2) return 0;
+  return 2;
+}
+
 /** kind 文案：1 图片 / 2 文档 / 3 文件；未知值兜底「未知」。 */
 export function kindLabel(kind: number | null | undefined): string {
   switch (kind) {
