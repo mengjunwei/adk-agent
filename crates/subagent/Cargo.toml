@@ -33,9 +33,10 @@ config.workspace = true
 # notice 投递链（Task 3）：RunOutcomeSink 装饰器 + RunActivityHook 实现（goal trait）
 goal.workspace = true
 tracing.workspace = true
+# blocking 等待臂（item 338）：select! 三竞争 future + sleep 轮询（time/macros）
+tokio.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
 # e2e（Task 6）：worker run_loop 的 shutdown 令牌（goal worker 同款）
 tokio-util.workspace = true
 db-migration.workspace = true

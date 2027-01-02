@@ -47,7 +47,10 @@
 //! UNIQUE 冲突回读既有 → 派生返回，兜底并发同 key 双发窗口——deviations 见
 //! 修复轮报告）→ 首轮 enqueue（input 内嵌 launch serde + runLimits{budget,
 //! allowedTools}；`idempotency_key = subagent-start:{start_key}`）→ sink.on_started
-//! → 派生返回。
+//! → 派生返回 → **blocking 等待臂**（item 338：attended 父轮恒 blocking——
+//! await 子 run 终态再返回，终答随回执进父上下文；超时/停靠审批/父轮取消三
+//! 降级出口「转后台」说明、子任务不取消；无人值守轮保持异步；幂等重放路径
+//! 同样重入等待。详见 [`crate::blocking`]）。
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -71,6 +74,7 @@ use transcript::TranscriptStore;
 use util::AppError;
 use uuid::Uuid;
 
+use crate::blocking::{self, BlockWaitRegistry, BlockingConfig, WaitOutcome};
 use crate::fork::copy_parent_prefix;
 use crate::store::{LaunchRow, LaunchStore, launch_to_row, row_to_launch};
 
@@ -232,7 +236,9 @@ pub trait SubagentEventSink: Send + Sync {
 
 /// adk `SubagentHost` 五方法平台实现：launches 登记存储（身份面）+ DurableRunStore
 /// （子 run 本体，共享 goal worker 队列）+ SessionService（子会话 get-or-create）+
-/// TranscriptStore（fork 复制臂——父会话前缀物理复制）+ Steered 桥 + 事件旁路 sink。
+/// TranscriptStore（fork 复制臂——父会话前缀物理复制）+ Steered 桥 + 事件旁路 sink +
+/// blocking 等待臂（item 338：attended 父轮 start_subagent await 子 run 终态）+
+/// notice 抑制登记簿（D-8，与 SubagentOutcomeSink 共享）。
 pub struct PlatformSubagentHost {
     runs: Arc<dyn DurableRunStore>,
     transcript: Arc<TranscriptStore>,
@@ -241,12 +247,17 @@ pub struct PlatformSubagentHost {
     cfg: SubagentSection,
     steerer: Arc<dyn SessionSteerer>,
     sink: Arc<dyn SubagentEventSink>,
+    /// blocking 等待策略（D-1/D-3/D-5 + run_timeout 联动参数，装配单点构造）。
+    blocking: BlockingConfig,
+    /// notice 抑制登记簿（D-8）：blocking 交付后抑制该 run 的 notice 投递。
+    block_waits: Arc<BlockWaitRegistry>,
 }
 
 impl PlatformSubagentHost {
     /// 全参装配（assemble_subagent 的构造面）。`transcript` 为 fork 复制臂专用
     /// 实例（TranscriptStore 不可 Clone——装配处独立构造，与 sessions 内部实例
-    /// 分离）。
+    /// 分离）。`blocking`/`block_waits` 为 item 338 blocking 派发臂参数。
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         runs: Arc<dyn DurableRunStore>,
         transcript: Arc<TranscriptStore>,
@@ -255,6 +266,8 @@ impl PlatformSubagentHost {
         cfg: SubagentSection,
         steerer: Arc<dyn SessionSteerer>,
         sink: Arc<dyn SubagentEventSink>,
+        blocking: BlockingConfig,
+        block_waits: Arc<BlockWaitRegistry>,
     ) -> Self {
         Self {
             runs,
@@ -264,6 +277,8 @@ impl PlatformSubagentHost {
             cfg,
             steerer,
             sink,
+            blocking,
+            block_waits,
         }
     }
 
@@ -511,6 +526,106 @@ impl PlatformSubagentHost {
             )),
         }
     }
+
+    /// blocking 等待尾段（item 338，D-1 恒 blocking + D-2/D-3/D-4/D-5 降级面）：
+    /// start 三条返回路径（幂等预检短路 / insert 冲突兜底 / 正常路径）共用——
+    /// **重放路径同样重新等待**（start_key 幂等收敛不重复派发、不丢等待）。
+    ///
+    /// 判别：父会话 `attended_queue` 队列上 Running（或已打取消标）的 run 才
+    /// blocking（评审 F-1 收紧——排队 notice run / goal 轮不抢判别键）；无人
+    /// 值守（goal/scheduler 共享队列）或判别失败（无此类 run——含 runs store
+    /// 异常的安全向）→ 原样返回 `pre_record`（现状异步语义，零回归）。
+    ///
+    /// 等待：`wait_child_terminal` 四出口；出口处理先派生现读 record 再裁定
+    /// （评审 F-3：超时/取消出口与完成同窗时现读已见终态 → 按交付处理——
+    /// 回执不再追加自相矛盾的「转后台」说明、登记条目滞留堵冗余 notice 轮）；
+    /// 真降级出口即时释放登记条目（此后真完成时 notice 正常补报），并把
+    /// 「转后台」说明写进回执 `error` 位（record_json 既有字段，wire 零改动；
+    /// SubagentRecord non_exhaustive 仅限构造，字段赋值合法）。子任务在全部
+    /// 出口都不取消（D-4）。
+    async fn blocking_tail(
+        &self,
+        parent: &SubagentParent,
+        launch: &SubagentLaunch,
+        pre_record: SubagentRecord,
+    ) -> adk_core::Result<SubagentRecord> {
+        let Some(parent_run) = blocking::active_parent_run(
+            self.runs.as_ref(),
+            &parent.session_id,
+            &self.blocking.attended_queue,
+        )
+        .await
+        else {
+            return Ok(pre_record);
+        };
+        let child_run_id = pre_record.run_id.clone();
+        self.block_waits.begin(child_run_id.clone());
+        let deadline =
+            blocking::wait_deadline(&self.blocking, Some(&parent_run), chrono::Utc::now());
+        tracing::info!(
+            subagent = %launch.id,
+            child_run = %child_run_id,
+            parent_run = %parent_run.run_id,
+            deadline_ms = deadline.as_millis() as u64,
+            "blocking 等待子 run 终态（Zed 同款 spawn 语义）"
+        );
+        let (outcome, runs) = blocking::wait_child_terminal(
+            &self.runs,
+            launch.session_id().as_str(),
+            Some(&parent_run.run_id),
+            deadline,
+            self.blocking.poll_interval,
+        )
+        .await;
+        // 现读派生先于出口裁定（评审 F-3：截止触发后的现读已见终态 = 交付）
+        let derived = SubagentRecord::from_runs(launch, &runs);
+        let delivered = derived
+            .as_ref()
+            .is_some_and(|r| blocking::downgrade_to_delivered(outcome, r))
+            || outcome == WaitOutcome::Delivered;
+        let mut record = derived.unwrap_or(pre_record);
+        if delivered {
+            // D-8：交付滞留登记条目（不 release）——该 run 的 notice 投递静默
+            tracing::info!(
+                subagent = %launch.id,
+                child_run = %child_run_id,
+                status = record.status.as_str(),
+                outcome = ?outcome,
+                "blocking 交付：子 run 终态随回执返回父模型（notice 抑制登记滞留）"
+            );
+            return Ok(record);
+        }
+        // 真降级：即时释放登记条目 + 「转后台」说明写回执 error 位（模型可读）
+        self.block_waits.release(&child_run_id);
+        let note = match outcome {
+            WaitOutcome::Timeout => format!(
+                "sub-agent '{}' is still running in the background after a {}s blocking \
+                 wait; it was NOT cancelled — its result will be reported to this \
+                 conversation when it finishes, and you can check progress with \
+                 subagent_status.",
+                launch.id,
+                deadline.as_secs()
+            ),
+            WaitOutcome::ChildHeldForApproval => format!(
+                "sub-agent '{}' is paused waiting for human approval; it moved to the \
+                 background — handle the approval in its session (the parent session \
+                 shows it in the sub-agent activity pill) and its result will be \
+                 reported here when it finishes.",
+                launch.id
+            ),
+            WaitOutcome::ParentCancelled => format!(
+                "this turn was cancelled while waiting for sub-agent '{}'; the \
+                 sub-agent keeps running in the background and can be stopped with \
+                 cancel_subagent.",
+                launch.id
+            ),
+            WaitOutcome::Delivered => {
+                unreachable!("交付出口已在 delivered 分支返回")
+            }
+        };
+        record.error = Some(note);
+        Ok(record)
+    }
 }
 
 /// `SubagentHost` 五方法实现（targets() 不覆盖——V1 单默认 target root，trait 默认
@@ -518,7 +633,9 @@ impl PlatformSubagentHost {
 #[async_trait]
 impl SubagentHost for PlatformSubagentHost {
     /// 启动子代理：校验 → 幂等预检 → carve → 子会话 → fork 复制臂 → 登记幂等
-    /// → 首轮 enqueue → on_started。
+    /// → 首轮 enqueue → on_started → blocking 等待臂（attended 父轮 await 子 run
+    /// 终态再返回——终答随回执进父上下文；超时/停靠审批/父轮取消三出口降级转
+    /// 后台不取消子任务；无人值守轮保持异步，D-1..D-5）。
     ///
     /// # Errors
     /// `subagent.refused`（depth/target/活跃上限/并发拒绝/fork 大小超限）、预算
@@ -589,10 +706,13 @@ impl SubagentHost for PlatformSubagentHost {
             let existing = self.launches.by_start_key(key).await.map_err(store_adk)?;
             if let Some(row) = existing {
                 let launch = row_to_launch(&row).map_err(store_adk)?;
-                return self
+                // 幂等短路 + blocking 重入（item 338：重放不丢等待——子任务未
+                // 终态时重新进入等待；终态则即时交付）
+                let pre = self
                     .derive(&launch)
                     .await?
-                    .ok_or_else(|| subagent_not_found(&row.id));
+                    .ok_or_else(|| subagent_not_found(&row.id))?;
+                return self.blocking_tail(&parent, &launch, pre).await;
             }
         }
         // 每父会话活跃上限（登记序遍历派生，非终态计数）
@@ -664,14 +784,15 @@ impl SubagentHost for PlatformSubagentHost {
         let stored_id = self.launches.insert(&row).await.map_err(store_adk)?;
         if stored_id != launch.id {
             // start_key 冲突：crash replay——返回既有登记派生记录（不重复 enqueue、
-            // 不重复 on_started）
+            // 不重复 on_started）；blocking 重入同幂等预检臂（不丢等待）
             let existing = self.launches.get(&stored_id).await.map_err(store_adk)?;
             let existing = existing.ok_or_else(|| subagent_not_found(&stored_id))?;
             let existing_launch = row_to_launch(&existing).map_err(store_adk)?;
-            return self
+            let pre = self
                 .derive(&existing_launch)
                 .await?
-                .ok_or_else(|| subagent_not_found(&stored_id));
+                .ok_or_else(|| subagent_not_found(&stored_id))?;
+            return self.blocking_tail(&parent, &existing_launch, pre).await;
         }
         // —— 首轮 enqueue ——
         let run = self.first_run_new_run(&launch, &request.task, slice, start.allowed_tools)?;
@@ -686,13 +807,16 @@ impl SubagentHost for PlatformSubagentHost {
                 ));
             }
         }
-        // —— 派生返回 + on_started（enqueue 后返回前）——
+        // —— 派生 + on_started（enqueue 后返回前）——
         let record = self
             .derive(&launch)
             .await?
             .ok_or_else(|| subagent_not_found(&id))?;
         self.sink.on_started(&record);
-        Ok(record)
+        // —— blocking 等待臂（item 338）：attended 父轮 await 子 run 终态再返回
+        // （终答随回执进父上下文，父 run 完成时点=交付时点）；降级/无人值守出口
+        // 见 blocking_tail ——
+        self.blocking_tail(&parent, &launch, record).await
     }
 
     /// 子代理 `id`，或 `None`（含跨 scope——trait 契约 None 语义）。

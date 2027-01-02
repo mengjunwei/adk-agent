@@ -204,6 +204,7 @@ async fn assembly_input<'a>(
         storage: host_storage,
         registry,
         steerer: Arc::new(NoSteerer),
+        parent_run_timeout_secs: 600,
     }
 }
 

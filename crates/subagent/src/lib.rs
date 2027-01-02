@@ -23,12 +23,15 @@
 //!
 //! 模块布局：store.rs（launches 登记存储，T1）→ host.rs（PlatformSubagentHost
 //! 五方法 + Steered 桥 + 事件 sink 口，T2）→ notice.rs（notice 投递链，T3）
-//! → fork.rs（父会话前缀物理复制引擎，fork 计划 T2）。
+//! → fork.rs（父会话前缀物理复制引擎，fork 计划 T2）→ blocking.rs（item 338
+//! blocking 派发等待臂 + notice 抑制登记簿）。
+pub mod blocking;
 pub mod fork;
 pub mod host;
 pub mod notice;
 pub mod store;
 
+pub use blocking::{BlockWaitRegistry, BlockingConfig, WaitOutcome, wait_child_terminal};
 pub use fork::{ForkCopyStats, copy_parent_prefix};
 pub use host::{
     PlatformSubagentHost, SessionSteerer, SteerAttempt, SteerRegistry, SubagentEventSink,

@@ -243,6 +243,8 @@ impl Rig {
             cfg,
             Arc::new(NoopSteerer) as Arc<dyn SessionSteerer>,
             spy.clone() as Arc<dyn SubagentEventSink>,
+            subagent::BlockingConfig::default(),
+            Arc::new(subagent::BlockWaitRegistry::new()),
         ));
         let llm = Arc::new(ScriptedLlm::new("subagent-fork-e2e-llm", responses));
         Self {
@@ -436,6 +438,7 @@ fn make_worker(rig: &Rig) -> GoalWorker {
         rig.sessions.clone(),
         4000,
         QUEUE,
+        Arc::new(subagent::BlockWaitRegistry::new()),
     ));
     match GoalWorker::new(
         rig.runs.clone() as Arc<dyn DurableRunStore>,
