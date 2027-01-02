@@ -553,6 +553,7 @@ describe('applySseEvent 缺口事件', () => {
       mime: 'text/plain',
       size: 1n,
       fileId: 'f',
+      origin: 3,
     } as SseEvent);
     expect(s.items).toHaveLength(1);
     expect(s.items[0]?.kind).toBe('artifact');
@@ -2552,6 +2553,7 @@ describe('chatReducer artifact_created 产物卡（审计 P2）', () => {
       mime: 'image/png',
       size: 2048n,
       fileId: 'file-9',
+      origin: 3,
     } as SseEvent);
     const a = s.items[0];
     expect(a?.kind).toBe('artifact');
@@ -2575,6 +2577,7 @@ describe('chatReducer artifact_created 产物卡（审计 P2）', () => {
       mime: 'image/png',
       size: 1n,
       fileId: 'f-a',
+      origin: 3,
     } as SseEvent);
     s = applySseEvent(s, {
       type: 'artifact_created',
@@ -2584,6 +2587,7 @@ describe('chatReducer artifact_created 产物卡（审计 P2）', () => {
       mime: 'text/plain',
       size: 2n,
       fileId: 'f-b',
+      origin: 3,
     } as SseEvent);
     expect(s.items.filter((it) => it.kind === 'artifact')).toHaveLength(2);
   });
@@ -3509,6 +3513,7 @@ describe('turn 产物条 live 与 replay 同源（item 282 A-4）', () => {
       mime: 'image/png',
       size: 2048n,
       fileId: 'f-a',
+      origin: 3,
     } as SseEvent);
     live = applySseEvent(live, {
       type: 'artifact_created',
@@ -3518,6 +3523,7 @@ describe('turn 产物条 live 与 replay 同源（item 282 A-4）', () => {
       mime: 'text/markdown',
       size: 300n,
       fileId: 'f-b',
+      origin: 3,
     } as SseEvent);
     live = applySseEvent(live, { type: 'text_delta', delta: '两份产物已生成' } as SseEvent);
     live = applySseEvent(live, { type: 'run_finished', runId: 'r-1' });

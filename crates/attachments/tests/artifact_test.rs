@@ -401,12 +401,19 @@ async fn bridge_tool_response_only_write_tools_success() {
             ref mime,
             size,
             ref file_id,
+            origin,
             ..
         } => {
             assert_eq!(filename, "out.txt");
             assert_eq!(file_id, &ack_id_of(&event), "fileId 与事件自洽");
             assert!(size > 0);
             assert!(!mime.is_empty());
+            // item 329 UX P-A：workspace 抄送分支事件带 origin=3（过程产物锚）
+            assert_eq!(
+                origin,
+                attachments::artifact::ORIGIN_WORKSPACE_ARTIFACT,
+                "workspace 抄送事件 origin=ORIGIN_WORKSPACE_ARTIFACT"
+            );
         }
         other => panic!("应为 ArtifactCreated 事件，实际 {other:?}"),
     }
@@ -418,6 +425,12 @@ async fn bridge_tool_response_only_write_tools_success() {
     let meta = row.meta.unwrap_or_default();
     assert_eq!(meta["path"], "out.txt");
     assert!(meta["fileId"].is_string());
+    // 行 meta 同步带 origin（回放侧与事件同源——前端过程/交付分流数据源）
+    assert_eq!(
+        meta["origin"],
+        attachments::artifact::ORIGIN_WORKSPACE_ARTIFACT,
+        "workspace 抄送行 meta origin=ORIGIN_WORKSPACE_ARTIFACT"
+    );
 }
 
 /// G1 产物卡化（vision 编辑产物桥）：crop/redact/annotate 产物已在 store_edited
@@ -461,12 +474,19 @@ async fn bridge_tool_response_emits_vision_artifact_pair() {
             ref mime,
             size,
             ref digest,
+            origin,
             ..
         } => {
             assert_eq!(filename, "vision-crop-abc123.png", "filename 自响应带出");
             assert_eq!(mime, "image/png");
             assert_eq!(size, 2048);
             assert_eq!(digest, "sha256:aa11");
+            // item 329 UX P-A：vision 分支事件带 origin=2（交付物锚）
+            assert_eq!(
+                origin,
+                attachments::artifact::ORIGIN_VISION_ARTIFACT,
+                "vision 编辑产物事件 origin=ORIGIN_VISION_ARTIFACT"
+            );
         }
         other => panic!("应为 ArtifactCreated 事件，实际 {other:?}"),
     }
@@ -483,6 +503,12 @@ async fn bridge_tool_response_emits_vision_artifact_pair() {
     assert_eq!(
         meta["path"], "vision-crop-abc123.png",
         "path=展示名（工作区语义缺席）"
+    );
+    // 行 meta 同步带 origin（回放侧与事件同源——交付物锚）
+    assert_eq!(
+        meta["origin"],
+        attachments::artifact::ORIGIN_VISION_ARTIFACT,
+        "vision 行 meta origin=ORIGIN_VISION_ARTIFACT"
     );
 
     // filename 缺席 → 防御性回落 vision-artifact-{fileId}.png
