@@ -183,6 +183,8 @@ async fn state_with_subagents() -> (
         SubagentSection::default(),
         Arc::new(RouteNoSteerer),
         Arc::new(RouteNoopSink),
+        subagent::BlockingConfig::default(),
+        Arc::new(subagent::BlockWaitRegistry::new()),
     ));
     let rt = SubagentRuntime {
         host,

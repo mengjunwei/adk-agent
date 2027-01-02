@@ -218,8 +218,14 @@ async fn finish_child(sink: &SubagentOutcomeSink, session: &str, end: &goal::Run
 }
 
 fn sink_ctx(session: &str) -> goal::RunContext {
+    sink_ctx_run(session, "parent-run-1")
+}
+
+/// 可指定 run_id 的 ctx（D-8 抑制判定键 = 子 run durable run_id——生产链 goal
+/// worker 回调携子 run 真实 id，测试按此口径构造）。
+fn sink_ctx_run(session: &str, run_id: &str) -> goal::RunContext {
     goal::RunContext {
-        run_id: "parent-run-1".into(),
+        run_id: run_id.into(),
         goal_id: None,
         tenant_id: None,
         user_id: "user-1".into(),
@@ -229,6 +235,15 @@ fn sink_ctx(session: &str) -> goal::RunContext {
 }
 
 fn make_sink(rig: &Rig, sessions: &Arc<DbSessionService>) -> SubagentOutcomeSink {
+    make_sink_with_registry(rig, sessions, Arc::new(subagent::BlockWaitRegistry::new()))
+}
+
+/// 可注入抑制登记簿的 sink 构造（D-8 blocking 交付抑制面测试用）。
+fn make_sink_with_registry(
+    rig: &Rig,
+    sessions: &Arc<DbSessionService>,
+    block_waits: Arc<subagent::BlockWaitRegistry>,
+) -> SubagentOutcomeSink {
     SubagentOutcomeSink::new(
         Arc::new(NoopInner),
         rig.launches.clone(),
@@ -240,6 +255,7 @@ fn make_sink(rig: &Rig, sessions: &Arc<DbSessionService>) -> SubagentOutcomeSink
         sessions.clone(),
         NOTICE_MAX_CHARS,
         QUEUE,
+        block_waits,
     )
 }
 
@@ -1103,5 +1119,74 @@ async fn second_distinct_cancel_run_collapses_into_single_row() {
     assert_eq!(
         rows[0].1, "run-cancel-a",
         "保留行是先到的取消（invocation_id=首个 run）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 用例 12（item 338 D-8）：blocking 交付抑制——登记簿持有子 run durable run_id
+// 时 on_finished 不投 notice（交付滞留防乱序竞态）；释放（降级路径时序）后
+// 同子 run 完成 notice 照常投递。
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn blocking_delivered_run_suppresses_notice_until_release() {
+    let mut r = rig(false).await;
+    r.steerer_delivered = false;
+    let parent = Uuid::now_v7().to_string();
+    let l = launch("sa-d8", &parent, true);
+    register_launch(&r, &l, Uuid::now_v7()).await;
+    park_completed_child_run(&r, &l.session_id(), "blocking 交付终答").await;
+    // 子 run durable run_id（host begin 的键——from_runs latest 同源）
+    let child_run_id = r
+        .runs
+        .list(adk_core::RunFilter::default().session_id(l.session_id()))
+        .await
+        .unwrap_or_default()
+        .last()
+        .map(|x| x.run_id.clone())
+        .unwrap_or_default();
+    assert!(!child_run_id.is_empty(), "子 run id 应可取得");
+
+    let db = db_core::Database::test_sqlite()
+        .await
+        .unwrap_or_else(|e| panic!("test_sqlite 失败：{e:?}"));
+    db_migration::migrate(&db)
+        .await
+        .unwrap_or_else(|e| panic!("迁移失败：{e}"));
+    let store = transcript::storage::ObjectStorage::new(&config::StorageSection::default())
+        .unwrap_or_else(|e| panic!("对象存储失败：{e}"));
+    let sessions = Arc::new(DbSessionService::new(
+        db.clone(),
+        transcript::TranscriptStore::new(db.clone(), store),
+    ));
+    let block_waits = Arc::new(subagent::BlockWaitRegistry::new());
+    block_waits.begin(&child_run_id);
+    let sink = make_sink_with_registry(&r, &sessions, block_waits.clone());
+    // blocking 等待中/已交付（条目持有）→ on_finished 抑制 notice
+    finish_child_run(
+        &sink,
+        &l.session_id(),
+        &child_run_id,
+        &goal::RunEnd::Completed(json!({ "text": "blocking 交付终答" })),
+    )
+    .await;
+    assert_eq!(
+        notice_runs(&r, &parent).await,
+        0,
+        "blocking 交付滞留条目 → notice 抑制（D-8 防冗余确认轮）"
+    );
+    // 降级路径时序（host 先 release）→ 同 run 完成 notice 照常投递
+    block_waits.release(&child_run_id);
+    finish_child_run(
+        &sink,
+        &l.session_id(),
+        &child_run_id,
+        &goal::RunEnd::Completed(json!({ "text": "blocking 交付终答" })),
+    )
+    .await;
+    assert_eq!(
+        notice_runs(&r, &parent).await,
+        1,
+        "释放后 notice 照常投递（降级转后台的补报面）"
     );
 }

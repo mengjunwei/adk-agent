@@ -7,7 +7,9 @@
 //! 派生 record → `SubagentEventSink::on_finished`（SSE 推送面，Task 5
 //! BusSubagentSink 实现落 wire）→ **终答落子会话**（persist_final_answer：
 //! RunRecord.result 全文作 assistant 报告行落 session_events——查询先行判重
-//! 幂等，失败/取消轮终态全文同理落）→ `launch.notify_parent` 才投递：
+//! 幂等，失败/取消轮终态全文同理落）→ `launch.notify_parent` 才投递（item 338
+//! D-8：blocking 等待中/已交付的 run 先经抑制登记簿静默——终答已随工具回执进
+//! 父上下文，再投递只会新开冗余确认轮）：
 //! - **Steered 臂**：父会话有活跃轮（`SessionSteerer::steer_if_active` 命中
 //!   `SteerAttempt::Delivered`）→ notice 直接注入活跃轮 steering inbox，即止；
 //! - **Queued 臂**：无活跃轮/steering 拒绝 → enqueue notice run 到父会话
@@ -42,6 +44,7 @@ use adk_session::{GetRequest, SessionService as _};
 use goal::{RunActivityHook, RunContext, RunEnd, RunOutcomeSink};
 use session::DbSessionService;
 
+use crate::blocking::BlockWaitRegistry;
 use crate::host::{SessionSteerer, SteerAttempt, SubagentEventSink};
 use crate::store::{LaunchRow, LaunchStore, row_to_launch};
 
@@ -72,6 +75,11 @@ pub struct SubagentOutcomeSink {
     notice_max_chars: usize,
     /// notice run 入队队列（与 goal 轮共享——互审契约中性 "tasks"）。
     queue: String,
+    /// blocking 等待登记簿（item 338 D-8）：子 run 处于 blocking 等待中或已
+    /// blocking 交付 → on_finished 臂跳过 notice 投递（终答已随工具回执进父
+    /// 上下文，再投递只会新开冗余确认轮）。与 PlatformSubagentHost 共享同一
+    /// 实例（装配处单点构造）。
+    block_waits: Arc<BlockWaitRegistry>,
 }
 
 impl SubagentOutcomeSink {
@@ -86,6 +94,7 @@ impl SubagentOutcomeSink {
         sessions: Arc<DbSessionService>,
         notice_max_chars: usize,
         queue: impl Into<String>,
+        block_waits: Arc<BlockWaitRegistry>,
     ) -> Self {
         Self {
             inner,
@@ -96,6 +105,7 @@ impl SubagentOutcomeSink {
             sessions,
             notice_max_chars,
             queue: queue.into(),
+            block_waits,
         }
     }
 
@@ -324,12 +334,24 @@ impl RunOutcomeSink for SubagentOutcomeSink {
     ) -> util::AppResult<()> {
         self.inner.on_finished(goal_ctx, end, usage).await?;
         // subagent 臂：派生 record → SSE 推送 → 终答落子会话 → notify_parent 时
-        // notice 投递
+        // notice 投递（blocking 等待中/已交付的 run 静默——D-8，item 338）
         if let Some(record) = self.derive_sub_record(goal_ctx).await {
             self.sink.on_finished(&record);
             if let Some(row) = self.launches.get(&record.id).await.ok().flatten() {
                 self.persist_final_answer(&row, goal_ctx, end).await;
-                self.deliver_notice(&row, &record).await;
+                if self.block_waits.is_blocking(goal_ctx.run_id.as_str()) {
+                    // D-8：父模型已在该 run 的 blocking 工具回执拿到终答/终态
+                    //（或正持有等待）——notice 再投只会新开冗余确认轮。交付
+                    // 路径条目滞留（防 host 观察晚于本臂到达的乱序竞态），
+                    // 降级路径已由 host 即时释放、进不了此分支。
+                    tracing::info!(
+                        subagent = %record.id,
+                        run = %goal_ctx.run_id,
+                        "notice 抑制：子 run 处于 blocking 等待/已 blocking 交付（D-8）"
+                    );
+                } else {
+                    self.deliver_notice(&row, &record).await;
+                }
             }
         }
         Ok(())

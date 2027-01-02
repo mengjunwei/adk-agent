@@ -1654,6 +1654,9 @@ pub struct SubagentAssembly {
     pub runs: Arc<dyn adk_core::DurableRunStore>,
     /// notice report 截断上限（wiring 透传）。
     pub notice_max_chars: usize,
+    /// notice 抑制登记簿（item 338 D-8：host blocking 交付滞留条目，goal worker
+    /// 装饰器经 wiring 共享同一实例）。
+    pub block_waits: Arc<subagent::BlockWaitRegistry>,
     /// 孤儿清理任务句柄（select shutdown 退——serve 排空后限时收割）。
     pub sweeper: tokio::task::JoinHandle<()>,
 }
@@ -1670,6 +1673,7 @@ impl SubagentAssembly {
             steerer: self.steerer.clone(),
             sink: self.sink.clone(),
             notice_max_chars: self.notice_max_chars,
+            block_waits: self.block_waits.clone(),
         }
     }
 
@@ -1701,6 +1705,8 @@ pub struct SubagentWiring {
     pub sink: Arc<dyn subagent::SubagentEventSink>,
     /// notice report 段截断上限。
     pub notice_max_chars: usize,
+    /// notice 抑制登记簿（item 338 D-8，与宿主共享同一实例）。
+    pub block_waits: Arc<subagent::BlockWaitRegistry>,
 }
 
 /// [`assemble_subagent`] 输入（字段全为 pub 类型：serve 两分支与测试同构消费）。
@@ -1722,6 +1728,10 @@ pub struct SubagentAssemblyInput<'a> {
     pub registry: Arc<subagent::SteerRegistry>,
     /// steering 聚合实现（生产 = CompositeSteerer(registry, agent)；测试可注假件）。
     pub steerer: Arc<dyn subagent::SessionSteerer>,
+    /// 父 attended run 单 attempt 超时秒数（[ha] native_kernel_run_timeout_secs
+    /// 口径——item 338 blocking 等待的 run_timeout 联动上限；host 等待截止取
+    /// `min(blocking_timeout_secs, 本值 − 安全余量)`）。
+    pub parent_run_timeout_secs: u64,
 }
 
 /// 子代理装配（SubagentSection.enabled 才启用；disabled 时全链零装配返回 None、
@@ -1764,6 +1774,34 @@ pub async fn assemble_subagent(
         input.db.as_ref().clone(),
         input.storage.clone(),
     ));
+    // notice 抑制登记簿（item 338 D-8）：宿主与 goal 装饰器共享同一实例——
+    // blocking 交付滞留条目对 on_finished 臂静默，降级路径释放后 notice 照常
+    let block_waits = Arc::new(subagent::BlockWaitRegistry::new());
+    // blocking 等待策略（item 338 D-1/D-3 + run_timeout 联动）：attended 队列名
+    // 经 agent crate 常量单源透传（subagent crate 不依赖 agent crate）；自有上限
+    // 0 = 不限（None）。自有上限 ≥ 父 run_timeout 时告警——等待会顶死父 run
+    // 超时预算（run_timeout 硬杀无回执，比降级差一档）；实际等待截止由 host 取
+    // min(自有, 父剩余−安全余量) 收敛，此处不截改配置。
+    let own_ceiling = (input.section.blocking_timeout_secs > 0)
+        .then(|| std::time::Duration::from_secs(input.section.blocking_timeout_secs));
+    let parent_run_timeout = std::time::Duration::from_secs(input.parent_run_timeout_secs.max(1));
+    if let Some(own) = own_ceiling
+        && own >= parent_run_timeout
+    {
+        tracing::warn!(
+            own_secs = own.as_secs(),
+            parent_secs = parent_run_timeout.as_secs(),
+            "[subagent] blocking_timeout_secs ≥ 父 run_timeout（[ha] \
+             native_kernel_run_timeout_secs）：blocking 等待受父 run 剩余预算−安全余量 \
+             约束先于自有上限降级——建议调小 blocking_timeout_secs"
+        );
+    }
+    let blocking_cfg = subagent::BlockingConfig {
+        attended_queue: agent::native_kernel::NATIVE_QUEUE.to_string(),
+        parent_run_timeout,
+        own_ceiling,
+        poll_interval: subagent::blocking::BLOCKING_POLL_INTERVAL,
+    };
     let host = Arc::new(subagent::PlatformSubagentHost::new(
         input.runs.clone(),
         transcript,
@@ -1772,6 +1810,8 @@ pub async fn assemble_subagent(
         input.section.clone(),
         input.steerer.clone(),
         sink.clone(),
+        blocking_cfg,
+        block_waits.clone(),
     ));
     // goal worker 活跃钩子组合（registry 注册 + notice 标注——Task 3 hook 转发；
     // notice run 的子代理 id 经 run input source 内嵌串传递，无共享内存板）
@@ -1802,6 +1842,7 @@ pub async fn assemble_subagent(
         activity_hook,
         runs: input.runs.clone(),
         notice_max_chars: input.section.notice_max_chars,
+        block_waits,
         sweeper,
     }))
 }
@@ -2010,6 +2051,7 @@ pub async fn assemble_goal(
             sessions.clone(),
             w.notice_max_chars,
             worker_cfg.queue.clone(),
+            w.block_waits.clone(),
         )),
         None => lifecycle.clone(),
     };
@@ -2387,6 +2429,7 @@ pub(crate) async fn assemble_subagent_for_serve(
             storage: ds.storage.clone(),
             registry,
             steerer,
+            parent_run_timeout_secs: cfg.ha.native_kernel_run_timeout_secs,
         },
         shutdown,
     )

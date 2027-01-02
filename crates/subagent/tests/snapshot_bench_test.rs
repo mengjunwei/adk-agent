@@ -168,6 +168,8 @@ async fn fixture() -> Fixture {
         SubagentSection::default(),
         Arc::new(NoopSteerer) as Arc<dyn SessionSteerer>,
         Arc::new(NoopSink) as Arc<dyn SubagentEventSink>,
+        subagent::BlockingConfig::default(),
+        Arc::new(subagent::BlockWaitRegistry::new()),
     );
     Fixture {
         host,

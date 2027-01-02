@@ -377,6 +377,11 @@ impl Default for SchedulerSection {
     }
 }
 
+/// `[subagent] blocking_timeout_secs` 默认值（item 338 D-3 常量单源）：blocking
+/// 等待的自有上限（秒）；须小于父 attended run 的单 attempt 超时
+///（[ha] native_kernel_run_timeout_secs，默认 600）——装配处取二者小值收敛。
+pub const DEFAULT_BLOCKING_TIMEOUT_SECS: u64 = 600;
+
 /// `[subagent]` 段：子代理域装配参数（二期 subagent P3；host/sweeper 侧消费换算）。
 /// **无 default_budget 字段**——预算 carve 缺省 = 框架对半分
 ///（`BudgetTracker::carve`），不另设默认。
@@ -405,6 +410,13 @@ pub struct SubagentSection {
     /// fork 复制 text 累计字节上限：复制行 text 全文逐行累计的上界——超限 host
     /// 拒绝 `subagent.refused`。
     pub fork_max_text_bytes: usize,
+    /// blocking 派发等待上限（秒；item 338 D-1/D-3）：attended 父轮 start_subagent
+    /// 恒 blocking——工具 await 子 run 终态（终答随回执进父上下文，Zed 同款）；
+    /// 等待超限降级为非 blocking（返回「转后台继续跑」说明，子任务不取消）。
+    /// 0 = 不设自有上限（仍受父 run_timeout 约束）。实际等待上限 = min(本值,
+    /// 父 run 剩余预算 − 安全余量)，由装配处收敛——本值 ≥ 父 run_timeout 时
+    /// 装配告警（等待会顶死父 run 超时预算）。
+    pub blocking_timeout_secs: u64,
 }
 
 impl Default for SubagentSection {
@@ -419,6 +431,7 @@ impl Default for SubagentSection {
             sweep_interval_secs: 60,
             fork_max_events: 2000, // fork 复制行数上限（防超大父会话复制失控）
             fork_max_text_bytes: 4_194_304, // fork 复制 text 累计字节上限（4 MiB）
+            blocking_timeout_secs: DEFAULT_BLOCKING_TIMEOUT_SECS, // item 338 D-3：600s 常量单源
         }
     }
 }
