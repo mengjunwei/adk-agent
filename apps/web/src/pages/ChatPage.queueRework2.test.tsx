@@ -184,6 +184,13 @@ function typeAndEnter(text: string): void {
   fireEvent.keyDown(box(), { key: 'Enter' });
 }
 
+/** 显式切「排队」档（item 331 Q1：默认去向已改立即发=入队置队首——FIFO 回归
+ *  语义须显式选「排队」承载；去向菜单=composer-plan-menu-*）。 */
+function pickQueuePlan(): void {
+  fireEvent.click(screen.getByTestId('composer-plan-menu-trigger'));
+  fireEvent.click(screen.getByTestId('composer-plan-menu-item-queue'));
+}
+
 async function emitStream(stream: MockStream, ev: SseEvent): Promise<void> {
   await act(async () => {
     stream.onEvent(ev);
@@ -492,6 +499,7 @@ describe('返工2回归锁（1 High + 3 Medium）', () => {
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     typeAndEnter('第一轮队列');
     typeAndEnter('EOF后剩余队列');
     await emitStream(m.postRuns()[0]!, { type: 'run_finished', runId: 'r1' });

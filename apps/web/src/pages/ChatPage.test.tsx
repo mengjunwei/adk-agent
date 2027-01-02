@@ -183,7 +183,7 @@ describe('ChatPage', () => {
     }
   });
 
-  it('运行中主按钮变“打断”并 POST cancel，运行中提交默认本地排队不立即 POST /steer', async () => {
+  it('运行中主按钮变“打断”并 POST cancel，运行中提交默认本地排队不立即 POST /steer（默认去向=立即发入队）', async () => {
     const { client, calls, emit } = makeClient(
       JSON.stringify({ code: 0, message: 'ok', data: { items: [], nextCursor: null } }),
     );
@@ -195,7 +195,8 @@ describe('ChatPage', () => {
     emit({ type: 'run_started', runId: 'r-1' });
     await waitFor(() => expect(screen.getByRole('button', { name: '打断' })).toBeInTheDocument());
     await userEvent.type(screen.getByRole('textbox', { name: '消息输入框' }), '换个思路');
-    await userEvent.click(screen.getByRole('button', { name: '排队发送' }));
+    // 默认去向=立即发（item 331）：提交入本地队列（置队首），不立即 POST /steer
+    await userEvent.click(screen.getByRole('button', { name: '立即发送' }));
     expect(screen.getByTestId('steer-queue')).toHaveTextContent('换个思路');
     expect(calls.find((c) => c.path === '/api/sessions/s-1/steer')).toBeUndefined();
     await userEvent.click(screen.getByRole('button', { name: '打断' }));

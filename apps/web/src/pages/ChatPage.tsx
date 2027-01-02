@@ -1153,7 +1153,14 @@ function ChatInner(props: { sessionId: string }) {
                 onEditSteer={handleEditSteer}
                 draftBackfill={draftBackfill}
                 onSteerNow={handleSteerNow}
-                canSteerNow={state.running}
+                // 审批挂起收窄（item 331 挂起降噪 §三.4）：canSteerNow 只在「确有
+                // 活跃运行轮且无审批挂起」时为真——挂起/挂起恢复窗隐藏队列条目注入钮
+                // （A9：held 后注入 4101、短窗注入与「即将挂起」竞态）；canAutoDispatch
+                // 挂起期本就不派发，注入钮在场是误导
+                canSteerNow={state.running && !queueApprovalPending}
+                // 审批挂起合成信号直传 composer（挂起降噪：去向菜单锁定强制排队 +
+                // 队列头/占位文案分流——信号源现成 queueApprovalPending，零新判定）
+                approvalPending={queueApprovalPending}
                 queuePaused={queuePaused}
                 onResumeQueue={() => queueRegistry.resumeQueue(props.sessionId)}
                 onClearQueue={() => queueRegistry.clearQueue(props.sessionId)}

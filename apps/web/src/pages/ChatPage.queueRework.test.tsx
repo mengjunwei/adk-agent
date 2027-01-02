@@ -181,6 +181,13 @@ function typeAndEnter(text: string): void {
   fireEvent.keyDown(box(), { key: 'Enter' });
 }
 
+/** 显式切「排队」档（item 331 Q1：默认去向已改立即发=入队置队首——FIFO 回归
+ *  语义须显式选「排队」承载；去向菜单=composer-plan-menu-*）。 */
+function pickQueuePlan(): void {
+  fireEvent.click(screen.getByTestId('composer-plan-menu-trigger'));
+  fireEvent.click(screen.getByTestId('composer-plan-menu-item-queue'));
+}
+
 async function emitStream(stream: MockStream, ev: SseEvent): Promise<void> {
   const sid = sidFromPath(stream.path);
   if (ev.type === 'run_started') activeMockRunStatus[sid] = { running: true, runId: ev.runId };
@@ -254,6 +261,7 @@ describe('返工回归锁：4 项 High + 切回在途队列轮', () => {
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     typeAndEnter('排队A');
     typeAndEnter('排队B');
     await emitStream(m.postRuns()[0]!, { type: 'run_finished', runId: 'r1' });
@@ -390,6 +398,7 @@ describe('返工回归锁：4 项 High + 切回在途队列轮', () => {
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     typeAndEnter('要保留的用户输入XYZ');
     typeAndEnter('第二条排队');
 

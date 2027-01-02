@@ -2707,11 +2707,39 @@ html[data-theme='dark'] .form-control:focus {
   background: color-mix(in srgb, var(--text) 5%, transparent);
   color: var(--text);
 }
+/* 禁用态（item 331 审批挂起降噪：去向菜单锁定强制排队——不可开合、无 hover 反馈） */
+.composer-menu-trigger:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+.composer-menu-trigger:disabled:hover {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
 .composer-menu-trigger-label {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* 发送钮非默认去向徽标（item 331 Q1）：发送钮旁小 pill——显式选中排队/注入当前轮
+   时提示「本次提交不按默认去向（立即发）」；默认/锁定态不渲染 */
+.composer-send-plan-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  max-width: 88px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  background: var(--accent-dim);
+  color: var(--accent-secondary);
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .composer-menu-pop {
   position: absolute;

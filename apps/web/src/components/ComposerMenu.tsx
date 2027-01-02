@@ -37,6 +37,9 @@ export function ComposerMenu(props: {
   /** 触发器/菜单 testid 锚（测试与 E2E 定位） */
   testid?: string;
   ariaLabel?: string;
+  /** 触发器禁用（item 331 审批挂起降噪：去向控件锁定强制排队——基座只透传
+   *  disabled 到按钮壳，开合/选择逻辑不动；缺省不禁用，既有调用零波及） */
+  disabled?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -69,6 +72,7 @@ export function ComposerMenu(props: {
         aria-label={props.ariaLabel}
         aria-haspopup="menu"
         aria-expanded={open}
+        disabled={props.disabled}
         onClick={() => setOpen((v) => !v)}
       >
         {props.trigger}
