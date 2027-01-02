@@ -13,7 +13,12 @@ import { isBoardDigestOnly } from '@/utils/boardDigest';
 import { isProcessOrigin } from '@/utils/attachmentView';
 import { parseSubagentNotice } from '@/utils/subagentNotice';
 import { isNoiseTool, toolImageOf } from '@/utils/toolDisplay';
-import { mergeSubagentPolls, subagentToolFamily } from '@/utils/subagentRows';
+import {
+  isTerminalSubagentStatus,
+  launchedSubagentIdOf,
+  mergeSubagentPolls,
+  subagentToolFamily,
+} from '@/utils/subagentRows';
 import { isGroupableRow, type GroupItem } from '@/utils/summaryGroup';
 import { splitTurnSegments, type TurnSegment } from '@/utils/turnSegments';
 
@@ -101,6 +106,12 @@ export interface DeriveOptions {
   /** 「显示思考过程」开关（参照 settings.messageStreamShowReasoning / lze）：
    *  false 时每轮只保留第一条思考行，其余滤除；缺省 true 全量显示 */
   showReasoning?: boolean;
+  /** 子代理快照状态投影（实例 id → 七态 camelCase 串；MessageList 从 props
+   *  .subagents 注入）：D-6 轮次头「子任务运行中」派生态的事实源——段内
+   *  start_subagent 卡的派发 id 命中非终态快照时，done 头呈现升级为
+   *  awaiting_subagents（父 run 已结束而派发子任务未收口的诚实呈现）。缺席
+   *  （未注入——分屏面板等）不派生，done 头原样 */
+  subagentStatuses?: Readonly<Record<string, string>>;
 }
 
 /**
@@ -234,6 +245,27 @@ function keepFirstReasoning(rows: UiItem[]): UiItem[] {
  * 4. 默认展开：运行中 / 无最新正文（参照规则：单段无最新正文且有工作行）；
  *    错误行恒显（错误不折叠——信息不丢）；否则收起，点击状态头展开。
  */
+/**
+ * D-6 轮次头派生升级（纯呈现）：段内 start_subagent 卡（launch 族——段内序，
+ * 含归组轮合并后的 bodies）的派发 id 命中非终态快照 → done 头拷贝升级
+ * awaiting_subagents；无快照注入 / 全终态 / 非 done 头原样返回（同引用短路）。
+ * 判据与设计书 §3-B1 锚定（launchedSubagentIdOf ∩ 快照表非终态）。
+ */
+function resolveAwaitingHead(seg: TurnSegment, opts: DeriveOptions | undefined): TurnHeadItem {
+  if (seg.head.state !== 'done' || !opts?.subagentStatuses) return seg.head;
+  const launched = new Set<string>();
+  for (const it of seg.rows) {
+    if (it.kind === 'tool' && subagentToolFamily(it.tool) === 'launch') {
+      const id = launchedSubagentIdOf(it);
+      if (id) launched.add(id);
+    }
+  }
+  const pending = [...launched].some(
+    (id) => !isTerminalSubagentStatus(opts.subagentStatuses?.[id]),
+  );
+  return pending ? { ...seg.head, state: 'awaiting_subagents' } : seg.head;
+}
+
 function segmentRows(
   seg: TurnSegment,
   opts: DeriveOptions | undefined,
@@ -242,6 +274,11 @@ function segmentRows(
   finalItemId?: string,
 ): RenderItem[] {
   const running = seg.head.state === 'running';
+  // D-6 轮次头「子任务运行中」派生（纯呈现——落库/事件面零触碰）：段内
+  // start_subagent 卡的派发 id ∩ 非终态快照非空 → done 头升级 awaiting_subagents
+  //（running 头不参与——在途父轮本就呈「工作中」）。快照终态后派生自动回落
+  // done——无需状态回写，快照 SSE/GET 刷新即收敛
+  const head = resolveAwaitingHead(seg, opts);
   let userCount = 0;
   while (userCount < seg.rows.length && isTurnInputRow(seg.rows[userCount] as UiItem)) userCount++;
   // 思考行按「显示思考过程」滤（轮为单位——本轮首条思考恒留）；在途思考行同滤
@@ -301,12 +338,11 @@ function segmentRows(
   if (foldable && expanded && blockRows.length > 0) {
     placed.push({
       // 键与收起态头行键区分（:open 后缀）：展开/收起换行重挂，行高量测不重套旧值
-      row: { kind: 'turnBlock', key: `${seg.key}:open`, head: seg.head, rows: blockRows },
+      row: { kind: 'turnBlock', key: `${seg.key}:open`, head, rows: blockRows },
       role: 'head',
     });
   } else {
-    if (!running)
-      placed.push({ row: { kind: 'single', item: seg.head, key: seg.key }, role: 'head' });
+    if (!running) placed.push({ row: { kind: 'single', item: head, key: seg.key }, role: 'head' });
     place(blockRows, 'history');
   }
   place(tailBefore, 'history');
