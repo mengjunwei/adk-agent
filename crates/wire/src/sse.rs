@@ -111,6 +111,16 @@ pub enum SseEvent {
         /// attachments 行 UUID（`/api/files/{id}` 读取端点寻址键）
         #[serde(default)]
         file_id: String,
+        /// 产物来源锚（item 329 UX P-A）：G7 `attachments.origin` 单源在事件/
+        /// 行面的透出——判定单源 J1：2=vision 编辑产物（交付物）、3=workspace
+        /// 抄送（过程产物）、4=框架桥（过程产物）；1=upload 不走本事件；
+        /// 0=存量行/缺省（迁移 DEFAULT——旧服务端事件缺席该字段经 serde
+        /// default 兜 0，存量行不回填，前端按全量呈现兜底）。语义常量单源在
+        /// `attachments::artifact` ORIGIN_*（wire 不反依 attachments，仅登记
+        /// 数值契约）。加字段非破坏不 bump PROTOCOL_VERSION（旧客户端未知
+        /// 字段忽略；同枚举 filename/mime/size/file_id 同款先例）。
+        #[serde(default)]
+        origin: i16,
     },
     SteerAccepted {
         note: String,
