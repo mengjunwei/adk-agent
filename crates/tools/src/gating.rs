@@ -527,7 +527,7 @@ impl Tool for GatedTool {
                     tenant_id: tenant,
                     owner_user_id: owner,
                     session_id: session,
-                    run_id: ctx.invocation_id().to_string(),
+                    run_id: crate::approval::pending_run_id(ctx.as_ref()),
                     function_call_id: call_id,
                     tool: label.clone(),
                     preview,

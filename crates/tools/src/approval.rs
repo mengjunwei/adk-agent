@@ -214,6 +214,20 @@ pub fn identity_from_ctx(ctx: &dyn adk_core::ToolContext) -> adk_core::Result<(U
     }
 }
 
+/// 窄审批等待项的 `run_id` 写点口径（item338 UX336 §4 W-1）：durable run id 优先
+///（`RunConfig.durable_run_id`——goal worker worker.rs:747 / native executor
+/// executor.rs:1652 均注入，= `adk_runs.run_id` 裸 UUID），无 durable run 上下文
+///（无 run 承载的交互形态）回落 `invocation_id`（`inv-<uuid>`——历史行为）。
+///
+/// 两 ID 空间不相交（`inv-` 前缀 vs 裸 UUID）——混写会令窄决定落库后的停靠唤醒
+///（approval 门 decide_by_call→wake_parked_run）恒 `RUN_NOT_FOUND` 漏醒。全部
+/// 内联工具写点（shell/url/action/GatedTool/ask_user）统一经此取值。
+pub fn pending_run_id(ctx: &dyn adk_core::ToolContext) -> String {
+    ctx.run_config()
+        .and_then(|c| c.durable_run_id.clone())
+        .unwrap_or_else(|| ctx.invocation_id().to_string())
+}
+
 /// 工具内确认的统一事件流挂起入口（C1 修复：shell 审批包装与 ask_user 共用）。
 ///
 /// 语义对齐框架确认流（镜像 governance.rs `confirm_tool_call` 的工具内形态 +

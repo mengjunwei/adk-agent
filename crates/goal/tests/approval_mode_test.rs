@@ -80,6 +80,18 @@ impl Tool for SlowTool {
 #[derive(Debug)]
 struct ApproveSlowTool;
 
+/// 全放行策略（delta 回归锁 GatedTool 形态：策略层放行让调用抵达 GatedTool
+/// 裁决层，由会话档位 always_confirm 触发 Ask 挂卡——生产内联包装写点真形态）。
+#[derive(Debug)]
+struct AllowAllPolicy;
+
+#[async_trait::async_trait]
+impl ToolPolicy for AllowAllPolicy {
+    async fn evaluate(&self, _request: &ToolPolicyRequest) -> adk_core::PolicyDecision {
+        adk_core::PolicyDecision::Allow
+    }
+}
+
 #[async_trait::async_trait]
 impl ToolPolicy for ApproveSlowTool {
     async fn evaluate(&self, request: &ToolPolicyRequest) -> adk_core::PolicyDecision {
@@ -152,6 +164,9 @@ impl GoalEventSink for GoalRecorder {
 // ---------------------------------------------------------------------------
 
 struct Rig {
+    /// 业务库句柄（delta 二轮：平台 ApprovalGateImpl 同库构造——session_policy
+    /// 查同会话行；GoalStore 持有同一句柄的另一 clone）
+    db: db_core::Database,
     runs: Arc<SqliteRunStore>,
     sessions: Arc<session::DbSessionService>,
     llm: Arc<ScriptedLlm>,
@@ -213,7 +228,7 @@ impl Rig {
             panic!("adk_runs 迁移失败：{} {}", e.code, e.message);
         }
         let runs = Arc::new(runs);
-        let goals = Arc::new(GoalStore::new(db));
+        let goals = Arc::new(GoalStore::new(db.clone()));
         let updates = Arc::new(GoalRecorder(std::sync::Mutex::new(Vec::new())));
         let cfg = rig_cfg(wait_until_secs);
         let lifecycle = Arc::new(GoalLifecycle::new(
@@ -224,6 +239,7 @@ impl Rig {
             cfg.clone(),
         ));
         Self {
+            db,
             runs,
             sessions,
             llm: Arc::new(ScriptedLlm::new("goal-am-llm", responses)),
@@ -403,12 +419,23 @@ fn rig_cfg(wait_until_secs: Option<u64>) -> GoalWorkerConfig {
 /// 经工厂构造 GoalWorker（Runner 挂真实 DbSessionService + 审批链 + ScriptedLlm；
 /// worker 与 lifecycle 共用 Rig 的同一档位配置）。
 fn make_worker(rig: &Rig) -> GoalWorker {
-    make_worker_with_store(rig, rig.approvals.clone() as Arc<dyn ApprovalStore>)
+    make_worker_with_store(
+        rig,
+        rig.approvals.clone() as Arc<dyn ApprovalStore>,
+        Arc::new(SlowTool) as Arc<dyn Tool>,
+        Arc::new(ApproveSlowTool) as Arc<dyn ToolPolicy>,
+    )
 }
 
-/// 审批 store 可注入变体（item338 UX336 §4 delta 回归锁：平台 ApprovalGateImpl
-/// 决定面形态——decide_by_call 窄闭环测试用）。
-fn make_worker_with_store(rig: &Rig, approvals: Arc<dyn ApprovalStore>) -> GoalWorker {
+/// 审批 store + 工具 + 策略可注入变体（item338 UX336 §4 delta 回归锁：平台
+/// ApprovalGateImpl 决定面 + 真 GatedTool 包装写点形态——策略须 Allow 让调用
+/// 抵达 GatedTool 裁决层，由档位 always_confirm 触发 Ask 挂卡）。
+fn make_worker_with_store(
+    rig: &Rig,
+    approvals: Arc<dyn ApprovalStore>,
+    tool: Arc<dyn Tool>,
+    policy: Arc<dyn ToolPolicy>,
+) -> GoalWorker {
     let factory: Arc<dyn Fn() -> util::AppResult<Runner> + Send + Sync> = {
         let runs = rig.runs.clone();
         let sessions = rig.sessions.clone();
@@ -421,7 +448,7 @@ fn make_worker_with_store(rig: &Rig, approvals: Arc<dyn ApprovalStore>) -> GoalW
                 .description("approval mode 测试 agent")
                 .instruction("按脚本回答。")
                 .model(llm.clone() as Arc<dyn Llm>)
-                .tool(Arc::new(SlowTool) as Arc<dyn Tool>)
+                .tool(tool.clone())
                 .build()
             {
                 Ok(a) => a,
@@ -434,7 +461,7 @@ fn make_worker_with_store(rig: &Rig, approvals: Arc<dyn ApprovalStore>) -> GoalW
                 .durable_run_store(runs.clone() as Arc<dyn DurableRunStore>)
                 .approval_store(approvals.clone() as Arc<dyn ApprovalStore>)
                 .action_ledger(ledger)
-                .tool_policy(Arc::new(ApproveSlowTool) as Arc<dyn ToolPolicy>)
+                .tool_policy(policy.clone())
                 .build()
             {
                 Ok(r) => Ok(r),
@@ -1090,8 +1117,10 @@ async fn pause_mode_resume_after_denial() {
 // approve_by_call/approve_sql_backfill 双 miss，决定经窄面 decide_by_call 落库
 // 后无人 wake → run 永久 waitingForHuman（120s+ 采样、工具不执行、零回报）。
 // 窄面 decide→wake 闭环（approval/src/lib.rs wake_parked_run，Inner.runs 经
-// init_approval_service 留存）落地后本测试单步收敛——修复前此测试在
-// 「批准后 run 应可 claim」断言红（Waiting 恒不可 claim）。
+// init_approval_service 留存）落地后本测试单步收敛。delta 二轮按评审 W-1 判别
+// 要求重写：窄行走**真 GatedTool 写点**（tools::pending_run_id → ctx.run_config
+// ().durable_run_id），并断言窄行 run_id == durable run id（旧 inv-<uuid> 形态
+// 本断言即红）——禁止手工直构 ApprovalRequest 掩盖 ID 错配。
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1105,20 +1134,46 @@ async fn decide_by_call_alone_resumes_parked_goal_round() {
     let _snap = rig.start_goal(session, "窄闭环审批目标", None).await;
     let run_id = rig.only_run_id().await;
 
-    // 平台决定面（生产同构 ApprovalGateImpl）：独立窄表库 + runs 注入
-    //（Inner.runs——decide_by_call 落库后唤醒停靠 run 的窄面副本）
-    let gate_db = db_core::Database::test_sqlite()
-        .await
-        .unwrap_or_else(|e| panic!("夹具失败：{e:?}"));
-    db_migration::migrate(&gate_db)
-        .await
-        .unwrap_or_else(|e| panic!("迁移失败：{e}"));
-    let gate = Arc::new(approval::ApprovalGateImpl::new(gate_db));
+    // 平台决定面（生产同构 ApprovalGateImpl）：挂 rig 同一业务库（session_policy
+    // 查同会话行）+ runs 注入（Inner.runs——decide_by_call 落库后唤醒停靠 run 的
+    // 窄面副本）
+    let gate = Arc::new(approval::ApprovalGateImpl::new(rig.db.clone()));
     gate.init_approval_service(Some(rig.runs.clone() as Arc<dyn DurableRunStore>))
         .unwrap_or_else(|e| panic!("init_approval_service(runs): {e}"));
 
-    let worker = make_worker_with_store(&rig, gate.clone() as Arc<dyn ApprovalStore>);
-    // 停靠：hold → checkpoint + wait(None)
+    // 会话审批档 always_confirm：GatedTool 裁决恒 Ask（挂卡形态；settings 经
+    // wire::dto::resolve_approval_policy 解析 approvalPolicy 键）
+    gate.db_for_test()
+        .conn()
+        .execute_raw(sea_orm::Statement::from_sql_and_values(
+            gate.db_for_test().backend(),
+            "UPDATE sessions SET settings = ? WHERE id = ?",
+            [
+                sea_orm::Value::String(Some(
+                    serde_json::json!({ "approvalPolicy": "always_confirm" }).to_string(),
+                )),
+                sea_orm::Value::Uuid(Some(session)),
+            ],
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("会话档位写入失败：{e}"));
+
+    // 真 GatedTool 包装（评审 W-1 判别要求：窄行走生产内联写点——run_id 经
+    // tools::pending_run_id 落 ctx.run_config().durable_run_id=goal worker 注入的
+    // durable run id；杜绝手工直构 ApprovalRequest 掩盖 ID 错配）
+    let gated = tools::gating::GatedTool::new(
+        Arc::new(SlowTool) as Arc<dyn Tool>,
+        gate.clone() as Arc<dyn tools::gating::PolicyGate>,
+        tools::gating::GatingDomain::Subagent,
+    );
+    let worker = make_worker_with_store(
+        &rig,
+        gate.clone() as Arc<dyn ApprovalStore>,
+        Arc::new(gated) as Arc<dyn Tool>,
+        Arc::new(AllowAllPolicy) as Arc<dyn ToolPolicy>,
+    );
+
+    // 停靠：GatedTool Ask → 窄行登记（真写点）→ hold → checkpoint + wait(None)
     match worker.claim_once(&CancellationToken::new()).await {
         Ok(true) => {}
         Ok(false) => panic!("首轮 run 应被 claim 执行"),
@@ -1128,24 +1183,30 @@ async fn decide_by_call_alone_resumes_parked_goal_round() {
     let (fingerprints, _) = assert_parked(&record, &run_id);
     assert!(!fingerprints.is_empty(), "停靠 checkpoint 应带指纹");
 
-    // 窄表行登记（生产形态：AdkConfirmationBridge 以 ApprovalCtx.run_id 写行——
-    // REST approve 回填的寻址事实源；本测经窄 trait 同 API 直构，行形态一致）。
-    // 行 run_id 是 decide→wake 闭环的锚。
-    let call_id = "n1-regression-call".to_string();
-    let pending = tools::ApprovalRequest {
-        request_id: Uuid::now_v7(),
-        tenant_id: rig.tenant,
-        owner_user_id: rig.tenant, // 单用户会话口径：属主即审批人
-        session_id: session,
-        run_id: run_id.clone(),
-        function_call_id: call_id.clone(),
-        tool: "slow_tool".into(),
-        preview: json!({ "amount": 42 }).to_string(),
-        created_at: Utc::now(),
-    };
-    tools::ApprovalStore::record_pending(gate.as_ref(), pending)
+    // W-1 判别断言：窄行 run_id == durable run_id（旧 invocation 形态恒 inv-<uuid>
+    // ≠ 裸 UUID——本断言即红），行随真 GatedTool Ask 写点落库
+    let gate_db = gate.db_for_test();
+    let row = gate_db
+        .conn()
+        .query_one_raw(sea_orm::Statement::from_sql_and_values(
+            gate_db.backend(),
+            "SELECT function_call_id, run_id FROM approval_pending WHERE session_id = ?",
+            [sea_orm::Value::Uuid(Some(session))],
+        ))
         .await
-        .unwrap_or_else(|e| panic!("窄表行登记失败：{e}"));
+        .unwrap_or_else(|e| panic!("窄表行查询失败：{e}"));
+    let row = row.unwrap_or_else(|| panic!("停靠后窄表行应存在（GatedTool Ask 写点）"));
+    let call_id: String = row
+        .try_get("", "function_call_id")
+        .unwrap_or_else(|e| panic!("function_call_id 读取失败：{e}"));
+    assert!(!call_id.is_empty(), "窄表行应带 function_call_id");
+    let row_run_id: String = row
+        .try_get("", "run_id")
+        .unwrap_or_else(|e| panic!("run_id 读取失败：{e}"));
+    assert_eq!(
+        row_run_id, run_id,
+        "窄表行 run_id 必须是 durable run id（裸 UUID）——inv- 形态即 W-1 回归"
+    );
 
     // 关键单步：仅 decide_by_call（HTTP approve 窄路径真形态——无显式 wake）。
     // 修复前：决定落窄表后 run 恒 Waiting（claimable 判据 not_before 到期——

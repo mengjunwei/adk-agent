@@ -140,6 +140,12 @@ pub struct ApprovalGateImpl {
     inner: Arc<Inner>,
 }
 
+/// attended 父轮队列名（= `agent::native_kernel::NATIVE_QUEUE`，agent crate
+/// mod.rs:63——approval crate 不依赖 agent crate，字符串单点对齐；两处修改须同步）。
+/// 窄面 wake 的队列隔离键（评审 W-2）：该队列的停靠 run 唯一 wake 权在 native
+/// 控制面 `approve_by_call` ③→④→⑤，窄面 decide_by_call 跳过。
+const NATIVE_ATTENDED_QUEUE: &str = "attended-native";
+
 struct Inner {
     db: db_core::Database,
     tables: Mutex<Tables>,
@@ -377,21 +383,49 @@ impl ApprovalGateImpl {
         self.inner.service.get().cloned()
     }
 
-    /// 窄决定落库后的停靠 run 唤醒（item338 UX336 §4 High 修复）：goal-worker
-    /// 停靠形态（子 run/无人值守轮）的 run 不在 native 控制面（approve_by_call/
-    /// approve_sql_backfill 双双 miss），决定落窄表后无人 wake——run 永久
-    /// waitingForHuman（QA 实证：批后 120s+ 恒停靠、工具不执行、零 notice）。
-    /// 本唤醒与 native 路径同语义：框架 wake 对 Waiting=即刻可 claim（恢复重入
-    /// 消费窄决定）、Running=wake_pending（批准先于停靠落位的 O1 窗——run 下次
-    /// park 即带醒）、Queued/终态=no-op（幂等无害）。best-effort：无 runs 装配
-    /// （init_approval_service(None) 形态）静默跳过；失败 warn 留痕不传播（决定
-    /// 已在窄表，恢复扫描/service apply 面兜底）。调用点=decide_by_call 两个实现
-    /// （CAS 写成功后、withdraw 收口同层）。
+    /// 窄决定落库后的停靠 run 唤醒（item338 UX336 §4 High 修复；delta 二轮按
+    /// 评审 W-1/W-2 重构）：goal-worker 停靠形态（子 run/无人值守轮）的 run 不在
+    /// native 控制面（approve_by_call/approve_sql_backfill 双双 miss），决定落窄
+    /// 表后无人 wake——run 永久 waitingForHuman（QA 实证：批后 120s+ 恒停靠）。
+    ///
+    /// 先读后醒（评审 W-2 隔离 + O-1 消音），三重限定：
+    /// ① 查无 run（inv- 回落行/无 run 形态）静默跳过——不再打虚假 RUN_NOT_FOUND
+    ///    warn（旧版每笔 native 审批必打一条）；
+    /// ② `attended-native` 队列跳过——native run 的唯一 wake 权保留给
+    ///    `approve_by_call` ③→④→⑤ 序（窄面在 ③ 处提前唤醒会在 ④ 失败回滚未清
+    ///    resume_grant 时放行工具执行；且与 ⑤ `wake_matching_park` 二连 wake 置
+    ///    wake_pending=TRUE 毒化同轮第二次审批停靠）；
+    /// ③ 只唤 `Waiting`——Running 态 wake 同样置 wake_pending 残留（同毒化机理；
+    ///    批准先于停靠落位的瞬态窗界不经此路径：UI 卡随 on_approval_held 推送、
+    ///    晚于 park 落位）。终态天然被 ③ 排除。
+    ///
+    /// best-effort：无 runs 装配（init_approval_service(None) 形态）静默跳过；
+    /// wake 失败 warn 留痕不传播（决定已在窄表——goal-worker "tasks" 队列无恢复
+    /// 扫描兜底，wake 是唯一恢复触发点）。调用点=decide_by_call 两个实现（CAS 写
+    /// 成功后、withdraw 收口同层）。
     async fn wake_parked_run(&self, run_id: &str) {
         let Some(runs) = self.inner.runs.get() else {
             return;
         };
         if run_id.is_empty() {
+            return;
+        }
+        let Ok(Some(record)) = runs.get(run_id).await else {
+            return;
+        };
+        if record.queue == NATIVE_ATTENDED_QUEUE {
+            tracing::debug!(
+                run_id = run_id,
+                "attended-native 队列停靠由 native 控制面 wake（窄面跳过——W-2 隔离）"
+            );
+            return;
+        }
+        if record.state != adk_core::RunState::Waiting {
+            tracing::debug!(
+                run_id = run_id,
+                state = ?record.state,
+                "非停靠态不 wake（防 wake_pending 残留毒化同轮后续审批——W-2 隔离）"
+            );
             return;
         }
         match runs.wake(run_id).await {
@@ -402,7 +436,7 @@ impl ApprovalGateImpl {
             Err(e) => tracing::warn!(
                 run_id = run_id,
                 error = %e,
-                "停靠 run 唤醒失败（决定已在窄表，恢复扫描兜底）"
+                "停靠 run 唤醒失败（决定已在窄表——tasks 队列无恢复扫描，wake 为唯一恢复触发点）"
             ),
         }
     }

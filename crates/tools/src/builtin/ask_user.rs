@@ -109,7 +109,7 @@ string of {\"question\", \"header?\", \"options\": [{\"label\", \"description?\"
                     tenant_id: tenant,
                     owner_user_id: owner,
                     session_id: session,
-                    run_id: ctx.invocation_id().to_string(),
+                    run_id: crate::approval::pending_run_id(ctx.as_ref()),
                     function_call_id: ctx.function_call_id().to_string(),
                     tool: self.name().to_string(),
                     preview: payload.to_string(),
