@@ -72,6 +72,7 @@ fn all_fourteen_variants_use_snake_case_tag() {
             mime: "application/octet-stream".into(),
             size: 1,
             file_id: "f".into(),
+            origin: 0,
         },
         SseEvent::SteerAccepted {
             note: "已加入下一轮".into(),
@@ -86,6 +87,49 @@ fn all_fourteen_variants_use_snake_case_tag() {
         assert!(ALL_TYPES.contains(&tag.as_str()), "未知事件 tag: {tag}");
     }
     assert_eq!(samples.len(), 14);
+}
+
+/// item 329 UX P-A：ArtifactCreated.origin 加字段（非破坏，不 bump
+/// PROTOCOL_VERSION——同枚举 filename/mime/size/file_id 先例同款）。
+/// 两形态断言：新服务端事件带 origin（数值直传）；旧服务端事件 JSON 缺席
+/// origin → serde default 兜 0（存量行不回填口径，前端全量呈现兜底）。
+#[test]
+fn artifact_created_origin_additive_field_two_forms() {
+    // 有形态：origin 数值直传（数值契约——2=vision 编辑产物、3=workspace 抄送、
+    // 4=框架桥；语义常量单源在 attachments::artifact ORIGIN_*，wire 只锁数值面）
+    let with_origin = SseEvent::ArtifactCreated {
+        object_key: "k".into(),
+        digest: "d".into(),
+        filename: "a.png".into(),
+        mime: "image/png".into(),
+        size: 8,
+        file_id: "f".into(),
+        origin: 3,
+    };
+    let j = serde_json::to_value(&with_origin).unwrap_or_default();
+    assert_eq!(j["type"], "artifact_created");
+    assert_eq!(j["origin"], 3, "origin 有形态：数值直传");
+    assert_eq!(j["fileId"], "f", "既有 camelCase 面不变");
+
+    // 无形态：旧服务端 JSON 缺 origin → serde default 兜 0（ORIGIN_UNKNOWN）
+    let legacy: SseEvent = serde_json::from_value(serde_json::json!({
+        "type": "artifact_created",
+        "objectKey": "k",
+        "digest": "d",
+        "filename": "a.png",
+        "mime": "image/png",
+        "size": 8,
+        "fileId": "f",
+    }))
+    .unwrap_or_else(|e| panic!("无 origin 的旧形态应可反序列化: {e}"));
+    match legacy {
+        SseEvent::ArtifactCreated { origin, .. } => {
+            assert_eq!(origin, 0, "origin 无形态：缺席兜 0（存量不回填口径）");
+        }
+        other => panic!("应为 ArtifactCreated，实际 {other:?}"),
+    }
+    // 红线反向断言：加字段非加变体，PROTOCOL_VERSION 锁 v8 不 bump
+    assert_eq!(wire::PROTOCOL_VERSION, 8u32, "加字段不 bump 协议版本");
 }
 
 /// goal 快照夹具（与 goal_protocol_test 同形态；status 传五态 snake_case 串）。

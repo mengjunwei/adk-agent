@@ -36,7 +36,18 @@ size: bigint,
 /**
  * attachments 行 UUID（`/api/files/{id}` 读取端点寻址键）
  */
-fileId: string, } | { "type": "steer_accepted", note: string, } | { "type": "goal_updated", goal: GoalSnapshot, } | { "type": "board_message_arrived", fromSession: string, channel: string, preview: string, } | { "type": "subagent_started", subagent: SubagentSnapshot, } | { "type": "subagent_running", subagent: SubagentSnapshot, } | { "type": "subagent_finished", subagent: SubagentSnapshot, } | { "type": "subagent_waiting_approval", subagent: SubagentSnapshot, } | { "type": "approval_resolved", functionCallId: string, tool: string, 
+fileId: string, 
+/**
+ * 产物来源锚（item 329 UX P-A）：G7 `attachments.origin` 单源在事件/
+ * 行面的透出——判定单源 J1：2=vision 编辑产物（交付物）、3=workspace
+ * 抄送（过程产物）、4=框架桥（过程产物）；1=upload 不走本事件；
+ * 0=存量行/缺省（迁移 DEFAULT——旧服务端事件缺席该字段经 serde
+ * default 兜 0，存量行不回填，前端按全量呈现兜底）。语义常量单源在
+ * `attachments::artifact` ORIGIN_*（wire 不反依 attachments，仅登记
+ * 数值契约）。加字段非破坏不 bump PROTOCOL_VERSION（旧客户端未知
+ * 字段忽略；同枚举 filename/mime/size/file_id 同款先例）。
+ */
+origin: number, } | { "type": "steer_accepted", note: string, } | { "type": "goal_updated", goal: GoalSnapshot, } | { "type": "board_message_arrived", fromSession: string, channel: string, preview: string, } | { "type": "subagent_started", subagent: SubagentSnapshot, } | { "type": "subagent_running", subagent: SubagentSnapshot, } | { "type": "subagent_finished", subagent: SubagentSnapshot, } | { "type": "subagent_waiting_approval", subagent: SubagentSnapshot, } | { "type": "approval_resolved", functionCallId: string, tool: string, 
 /**
  * 终态类别："approved"（允许执行）/ "denied"（拒绝——note 即拒绝理由）
  * / "answered"（ask 文本回答——正文在同名落库行 text）。枚举串前向兼容：
