@@ -36,18 +36,26 @@ import {
 } from '@/components/icons';
 
 /**
- * 运行中提交去向（三态提交选择，调查报告 §4-②「提交时三选一」形态）：queue=
- * 排队（默认，当前轮终态后 FIFO 自动派发——既有语义不变）；injectNow=立即注入
- * 当前轮（POST /steer，不打断运行）；nextRound=下轮优先直发（入队并移到队首，
- * 当前轮终态后首个发出——Zed Send Now 等价形态）。带附件提交恒注入当前轮
- * （附件是「本轮就要看」的意图信号——期B B3 裁决，不因选择漂移），三态只对
- * 纯文本生效。
+ * 运行中提交去向（三态提交选择——item 331 Q1 改为发送钮旁去向菜单承载，语义面
+ * 不变）：queue=排队（当前轮终态后 FIFO 自动派发）；injectNow=立即注入当前轮
+ * （POST /steer，不打断运行）；nextRound=立即发（默认——入队并移到队首，当前轮
+ * 终态后第一个发出，优先于已排队消息——Zed Send Now 等价形态）。带附件提交恒
+ * 注入当前轮（附件是「本轮就要看」的意图信号——期B B3 裁决，不因选择漂移），
+ * 三态只对纯文本生效。审批挂起态强制 queue（挂起降噪——canAutoDispatch 挂起期
+ * 不派发，「立即发/注入」在挂起态不成立）。
  */
 export type SteerSubmitPlan = 'queue' | 'injectNow' | 'nextRound';
 
-/** 三态选项词表（选择器渲染与提交钮文案回显单源）：label/title=选择器 pill；
- *  sendLabel/sendTitle=提交钮可访问名/悬停（queue 保持既有「排队发送」可访问名
- *  ——旧断言与读屏口径零波及）。 */
+/** 默认提交去向（item 331 owner 拍板「默认立即发」）：nextRound——运行中回车
+ * 即入队置队首，当前轮终态后第一个发出；显式选「排队」才走 FIFO 追加。 */
+const DEFAULT_SUBMIT_PLAN: SteerSubmitPlan = 'nextRound';
+
+/**
+ * 三态选项词表（去向菜单项与提交钮文案回显单源）：label=菜单项标题；
+ * title=菜单项次级说明（desc）；sendLabel/sendTitle=提交钮可访问名/悬停
+ * （queue 保持既有「排队发送」可访问名——旧断言与读屏口径零波及）。
+ * 菜单序 = 立即发（默认）→ 排队 → 注入当前轮。
+ */
 const SUBMIT_PLAN_OPTIONS: Array<{
   value: SteerSubmitPlan;
   label: string;
@@ -55,6 +63,13 @@ const SUBMIT_PLAN_OPTIONS: Array<{
   sendLabel: string;
   sendTitle: string;
 }> = [
+  {
+    value: 'nextRound',
+    label: '立即发',
+    title: '立即发：移到队首，当前轮结束后第一个发送（优先于已排队消息）',
+    sendLabel: '立即发送',
+    sendTitle: '立即发：移到队首，当前轮结束后第一个发送（优先于已排队消息）',
+  },
   {
     value: 'queue',
     label: '排队',
@@ -68,13 +83,6 @@ const SUBMIT_PLAN_OPTIONS: Array<{
     title: '立即注入当前轮（不打断运行）：steer 注入进行中轮次，不中断当前 run',
     sendLabel: '注入当前轮',
     sendTitle: '立即注入当前轮（不打断运行）——steer 注入进行中轮次，不中断当前 run',
-  },
-  {
-    value: 'nextRound',
-    label: '下轮优先',
-    title: '下轮优先直发：移到队首，当前轮结束后第一个发送',
-    sendLabel: '下轮优先直发',
-    sendTitle: '下轮优先直发：移到队首，当前轮结束后第一个发送',
   },
 ];
 
@@ -115,6 +123,11 @@ export interface ComposerProps {
   queuePaused?: boolean;
   onResumeQueue?(): void;
   onClearQueue?(): void;
+  /** 审批挂起合成信号（item 331 挂起降噪，ChatPage queueApprovalPending 直传
+   *  = pendingApproval ∨ 等待表恢复 ∨ approvalBusy）：去向菜单锁定强制排队、
+   *  队列头/占位文案分流（canAutoDispatch 挂起期不派发——「下轮自动处理」在
+   *  挂起态是误导）；缺省 false 不分流（旧行为兼容） */
+  approvalPending?: boolean;
   /** 上下文容量圆环数据源（ChatPage 透传 state.usage）；null 时圆环隐藏 */
   usage?: { used: number; window: number; breakdown?: UsageBreakdownItem[] } | null;
   /** 附件 vision 门控（审计 P3 #24）：false=当前模型无图片理解能力——图片文件
@@ -192,10 +205,10 @@ const LONG_TEXT_PASTE = 15_360;
 export function Composer(props: ComposerProps) {
   const [text, setText] = useState('');
   const [drafts, setDrafts] = useState<DraftAttachment[]>([]);
-  // 运行中提交去向（三态提交选择）：选择器仅运行期渲染（空闲提交走 send 通道
-  // 与此无关）；选择跨运行期保持（Zed Steer toggle 同款粘性——选择器常驻可见，
-  // 当前去向始终诚实回显，不隐式重置）
-  const [submitPlan, setSubmitPlan] = useState<SteerSubmitPlan>('queue');
+  // 运行中提交去向（三态提交选择，item 331 Q1 去向菜单承载）：选择器改发送钮
+  // 旁菜单触发器（默认立即发=owner 拍板）；选择跨运行期保持（Zed Steer toggle
+  // 同款粘性——触发器常驻可见，当前去向诚实回显，不隐式重置）
+  const [submitPlan, setSubmitPlan] = useState<SteerSubmitPlan>(DEFAULT_SUBMIT_PLAN);
   // 附件上限提示（对齐参照实现 Z9 toast 语义——无 toast 体系，框下内联提示行
   // 3 秒自动消退；同批连续触发重置计时）
   const [limitNotice, setLimitNotice] = useState(false);
@@ -382,10 +395,12 @@ export function Composer(props: ComposerProps) {
     } else {
       // steer 通道（期B B3 多模态 + 三态提交选择）：携带已上传附件走 POST /steer
       // （运行中补图，不打断运行；附件恒注入当前轮——「本轮就要看」的意图信号，
-      // 不随提交去向选择漂移）；纯文本按 submitPlan 分流（queue=默认排队保持
-      // 既有单参调用形态兼容；injectNow=立即注入当前轮；nextRound=入队并置队首
-      // 下轮优先直发）。草稿随提交清空（与 send 同口径——注入失败时宿主页经
-      // draftBackfill 通道回填原文，不丢字）
+      // 不随提交去向选择漂移）；纯文本按提交去向分流（nextRound=立即发默认——
+      // 入队置队首；queue=排队 FIFO 追加保持既有单参调用形态兼容；injectNow=
+      // 立即注入当前轮）。审批挂起强制 queue（canAutoDispatch 挂起期不派发——
+      // 立即发/注入在挂起态不成立，粘性选择暂不生效，resolve 后恢复）。
+      // 草稿随提交清空（与 send 同口径——注入失败时宿主页经 draftBackfill 通道
+      // 回填原文，不丢字）
       const attachments: MessageAttachment[] = ackedDrafts.map((d) => ({
         id: (d.ack as UploadAck).id,
         name: d.file.name,
@@ -396,15 +411,14 @@ export function Composer(props: ComposerProps) {
       }));
       setDrafts([]);
       setText('');
-      // plan=queue（默认）保持既有单参/双参调用形态（旧断言与调用方零波及）；
-      // 显式选择才携带第三参
-      if (submitPlan === 'queue') {
-        if (attachments.length > 0) props.onSteer(text.trim(), attachments);
-        else props.onSteer(text.trim());
-      } else {
-        if (attachments.length > 0) props.onSteer(text.trim(), attachments, submitPlan);
-        else props.onSteer(text.trim(), undefined, submitPlan);
-      }
+      const plan: SteerSubmitPlan = props.approvalPending ? 'queue' : submitPlan;
+      // 附件恒注入当前轮（期B B3：宿主页 attachments 臂直发 POST /steer 不读
+      // plan——保持既有双参调用形态，不随去向选择漂移）；纯文本 queue（显式选
+      // 排队/挂起强制）保持既有单参调用形态（旧断言与调用方零波及）；显式去向
+      // 才携带第三参
+      if (attachments.length > 0) props.onSteer(text.trim(), attachments);
+      else if (plan === 'queue') props.onSteer(text.trim());
+      else props.onSteer(text.trim(), undefined, plan);
     }
   };
 
@@ -412,11 +426,15 @@ export function Composer(props: ComposerProps) {
     textareaRef.current = el;
   }, []);
 
-  // 占位文案（参照 chat.placeholder 三态）：任务处理中「继续输入以排队后续修改」；
-  // 空闲时按有无历史分「向 … 提问」/「提出后续修改要求」（本项目无 @ 上下文与
-  // / 斜杠命令，新任务文案不带这两段）
+  // 占位文案（参照 chat.placeholder 三态 + item 331 审批挂起分流）：审批挂起运行中
+  // 「等待审批中——输入将排队，审批结束后自动处理」（挂起降噪——诚实承载强制排队
+  // 口径；仅 running 期生效——held 终态 running=false，空闲直发语义照旧不冒充排队）；
+  // 任务处理中「继续输入以排队后续修改」；空闲时按有无历史分「向 … 提问」/
+  // 「提出后续修改要求」（本项目无 @ 上下文与 / 斜杠命令，新任务文案不带这两段）
   const placeholder = props.running
-    ? '继续输入以排队后续修改'
+    ? props.approvalPending
+      ? '等待审批中——输入将排队，审批结束后自动处理'
+      : '继续输入以排队后续修改'
     : props.hasHistory
       ? '提出后续修改要求'
       : '向 adk-agent 提问';
@@ -424,6 +442,32 @@ export function Composer(props: ComposerProps) {
   const images = drafts.filter((d) => d.isImage);
   const docs = drafts.filter((d) => !d.isImage);
   const hasAckedDrafts = drafts.some((d) => d.ack !== null);
+
+  // 提交去向派生（item 331 Q1 去向菜单 + 挂起降噪）：effectivePlan=审批挂起强制
+  // queue 后的实际去向（提交与提交钮回显同源）；附件草稿在场时 B3 锁定注入当前轮。
+  const effectivePlan: SteerSubmitPlan = props.approvalPending ? 'queue' : submitPlan;
+  const planOption = SUBMIT_PLAN_OPTIONS.find((o) => o.value === effectivePlan);
+  const planLocked = props.approvalPending || hasAckedDrafts;
+  // 触发器文案分流：挂起=「排队（审批结束后自动处理）」（§三.4 回显——强制排队
+  // 口径在场解释）；附件随本轮=B3 诚实回显（现状仅藏在 title 里）；其余=当前去向
+  const planTriggerLabel = props.approvalPending
+    ? '排队（审批结束后自动处理）'
+    : hasAckedDrafts
+      ? '附件随本轮'
+      : (planOption?.label ?? '立即发');
+  const planTriggerTitle = props.approvalPending
+    ? '审批挂起中：提交将排队，审批结束后自动处理'
+    : hasAckedDrafts
+      ? '附件随本轮注入当前轮（不打断运行）——附件是「本轮就要看」的意图信号（期B B3）'
+      : `发送去向：${planOption?.title ?? ''}`;
+  // 非默认去向徽标（owner 拍板）：显式选中非默认（排队/注入当前轮）时发送钮旁
+  // 小徽标提示——挂起强制 queue 与附件锁定不是「选中」，不出徽标（锁定态由触发
+  // 器文案承载）；空闲无去向概念不出
+  const showPlanBadge =
+    props.running &&
+    !props.approvalPending &&
+    !hasAckedDrafts &&
+    submitPlan !== DEFAULT_SUBMIT_PLAN;
 
   return (
     /* 输入区外层全宽（左右 16px 与消息列同缘；底 16px——参照 dock 的 pb-4）：
@@ -437,7 +481,9 @@ export function Composer(props: ComposerProps) {
             <span>
               {props.queuePaused
                 ? `待处理 ${props.steerQueue.length} 条（已暂停）`
-                : `待处理 ${props.steerQueue.length} 条（下轮自动处理）`}
+                : props.approvalPending
+                  ? `待处理 ${props.steerQueue.length} 条（审批结束后自动处理）`
+                  : `待处理 ${props.steerQueue.length} 条（下轮自动处理）`}
             </span>
             <span className="flex shrink-0 items-center gap-2">
               {props.queuePaused && props.onResumeQueue ? (
@@ -626,40 +672,9 @@ export function Composer(props: ComposerProps) {
             ) : null}
           </div>
         ) : null}
-        {/* 运行中提交去向三选（三态提交选择，报告 §4-②「提交时三选一」形态）：
-            紧贴输入框上沿常驻可见（提交前可切换，当前去向诚实回显——不隐式弹层
-            不抢焦点）；默认排队=既有语义不变。仅运行期渲染（空闲提交走 send 通道
-            无此选择）；带附件提交恒注入当前轮（期B B3 裁决），选择只对纯文本生效。
-            与右簇四档审批快切/模型快切/会话配置并存正交：那些改 settings 下一轮
-            生效，本选择器只决定「本次提交怎么送」 */}
-        {props.running ? (
-          <div
-            className="flex flex-wrap items-center gap-1.5"
-            data-testid="steer-submit-plan"
-            role="radiogroup"
-            aria-label="本次提交去向"
-          >
-            <span className="text-[11px] text-[var(--muted)]">本次提交</span>
-            {SUBMIT_PLAN_OPTIONS.map((o) => (
-              <button
-                key={o.value}
-                type="button"
-                role="radio"
-                aria-checked={submitPlan === o.value}
-                title={o.title}
-                data-testid={`steer-submit-plan-${o.value}`}
-                onClick={() => setSubmitPlan(o.value)}
-                className={`cursor-pointer rounded-full border px-2 py-0.5 text-[11px] transition-colors ${
-                  submitPlan === o.value
-                    ? 'border-[var(--accent)] bg-[var(--accent-dim)] text-[var(--accent-secondary)]'
-                    : 'border-[var(--border)] text-[var(--muted)] hover:text-[var(--text)]'
-                }`}
-              >
-                {o.label}
-              </button>
-            ))}
-          </div>
-        ) : null}
+        {/* 运行中提交去向选择器已退役（item 331 Q1）：三选一 chips 常驻行拆除——
+            去向选择降为发送钮旁「去向」菜单触发器（右簇 composer-tools-right 内，
+            ComposerMenu 基座），默认立即发；审批挂起锁定强制排队（见下方触发器） */}
         <textarea
           ref={onTextarea}
           aria-label="消息输入框"
@@ -836,26 +851,68 @@ export function Composer(props: ComposerProps) {
                 }}
               />
             ) : null}
+            {/* 运行中提交去向菜单（item 331 Q1：chips 常驻行退役后的去向唯一面）：
+                触发器回显当前去向（挂起锁定显「排队（审批结束后自动处理）」/附件草稿
+                锁定显「附件随本轮」）；菜单三项=立即发（默认）/排队/注入当前轮
+                （词表 SUBMIT_PLAN_OPTIONS 单源，desc 即原 title 词表）；粘性保持
+                （跨 rerender 不重置）。挂起降噪：触发器禁用强制排队——canAutoDispatch
+                挂起期不派发，立即发/注入在挂起态不成立。与四档审批快切/模型快切/
+                会话配置并存正交：那些改 settings 下一轮生效，本菜单只决定「本次提交
+                怎么送」 */}
             {props.running ? (
-              /* 运行中单钮两态：空文本=打断方块；有文本=按提交去向分流（排队=
-                 加入本地队列下轮自动处理；injectNow=立即注入当前轮；nextRound=
-                 下轮优先直发；带附件草稿时恒=注入当前轮（B3 steer 多模态——附件
-                 即本轮意图））。label/title 随选择回显（提交去向诚实呈现） */
+              <>
+                <ComposerMenu
+                  testid="composer-plan-menu"
+                  ariaLabel="发送去向"
+                  triggerTitle={planTriggerTitle}
+                  align="right"
+                  disabled={planLocked}
+                  items={SUBMIT_PLAN_OPTIONS.map((o) => ({
+                    value: o.value,
+                    title: o.label,
+                    desc: o.title,
+                    selected: o.value === effectivePlan,
+                  }))}
+                  onSelect={(v) => {
+                    if (v === 'queue' || v === 'injectNow' || v === 'nextRound')
+                      setSubmitPlan(v);
+                  }}
+                  trigger={
+                    <>
+                      <span className="composer-menu-trigger-label">{planTriggerLabel}</span>
+                      <Icon size={12}>{ICON_CHEVRON_DOWN}</Icon>
+                    </>
+                  }
+                />
+                {showPlanBadge ? (
+                  <span
+                    className="composer-send-plan-badge"
+                    data-testid="composer-send-plan-badge"
+                    title={`本次提交去向：${planOption?.label ?? ''}（非默认去向）`}
+                  >
+                    {planOption?.label}
+                  </span>
+                ) : null}
+              </>
+            ) : null}
+            {props.running ? (
+              /* 运行中单钮两态：空文本=打断方块；有文本=按提交去向分流（立即发=
+                 入队置队首当前轮结束后第一个发出；排队=加入本地队列 FIFO 自动处理；
+                 注入当前轮=steer 直达不打断；带附件草稿时恒=注入当前轮（B3 steer
+                 多模态——附件即本轮意图）；审批挂起强制排队）。label/title 随去向
+                 回显（提交去向诚实呈现） */
               text.trim().length > 0 || drafts.some((d) => d.ack !== null) ? (
                 <button
                   type="submit"
                   disabled={props.disabled}
-                  aria-label={
-                    hasAckedDrafts
-                      ? '注入当前轮'
-                      : (SUBMIT_PLAN_OPTIONS.find((o) => o.value === submitPlan)?.sendLabel ??
-                        '排队发送')
-                  }
+                  aria-label={hasAckedDrafts ? '注入当前轮' : (planOption?.sendLabel ?? '立即发送')}
                   title={
                     hasAckedDrafts
                       ? '注入当前轮（不打断运行）——附件随本轮注入'
-                      : (SUBMIT_PLAN_OPTIONS.find((o) => o.value === submitPlan)?.sendTitle ??
-                        '加入队列（当前轮结束后自动处理）')
+                      : props.approvalPending
+                        ? '加入队列（审批结束后自动处理）'
+                        : (planOption?.sendTitle ??
+                          '立即发：移到队首，当前轮结束后第一个发送（优先于已排队消息）')
                   }
                   className="tool-btn pill-btn"
                 >

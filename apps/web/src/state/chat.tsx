@@ -171,6 +171,12 @@ export interface ArtifactItem {
   /** attachments 行 UUID（/api/files/{id} 读取端点寻址键——Bearer fetch blob
    * 预览/下载；缺席 = 旧事件形态无下载通道） */
   fileId?: string;
+  /** 产物来源锚（item 331 UX 329 P-A 分流）：G7 attachments.origin 单源透出——
+   *  2=vision 交付物 / 3=workspace 抄送 / 4=框架桥（后两者=过程产物，不进恒显区
+   *  与 turn 产物条）；1=upload 不走本事件；0/缺席=存量行（迁移 DEFAULT、旧服务端
+   *  事件缺席字段、回放行 meta 无 origin）——按 D-329-5 现行为兜底全量呈现。
+   *  判定单源 utils/attachmentView.isProcessOrigin（数值契约 ORIGIN_* 对齐） */
+  origin?: number;
 }
 
 /**
@@ -846,7 +852,9 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
     case 'artifact_created':
       // 产物卡落卡（审计 P2 + 后端联动批 4 元信息扩展）：发送方已装配（写文件
       // 工具成功响应产物桥抄送下发）——filename/mime/size/fileId 承载卡片渲染
-      // 与下载通道（objectKey 保留存储坐标锚）
+      // 与下载通道（objectKey 保留存储坐标锚）；origin=item 331 分流锚（实时
+      // 事件 TS 契约必填 number，滚动升级窗旧服务端缺席运行时 undefined——
+      // 分流谓词按缺席=存量兜底全量呈现）
       return {
         ...state,
         items: state.items.concat({
@@ -858,6 +866,7 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
           mime: event.mime,
           size: Number(event.size ?? 0),
           fileId: event.fileId,
+          origin: event.origin,
         }),
       };
     case 'steer_accepted':
@@ -1560,6 +1569,9 @@ export function replayToItems(events: EventDto[]): UiItem[] {
           mime: typeof m['mime'] === 'string' ? (m['mime'] as string) : undefined,
           size: typeof m['size'] === 'number' ? m['size'] : undefined,
           fileId: typeof m['fileId'] === 'string' ? (m['fileId'] as string) : undefined,
+          // origin（item 331 分流锚）：存量行 meta 无 origin → undefined → 兜底
+          // 全量呈现（D-329-5 现行为）
+          origin: typeof m['origin'] === 'number' ? m['origin'] : undefined,
         });
         break;
       }

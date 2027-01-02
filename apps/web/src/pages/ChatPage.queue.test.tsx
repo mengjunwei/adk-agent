@@ -174,6 +174,13 @@ function typeAndEnter(text: string): void {
   fireEvent.keyDown(box(), { key: 'Enter' });
 }
 
+/** 显式切「排队」档（item 331 Q1：默认去向已改立即发=入队置队首——本文件回归
+ *  的 FIFO 队列语义须显式选「排队」承载；去向菜单=composer-plan-menu-*）。 */
+function pickQueuePlan(): void {
+  fireEvent.click(screen.getByTestId('composer-plan-menu-trigger'));
+  fireEvent.click(screen.getByTestId('composer-plan-menu-item-queue'));
+}
+
 async function emitStream(stream: MockStream, ev: SseEvent): Promise<void> {
   // 模拟服务端 RunRegistry：run_started 登记活跃，三终态帧到达即从注册表摘除
   const sid = sidFromPath(stream.path);
@@ -223,6 +230,7 @@ describe('ChatPage 本地消息队列（steer 改真实 FIFO 排队语义）', (
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
     await waitFor(() => expect(screen.getByRole('button', { name: '打断' })).toBeInTheDocument());
 
+    pickQueuePlan();
     typeAndEnter('排队A');
     typeAndEnter('排队B');
     expect(queueTexts()).toEqual(['排队A', '排队B']);
@@ -263,6 +271,7 @@ describe('ChatPage 本地消息队列（steer 改真实 FIFO 排队语义）', (
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'ra' });
     m.runStatus['s-a'] = { running: true, runId: 'ra' };
+    pickQueuePlan();
     typeAndEnter('A待办1');
     typeAndEnter('A待办2');
     expect(queueTexts()).toEqual(['A待办1', 'A待办2']);
@@ -322,6 +331,7 @@ describe('ChatPage 本地消息队列（steer 改真实 FIFO 排队语义）', (
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     typeAndEnter('早退消息');
     typeAndEnter('后一条');
 
@@ -440,6 +450,7 @@ describe('ChatPage 本地消息队列（steer 改真实 FIFO 排队语义）', (
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     typeAndEnter('注入这条');
     typeAndEnter('继续排队这条');
 
@@ -472,6 +483,7 @@ describe('ChatPage 本地消息队列（steer 改真实 FIFO 排队语义）', (
     await waitFor(() => expect(screen.getByRole('button', { name: '打断' })).toBeInTheDocument());
     await settle();
     expect(m1.postRuns()).toHaveLength(0);
+    pickQueuePlan();
     typeAndEnter('运行中再追加');
     expect(queueTexts()).toEqual(['刷新前已排队', '运行中再追加']);
     expect(m1.postRuns()).toHaveLength(0);
@@ -554,6 +566,7 @@ describe('ChatPage 本地消息队列（steer 改真实 FIFO 排队语义）', (
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r-bg1' });
     m.runStatus['s-bg'] = { running: true, runId: 'r-bg1' };
+    pickQueuePlan();
     typeAndEnter('bg排队1');
     typeAndEnter('bg排队2');
     expect(queueTexts()).toEqual(['bg排队1', 'bg排队2']);
@@ -606,6 +619,7 @@ describe('ChatPage 本地消息队列（steer 改真实 FIFO 排队语义）', (
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'rp' });
+    pickQueuePlan();
     typeAndEnter('持久化第一条');
     expect(queueTexts()).toEqual(['持久化第一条']);
     typeAndEnter('持久化第二条');

@@ -38,11 +38,11 @@ describe('Composer Enter 发送', () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
-  it('运行中 Enter 走 steer 通道', async () => {
+  it('运行中 Enter 走 steer 通道（默认去向=立即发，第三参携带）', async () => {
     const { onSteer } = setup(true);
     const box = screen.getByRole('textbox', { name: '消息输入框' });
     await userEvent.type(box, '换个思路{Enter}');
-    expect(onSteer).toHaveBeenCalledWith('换个思路');
+    expect(onSteer).toHaveBeenCalledWith('换个思路', undefined, 'nextRound');
   });
 });
 
@@ -256,17 +256,17 @@ describe('Composer composer 形态', () => {
     expect(Number.parseFloat(box.style.height)).toBeGreaterThanOrEqual(40);
   });
 
-  it('运行中单钮两态：空文本=打断（stop-btn），输入文本=排队发送（pill-btn）；空闲渲染发送（send-btn）', async () => {
+  it('运行中单钮两态：空文本=打断（stop-btn），输入文本=立即发送（pill-btn，默认去向回显）；空闲渲染发送（send-btn）', async () => {
     const user = userEvent.setup();
     const { rerender } = render(
       <Composer running onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} />,
     );
     // 空文本：打断钮（红方块）
     expect(screen.getByRole('button', { name: '打断' }).className).toContain('stop-btn');
-    expect(screen.queryByRole('button', { name: '排队发送' })).not.toBeInTheDocument();
-    // 输入文本：钮切换为排队发送（纸飞机）——打断钮消失
+    expect(screen.queryByRole('button', { name: '立即发送' })).not.toBeInTheDocument();
+    // 输入文本：钮切换为立即发送（默认去向=立即发，纸飞机）——打断钮消失
     await user.type(screen.getByRole('textbox', { name: '消息输入框' }), '调整方向');
-    expect(screen.getByRole('button', { name: '排队发送' }).className).toContain('pill-btn');
+    expect(screen.getByRole('button', { name: '立即发送' }).className).toContain('pill-btn');
     expect(screen.queryByRole('button', { name: '打断' })).not.toBeInTheDocument();
     rerender(<Composer running={false} onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} />);
     expect(screen.getByRole('button', { name: '发送' }).className).toContain('send-btn');
@@ -281,9 +281,9 @@ describe('Composer composer 形态', () => {
     const stop = screen.getByRole('button', { name: '打断' });
     expect(stop.querySelector('svg')).not.toBeNull();
     expect(stop.textContent).toBe('');
-    // 输入文本后钮切换：排队发送（纸飞机 svg）无文字子节点
+    // 输入文本后钮切换：立即发送（纸飞机 svg）无文字子节点
     await user.type(screen.getByRole('textbox', { name: '消息输入框' }), '调整方向');
-    const steer = screen.getByRole('button', { name: '排队发送' });
+    const steer = screen.getByRole('button', { name: '立即发送' });
     expect(steer.querySelector('svg')).not.toBeNull();
     expect(steer.textContent).toBe('');
     rerender(<Composer running={false} onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} />);
@@ -1116,7 +1116,8 @@ describe('Composer 审批策略四档快切', () => {
     );
     // 队列在场（条目渲染不因新控件回归），摘除回调照常
     expect(screen.getAllByTestId('steer-queue-item')).toHaveLength(2);
-    // 三个控件触发器并存（会话配置/审批快切/模型快切——running 期全可见）
+    // 四个控件触发器并存（提交去向/会话配置/审批快切/模型快切——running 期全可见）
+    expect(screen.getByTestId('composer-plan-menu-trigger')).toBeInTheDocument();
     expect(screen.getByTestId('composer-approval-menu-trigger')).toBeInTheDocument();
     expect(screen.getByTestId('composer-model-menu-trigger')).toBeInTheDocument();
     expect(screen.getByTestId('composer-controls-menu-trigger')).toBeInTheDocument();
@@ -1209,74 +1210,106 @@ describe('Composer steer 多模态', () => {
     expect(screen.queryByTestId('attachment-chips')).not.toBeInTheDocument();
   });
 
-  it('纯文本运行期提交仍走 onSteer 单参（本地队列语义不变）', () => {
+  it('纯文本运行期提交走 onSteer（默认去向=立即发第三参；附件恒双参 B3 形态不变）', () => {
     const { onSteer } = renderRunningWithUpload(vi.fn().mockResolvedValue({} as UploadAck));
     fireEvent.change(screen.getByLabelText('消息输入框'), { target: { value: '排队文本' } });
     fireEvent.submit(screen.getByTestId('composer'));
     expect(onSteer).toHaveBeenCalledTimes(1);
     expect(onSteer.mock.calls[0]?.[0]).toBe('排队文本');
     expect(onSteer.mock.calls[0]?.[1]).toBeUndefined();
+    expect(onSteer.mock.calls[0]?.[2]).toBe('nextRound');
   });
 });
 
-// ---- 三态提交选择（steer-submit-plan）+ 队列条目编辑回填（subagent-steer 件二）----
+// ---- 提交去向菜单（item 331 Q1：chips 常驻行退役——发送钮旁去向菜单承载三态）----
 
-describe('Composer 运行中提交去向三选（steer-submit-plan）', () => {
-  it('运行期渲染三选 radiogroup 默认排队选中；空闲不渲染', () => {
+describe('Composer 提交去向菜单（item 331 Q1）', () => {
+  /** 打开去向菜单并点选目标项（testid 沿用 plan 值锚：composer-plan-menu-item-*）。 */
+  function pickPlan(plan: string) {
+    fireEvent.click(screen.getByTestId('composer-plan-menu-trigger'));
+    fireEvent.click(screen.getByTestId(`composer-plan-menu-item-${plan}`));
+  }
+
+  it('运行期渲染去向菜单触发器（默认立即发回显）；菜单三项词表在场（默认项勾选）；空闲不渲染', () => {
     const { rerender } = render(
       <Composer running onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} />,
     );
-    const group = screen.getByTestId('steer-submit-plan');
-    expect(group.getAttribute('role')).toBe('radiogroup');
-    expect(screen.getByTestId('steer-submit-plan-queue').getAttribute('aria-checked')).toBe('true');
-    expect(screen.getByTestId('steer-submit-plan-injectNow').textContent).toBe('注入当前轮');
-    expect(screen.getByTestId('steer-submit-plan-nextRound').textContent).toBe('下轮优先');
-    // 空闲（send 通道）不渲染选择器
+    const trigger = screen.getByTestId('composer-plan-menu-trigger');
+    expect(trigger).toHaveTextContent('立即发');
+    // 菜单展开：三项 = 立即发（默认勾选）/ 排队 / 注入当前轮
+    fireEvent.click(trigger);
+    expect(screen.getByTestId('composer-plan-menu-item-nextRound')).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
+    expect(screen.getByTestId('composer-plan-menu-item-queue').textContent).toContain('排队');
+    expect(screen.getByTestId('composer-plan-menu-item-injectNow').textContent).toContain(
+      '注入当前轮',
+    );
+    // 空闲（send 通道）不渲染去向菜单
     rerender(<Composer running={false} onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} />);
-    expect(screen.queryByTestId('steer-submit-plan')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('composer-plan-menu-trigger')).not.toBeInTheDocument();
   });
 
-  it('三态提交分流：默认排队单参（旧调用形态）；injectNow/nextRound 携带第三参', () => {
+  it('默认立即发：运行中提交携带第三参 nextRound；选排队回单参（FIFO 兼容形态）；选注入携带 injectNow', () => {
+    const onSteer = vi.fn();
+    render(<Composer running onSend={vi.fn()} onSteer={onSteer} onCancel={vi.fn()} />);
+    const box = screen.getByLabelText('消息输入框');
+    // 默认立即发：入队置队首（第三参携带）
+    fireEvent.change(box, { target: { value: '立即发文本' } });
+    fireEvent.submit(screen.getByTestId('composer'));
+    expect(onSteer).toHaveBeenCalledWith('立即发文本', undefined, 'nextRound');
+    // 选排队：单参（既有 FIFO 兼容形态）
+    pickPlan('queue');
+    fireEvent.change(box, { target: { value: '排队文本' } });
+    fireEvent.submit(screen.getByTestId('composer'));
+    expect(onSteer).toHaveBeenCalledWith('排队文本');
+    // 选注入当前轮：第三参携带
+    pickPlan('injectNow');
+    fireEvent.change(box, { target: { value: '插入说明' } });
+    fireEvent.submit(screen.getByTestId('composer'));
+    expect(onSteer).toHaveBeenCalledWith('插入说明', undefined, 'injectNow');
+  });
+
+  it('粘性保持：rerender 不重置去向选择，触发器诚实回显当前选择', () => {
     const onSteer = vi.fn();
     const { rerender } = render(
       <Composer running onSend={vi.fn()} onSteer={onSteer} onCancel={vi.fn()} />,
     );
-    const box = screen.getByLabelText('消息输入框');
-    // 默认排队：单参（兼容旧断言与调用方）
-    fireEvent.change(box, { target: { value: '排队文本' } });
-    fireEvent.submit(screen.getByTestId('composer'));
-    expect(onSteer).toHaveBeenCalledWith('排队文本');
-    // 切注入当前轮：第三参携带
-    fireEvent.click(screen.getByTestId('steer-submit-plan-injectNow'));
-    expect(screen.getByTestId('steer-submit-plan-injectNow').getAttribute('aria-checked')).toBe(
-      'true',
-    );
-    fireEvent.change(box, { target: { value: '插入说明' } });
-    fireEvent.submit(screen.getByTestId('composer'));
-    expect(onSteer).toHaveBeenCalledWith('插入说明', undefined, 'injectNow');
-    // 切下轮优先：第三参携带
-    fireEvent.click(screen.getByTestId('steer-submit-plan-nextRound'));
-    fireEvent.change(box, { target: { value: '优先任务' } });
-    fireEvent.submit(screen.getByTestId('composer'));
-    expect(onSteer).toHaveBeenCalledWith('优先任务', undefined, 'nextRound');
-    // rerender 不重置选择（粘性——当前去向诚实回显）
+    pickPlan('queue');
     rerender(<Composer running onSend={vi.fn()} onSteer={onSteer} onCancel={vi.fn()} />);
-    expect(screen.getByTestId('steer-submit-plan-nextRound').getAttribute('aria-checked')).toBe(
-      'true',
-    );
+    expect(screen.getByTestId('composer-plan-menu-trigger')).toHaveTextContent('排队');
+    fireEvent.change(screen.getByLabelText('消息输入框'), { target: { value: 'x' } });
+    fireEvent.submit(screen.getByTestId('composer'));
+    expect(onSteer).toHaveBeenCalledWith('x');
   });
 
-  it('提交钮 label/title 随提交去向回显（排队发送/注入当前轮/下轮优先直发）', () => {
+  it('非默认去向徽标：显式选排队/注入时发送钮旁出现徽标并跟随切换；回默认立即发即消失', () => {
+    render(<Composer running onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} />);
+    // 默认立即发：无徽标
+    expect(screen.queryByTestId('composer-send-plan-badge')).not.toBeInTheDocument();
+    // 选排队：徽标在场
+    pickPlan('queue');
+    expect(screen.getByTestId('composer-send-plan-badge')).toHaveTextContent('排队');
+    // 切注入：徽标跟随
+    pickPlan('injectNow');
+    expect(screen.getByTestId('composer-send-plan-badge')).toHaveTextContent('注入当前轮');
+    // 回默认：徽标消失
+    pickPlan('nextRound');
+    expect(screen.queryByTestId('composer-send-plan-badge')).not.toBeInTheDocument();
+  });
+
+  it('提交钮 label 随去向回显（立即发送/排队发送/注入当前轮）；与队列行注入钮全称互不冲突', () => {
     const { rerender } = render(
       <Composer running onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} />,
     );
     const box = screen.getByLabelText('消息输入框');
     fireEvent.change(box, { target: { value: 'x' } });
-    expect(screen.getByRole('button', { name: '排队发送' })).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId('steer-submit-plan-injectNow'));
+    expect(screen.getByRole('button', { name: '立即发送' })).toBeInTheDocument();
+    pickPlan('injectNow');
     expect(screen.getByRole('button', { name: '注入当前轮' })).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId('steer-submit-plan-nextRound'));
-    expect(screen.getByRole('button', { name: '下轮优先直发' })).toBeInTheDocument();
+    pickPlan('queue');
+    expect(screen.getByRole('button', { name: '排队发送' })).toBeInTheDocument();
     // 队列行注入钮全称与提交钮短名互不冲突（getByRole 全串匹配）
     rerender(
       <Composer
@@ -1289,8 +1322,103 @@ describe('Composer 运行中提交去向三选（steer-submit-plan）', () => {
         canSteerNow
       />,
     );
-    expect(screen.getByRole('button', { name: '下轮优先直发' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '排队发送' })).toBeInTheDocument();
     expect(screen.getByTestId('steer-queue-insert-now')).toBeInTheDocument();
+  });
+
+  it('审批挂起降噪：去向菜单锁定强制排队（粘性立即发被覆盖、提交单参不 promote）、占位/队列头文案分流、无徽标', () => {
+    const onSteer = vi.fn();
+    render(
+      <Composer
+        running
+        approvalPending
+        onSend={vi.fn()}
+        onSteer={onSteer}
+        onCancel={vi.fn()}
+        steerQueue={[{ id: 'q-1', text: '排队A' }]}
+      />,
+    );
+    // 触发器锁定：disabled + 强制排队文案回显（可访问名仍「发送去向」）
+    const trigger = screen.getByTestId('composer-plan-menu-trigger') as HTMLButtonElement;
+    expect(trigger.disabled).toBe(true);
+    expect(trigger).toHaveTextContent('排队（审批结束后自动处理）');
+    // 粘性 nextRound（默认）被强制 queue：提交单参（不携带 promote 第三参）
+    fireEvent.change(screen.getByLabelText('消息输入框'), { target: { value: '挂起中提交' } });
+    fireEvent.submit(screen.getByTestId('composer'));
+    expect(onSteer).toHaveBeenCalledWith('挂起中提交');
+    // 占位文案分流（审批口径）
+    expect(
+      (screen.getByLabelText('消息输入框') as HTMLTextAreaElement).placeholder,
+    ).toBe('等待审批中——输入将排队，审批结束后自动处理');
+    // 队列头文案分流（审批结束后自动处理）
+    expect(screen.getByTestId('steer-queue-count').textContent).toContain('审批结束后自动处理');
+    // 挂起强制 queue 不是「选中」：无徽标
+    expect(screen.queryByTestId('composer-send-plan-badge')).not.toBeInTheDocument();
+  });
+
+  it('审批 resolve 恢复：队列头回「下轮自动处理」、去向菜单解禁（粘性选择回到回显）', () => {
+    const { rerender } = render(
+      <Composer
+        running
+        approvalPending
+        onSend={vi.fn()}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        steerQueue={[{ id: 'q-1', text: '排队A' }]}
+      />,
+    );
+    expect(screen.getByTestId('steer-queue-count').textContent).toContain('审批结束后自动处理');
+    expect(
+      (screen.getByTestId('composer-plan-menu-trigger') as HTMLButtonElement).disabled,
+    ).toBe(true);
+    rerender(
+      <Composer
+        running
+        onSend={vi.fn()}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        steerQueue={[{ id: 'q-1', text: '排队A' }]}
+      />,
+    );
+    expect(screen.getByTestId('steer-queue-count').textContent).toContain('下轮自动处理');
+    expect(
+      (screen.getByTestId('composer-plan-menu-trigger') as HTMLButtonElement).disabled,
+    ).toBe(false);
+    expect(screen.getByTestId('composer-plan-menu-trigger')).toHaveTextContent('立即发');
+  });
+
+  it('附件草稿在场：触发器锁定显示「附件随本轮」（B3 诚实回显），不出徽标、提交恒双参', async () => {
+    const onSteer = vi.fn();
+    const upload = vi.fn().mockResolvedValue({
+      id: 'att-9',
+      kind: 2,
+      mime: 'text/plain',
+      size: 2n,
+      digest: 'd',
+    } satisfies UploadAck);
+    render(
+      <Composer
+        running
+        onSend={vi.fn()}
+        onSteer={onSteer}
+        onCancel={vi.fn()}
+        upload={upload}
+      />,
+    );
+    fireEvent.change(screen.getByTestId('attachment-input') as HTMLInputElement, {
+      target: { files: [new File(['x'], 'doc.txt', { type: 'text/plain' })] },
+    });
+    await waitFor(() => expect(screen.getByText('✓')).toBeInTheDocument());
+    const trigger = screen.getByTestId('composer-plan-menu-trigger') as HTMLButtonElement;
+    expect(trigger).toHaveTextContent('附件随本轮');
+    expect(trigger.disabled).toBe(true);
+    expect(screen.queryByTestId('composer-send-plan-badge')).not.toBeInTheDocument();
+    // 提交：附件恒注入当前轮（既有双参形态——宿主页 attachments 臂直发，不读 plan）
+    fireEvent.change(screen.getByLabelText('消息输入框'), { target: { value: '带附件' } });
+    fireEvent.submit(screen.getByTestId('composer'));
+    expect(onSteer).toHaveBeenCalledTimes(1);
+    expect(onSteer.mock.calls[0]?.[0]).toBe('带附件');
+    expect((onSteer.mock.calls[0]?.[1] as MessageAttachment[]).length).toBe(1);
   });
 });
 

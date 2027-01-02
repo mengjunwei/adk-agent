@@ -357,3 +357,81 @@ describe('AttachmentsPage 删除确认', () => {
     expect(screen.getByText('还没有附件或产物')).toBeInTheDocument();
   });
 });
+
+describe('附件库来源分组（item 331 P-C：过程产物默认折叠）', () => {
+  it('混合来源分组渲染：交付面/其他展开、过程产物默认折叠（条目收纳不消失——组头计数仍在）', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['menu:sessions'] }));
+    vi.stubGlobal('fetch', vi.fn());
+    const { client } = makeApi({
+      listAttachments: async () =>
+        page([
+          att({ id: 'd-1', filename: '我传的.txt', origin: 1 }),
+          att({ id: 'd-2', filename: '视觉产物.png', kind: 1, mime: 'image/png', origin: 2 }),
+          att({ id: 'p-1', filename: 'analyze.py', origin: 3 }),
+          att({ id: 'p-2', filename: 'bridge-out.txt', origin: 4 }),
+          att({ id: 'z-1', filename: '存量.bin', origin: 0 }),
+        ]),
+    });
+    renderPage(client);
+    // 三组齐备（空组不渲染——此处三组全非空）
+    const deliverable = await screen.findByTestId('attachments-section-deliverable');
+    const process = screen.getByTestId('attachments-section-process');
+    const other = screen.getByTestId('attachments-section-other');
+    // 交付面（1∪2）展开：网格在场含两卡
+    expect(within(deliverable).getByTestId('attachments-grid')).toBeInTheDocument();
+    expect(within(deliverable).getByText('我传的.txt')).toBeInTheDocument();
+    expect(within(deliverable).getByText('视觉产物.png')).toBeInTheDocument();
+    // 过程产物（3∪4）默认折叠：组头在场 aria-expanded=false、条目网格不渲染
+    const toggle = within(process).getByTestId('attachments-group-process');
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(within(process).queryByTestId('attachments-grid')).not.toBeInTheDocument();
+    expect(within(process).queryByText('analyze.py')).not.toBeInTheDocument();
+    expect(within(process).getByText(/默认收纳/)).toBeInTheDocument();
+    // 组头计数徽标（2 条过程条目——收纳不消失）
+    expect(toggle.textContent).toContain('（2）');
+    // 其他组（存量 0 兜底）展开
+    expect(within(other).getByTestId('attachments-grid')).toBeInTheDocument();
+    expect(within(other).getByText('存量.bin')).toBeInTheDocument();
+  });
+
+  it('点开过程产物组：条目网格显形（下载/删除不受收纳影响），再点回收起', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['menu:sessions'] }));
+    vi.stubGlobal('fetch', vi.fn());
+    const { client } = makeApi({
+      listAttachments: async () =>
+        page([
+          att({ id: 'p-1', filename: 'analyze.py', origin: 3 }),
+          att({ id: 'p-2', filename: 'bridge-out.txt', origin: 4 }),
+        ]),
+    });
+    renderPage(client);
+    const toggle = await screen.findByTestId('attachments-group-process');
+    fireEvent.click(toggle);
+    const process = screen.getByTestId('attachments-section-process');
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    const grid = within(process).getByTestId('attachments-grid');
+    expect(within(grid).getByText('analyze.py')).toBeInTheDocument();
+    expect(within(grid).getByText('bridge-out.txt')).toBeInTheDocument();
+    // 再点回收起
+    fireEvent.click(toggle);
+    expect(within(process).queryByTestId('attachments-grid')).not.toBeInTheDocument();
+  });
+
+  it('origin 筛选显式命中过程面（origin=3）时强制展开——不被默认折叠藏目标', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['menu:sessions'] }));
+    vi.stubGlobal('fetch', vi.fn());
+    const { client, listAttachments } = makeApi({
+      listAttachments: async () => page([att({ id: 'p-1', filename: 'analyze.py', origin: 3 })]),
+    });
+    renderPage(client);
+    await screen.findByTestId('attachments-group-process');
+    await pickOption('按来源筛选', '工作区产物');
+    await waitFor(() => expect(listAttachments).toHaveBeenLastCalledWith({ origin: 3, limit: 40 }));
+    const process = screen.getByTestId('attachments-section-process');
+    expect(
+      within(process).getByTestId('attachments-group-process').getAttribute('aria-expanded'),
+    ).toBe('true');
+    expect(within(process).getByTestId('attachments-grid')).toBeInTheDocument();
+    expect(within(process).getByText('analyze.py')).toBeInTheDocument();
+  });
+});
