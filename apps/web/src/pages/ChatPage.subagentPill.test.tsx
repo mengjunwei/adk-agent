@@ -171,7 +171,9 @@ describe('ChatPage 子代理在途徽标（G1 runEnded 补拉 + notice 到达刷
     // 主回合正常结束：runEnded false→true 补拉——此时快照面子代理仍在途
     m.subagentsData['s-1'] = [snap({ id: 'sa-1', status: 'running' })];
     await m.emit(m.postRuns()[0]!, { type: 'run_finished', runId: 'r1' });
-    await waitFor(() => expect(m.subagentFetches()).toBe(2));
+    // item 337 B3：活跃期游标续拉每 tick 顺带 onTick 刷新快照（idle+活跃期后台
+    // 轮询）——补拉次数不再恰为 2，下界断言保「补拉已发生」语义
+    await waitFor(() => expect(m.subagentFetches()).toBeGreaterThanOrEqual(2));
     await waitFor(() => {
       expect(screen.getByTestId('subagent-activity-pill')).toBeInTheDocument();
       expect(screen.getByTestId('subagent-activity-count').textContent).toContain('活跃中 1');
@@ -198,7 +200,8 @@ describe('ChatPage 子代理在途徽标（G1 runEnded 补拉 + notice 到达刷
       type: 'steer_accepted',
       note: 'steer x 已注入',
     });
-    await waitFor(() => expect(m.subagentFetches()).toBe(2));
+    // B3 宽限窗（活跃沿 90s）内 onTick 轮询与本触发的补拉并存——下界断言同上
+    await waitFor(() => expect(m.subagentFetches()).toBeGreaterThanOrEqual(2));
     await waitFor(() => {
       expect(screen.getByTestId('subagent-activity-pill')).toBeInTheDocument();
       expect(screen.getByTestId('subagent-activity-count').textContent).toContain('已结束 1');

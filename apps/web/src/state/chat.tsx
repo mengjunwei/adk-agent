@@ -183,14 +183,17 @@ export interface ArtifactItem {
  * 轮次头（对齐参照实现 Z3）：run 段落的可见性边界行——每轮 run 一个头
  * （border-b 分隔线 + 状态文案），中断轮与正常轮从此视觉可辨（run 边界不再
  * 不可见）。状态机：running=工作中 / done+durationMs=已工作 {duration} /
- * interrupted=已停止（真实中断与错误收尾）/ plain=已处理（无时长可计）。
+ * interrupted=已停止（真实中断与错误收尾）/ plain=已处理（无时长可计）/
+ * awaiting_subagents=子任务运行中（D-6 派生态——落库/事件面恒写 done，呈现层
+ * 按段内 start_subagent 卡 ∩ 快照表非终态派生升级，wire 零改动不 bump 协议；
+ * 子任务收敛后派生自动回落 done）。
  * startedAt 为实时侧内部计量字段（Date.now() 起点——durationMs 在终态落定时
  * 一次性计算，不逐秒重渲染整列表）。
  */
 export interface TurnHeadItem {
   kind: 'turn_head';
   id: string;
-  state: 'running' | 'done' | 'interrupted' | 'plain';
+  state: 'running' | 'done' | 'interrupted' | 'plain' | 'awaiting_subagents';
   /** 已工作时长（ms）：回放 = run 起止行 createdAt 差；实时 = 终态时 startedAt 差 */
   durationMs?: number;
   /** 实时侧计量起点（reducer 内部字段——渲染不消费） */
@@ -201,11 +204,12 @@ export interface TurnHeadItem {
   source?: { name: string; status: string };
   /** 同批来源组（连续通知轮的展示归组——用户裁定：同批完成的子代理先成组
    *  排开，主回答收尾在后）：状态头纵向堆叠多行 ✓ 来源，每行带各自的
-   *  状态/时长；第一条承载折叠开合 */
+   *  状态/时长；第一条承载折叠开合（state 联合与头部一致——归组头取自
+   *  TurnHeadItem.state 全集，notice 轮实际只产 done/running/plain） */
   sources?: {
     name: string;
     status: string;
-    state: 'running' | 'done' | 'interrupted' | 'plain';
+    state: 'running' | 'done' | 'interrupted' | 'plain' | 'awaiting_subagents';
     durationMs?: number;
   }[];
 }
@@ -409,7 +413,8 @@ function isPendingGoalProtocolPrefix(text: string): boolean {
 }
 
 /**
- * approval_requested → 交互生命周期卡 upsert（实时单卡化核心）：
+ * approval_requested → 交互生命周期卡 upsert（实时单卡化核心；item 337 B2 起
+ * 导出——子会话面板流 upsertToolEvent 同源复用，面板与父消息流同构）：
  * - 命中既有 tool 卡（started 先于审批到达的正常序）→ 原位转换为 interaction
  *   held 卡（保留 id/args/工具名——卡片位置与身份稳定，不产生第二张卡）；
  * - 命中既有 interaction 卡 → 补齐 prompt 证据（新鲜 preview），已乐观落定的
@@ -417,7 +422,7 @@ function isPendingGoalProtocolPrefix(text: string): boolean {
  *   未决重派再次挂起的回环）；
  * - 无任何卡（重启后恢复流/事件缺失）→ 追加 held 卡（等待表标注后呈交互态）。
  */
-function upsertInteractionItem(
+export function upsertInteractionItem(
   items: UiItem[],
   event: Extract<SseEvent, { type: 'approval_requested' }>,
 ): UiItem[] {
@@ -477,12 +482,13 @@ function upsertInteractionItem(
 }
 
 /**
- * tool_call_finished → 交互卡终局落定（实时侧与回放 decisionOfResponse 同源）：
+ * tool_call_finished → 交互卡终局落定（实时侧与回放 decisionOfResponse 同源；
+ * item 337 B2 起导出——子会话面板流 upsertToolEvent 同源复用）：
  * summary 可解析为响应对象 → 结构化判定（回放同口径）；截断解析失败 → 挂起子串
  * 与拒绝标记文本兜底；都未命中 → 保留已乐观落定的决定，仅补结果摘要（SSE
  * summarize 是 200 字符截断串——回答正文以提交时的乐观回显为准）。
  */
-function settleInteractionFromSummary(
+export function settleInteractionFromSummary(
   item: InteractionItem,
   event: Extract<SseEvent, { type: 'tool_call_finished' }>,
 ): InteractionItem {
@@ -1687,6 +1693,14 @@ export type ChatAction =
   // 子代理快照单条 upsert（形态重构批：POST /subagents/{id}/cancel 落账回包
   // 写回——空闲会话页无 SSE 通道时的唯一即时刷新路径，与 SSE 推送同值幂等）
   | { type: 'subagent_upsert'; subagent: SubagentSnapshot }
+  // B3 活跃期游标续拉合并（hooks.useSessionEventTail）：续拉增量行经
+  // replayToItems 重放后的项按 id 合并进主流——id 命中原位替换（同一行内容
+  // 演进：tool 占位卡→回执终态 / 思考块补尾），tool/interaction 按 callId 命中
+  // 原位替换（回放工具卡 id 含段内下标——尾部缓冲增长重放会移位，callId 是
+  // 稳定业务键），其余追加（notice 轮新行——时序即到达序）。turn_head id 命中
+  // 跳过不替换（重放头恒 done——实时侧状态机已承载 running/中断收尾，替换会
+  // 回写实时状态）；usage/goal/running 等其余状态零触碰
+  | { type: 'items_merge'; items: UiItem[] }
   | { type: 'noop' };
 
 export function chatReducer(state: ChatState, action: ChatAction): ChatState {
@@ -1808,6 +1822,44 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
     case 'subagent_upsert':
       // 单条 upsert（取消回包写回——与服务端事实快照同值幂等）
       return upsertSubagent(state, action.subagent);
+    case 'items_merge': {
+      // B3 续拉合并（id 寻址；语义见 ChatAction items_merge 注释）：
+      // 建既有 id→下标与 callId→下标两张索引一次过，替换/追加 O(n)
+      const byId = new Map<string, number>();
+      const byCallId = new Map<string, number>();
+      state.items.forEach((it, i) => {
+        byId.set(it.id, i);
+        if (it.kind === 'tool' || it.kind === 'interaction') byCallId.set(it.callId, i);
+      });
+      const out = state.items.slice();
+      let touched = false;
+      for (const it of action.items) {
+        if (it.kind === 'turn_head' && byId.has(it.id)) continue;
+        const idIdx = byId.get(it.id);
+        if (idIdx !== undefined) {
+          if (out[idIdx] === it) continue; // 同引用幂等（基线重放全同值时零触碰）
+          out[idIdx] = it;
+          touched = true;
+          continue;
+        }
+        const callIdx =
+          it.kind === 'tool' || it.kind === 'interaction' ? byCallId.get(it.callId) : undefined;
+        if (callIdx !== undefined) {
+          if (out[callIdx] === it) continue;
+          out[callIdx] = it;
+          byId.set(it.id, callIdx);
+          touched = true;
+          continue;
+        }
+        byId.set(it.id, out.length);
+        if (it.kind === 'tool' || it.kind === 'interaction') {
+          byCallId.set(it.callId, out.length);
+        }
+        out.push(it);
+        touched = true;
+      }
+      return touched ? { ...state, items: out } : state;
+    }
     case 'cancel_local': {
       // 本地打断兜底：in-flight 工具卡立即落 aborted（真实中断语义——用户主动
       // 打断非审批挂起），轮次头同步落 interrupted（run_interrupted SSE 可能

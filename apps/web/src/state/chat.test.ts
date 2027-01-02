@@ -3663,3 +3663,72 @@ describe('turn 产物条 live 与 replay 同源（item 282 A-4）', () => {
     }
   });
 });
+
+// ── item 337 B3 游标续拉合并（items_merge：id 命中替换 / callId 命中替换 /
+// 其余追加 / turn_head 命中跳过）──
+describe('chatReducer items_merge（B3 续拉合并）', () => {
+  const base: ChatState = {
+    ...empty,
+    loaded: true,
+    items: [
+      { kind: 'message', id: 'o-1', role: 'user', text: '调研一下' },
+      { kind: 'tool', id: 't-0-c1', callId: 'c1', tool: 'shell', status: 'unknown', summary: '' },
+    ],
+  };
+
+  it('id 命中原位替换（tool 占位 unknown → 回执 ok），其余状态零触碰', () => {
+    const merged = chatReducer(base, {
+      type: 'items_merge',
+      items: [
+        { kind: 'message', id: 'o-1', role: 'user', text: '调研一下' },
+        { kind: 'tool', id: 't-9-c1', callId: 'c1', tool: 'shell', status: 'ok', summary: 'done' },
+      ],
+    });
+    expect(merged.items).toHaveLength(2);
+    // callId 命中（id 移位——尾部缓冲增长重放下标变化）原位替换，不追加第二张卡
+    expect(merged.items[1]?.kind === 'tool' && merged.items[1].status).toBe('ok');
+    expect(merged.loaded).toBe(true);
+  });
+
+  it('新 id 追加流尾（notice 轮新行——通知 user 行 + 回复）', () => {
+    const merged = chatReducer(base, {
+      type: 'items_merge',
+      items: [
+        {
+          kind: 'message',
+          id: 'o-2',
+          role: 'user',
+          text: '[sub-agent 调查员 (sa-1) completed · run r9] 报告全文',
+        },
+        { kind: 'message', id: 'o-3', role: 'assistant', text: '收到，这是子代理的报告摘要。' },
+      ],
+    });
+    expect(merged.items).toHaveLength(4);
+    expect(merged.items[2]?.kind === 'message' && merged.items[2].id).toBe('o-2');
+    expect(merged.items[3]?.kind === 'message' && merged.items[3].id).toBe('o-3');
+  });
+
+  it('turn_head id 命中跳过（重放头恒 done——不回写实时状态）', () => {
+    const live: ChatState = {
+      ...base,
+      items: [
+        ...base.items,
+        { kind: 'turn_head', id: 'th-1', state: 'running', startedAt: 1 },
+      ],
+    };
+    const merged = chatReducer(live, {
+      type: 'items_merge',
+      items: [{ kind: 'turn_head', id: 'th-1', state: 'done', durationMs: 5 }],
+    });
+    const head = merged.items[2];
+    expect(head?.kind === 'turn_head' && head.state).toBe('running');
+  });
+
+  it('全量重放同值幂等：同引用项跳过（基线合并零触碰——state 引用不变）', () => {
+    const merged = chatReducer(base, {
+      type: 'items_merge',
+      items: base.items,
+    });
+    expect(merged).toBe(base);
+  });
+});
