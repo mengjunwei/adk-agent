@@ -21,11 +21,13 @@ import type {
 } from '@/api/types';
 import { EMPTY_SETTINGS } from '@/utils/sessionSettings';
 import {
+  APPROVAL_RUNID_PLACEHOLDER,
   useGoalSnapshot,
   usePendingApprovals,
   useRunRestore,
   useRunStream,
   useSession,
+  useSessionEventTail,
   useSubagentSnapshots,
 } from '@/api/hooks';
 import {
@@ -45,6 +47,7 @@ import { SubagentActivityPill } from '@/components/SubagentActivityPill';
 import { SubagentSessionPanel } from '@/components/SubagentSessionPanel';
 import { withInteractionPending } from '@/utils/interaction';
 import { parseSubagentNotice, noticeStatsOf } from '@/utils/subagentNotice';
+import { isTerminalSubagentStatus } from '@/utils/subagentRows';
 import { splitBoardInjected } from '@/utils/boardDigest';
 import {
   ASK_USER_TOOL,
@@ -102,11 +105,11 @@ function SteerNotice(props: { onDone: () => void }) {
 }
 
 /**
- * 恢复卡 approve 寻址的 runId 占位（零 UUID）：等待表行不带 run_id，而
- * POST /api/runs/{run_id}/approve 的路径参数仅语义占位（服务端 `let _ = run_id`
- * 忽略——真实寻址键是 body.approvalId 双寻址），只需路径形态合法（Path<Uuid>）。
+ * 恢复卡 approve 寻址的 runId 占位：零 UUID 常量单源在 api/hooks
+ * （APPROVAL_RUNID_PLACEHOLDER——路径参数服务端忽略，真实寻址键是
+ * body.approvalId；item 337 起子会话审批卡共用同值）。
  */
-const RESTORE_RUN_PLACEHOLDER = '00000000-0000-0000-0000-000000000000';
+const RESTORE_RUN_PLACEHOLDER = APPROVAL_RUNID_PLACEHOLDER;
 
 export function ChatPage() {
   const { id } = useParams();
@@ -259,11 +262,28 @@ function ChatInner(props: { sessionId: string }) {
   // notice 到达自动刷新（steer_accepted 消费）：Steered 臂回报注入父活跃轮后
   // 框架步边界消费即发 SteerAccepted → steerNote 置位——此刻补拉子代理快照
   // （launches+adk_runs 事实源），pill 即收敛服务端事实（完成子代理翻「已结束」）。
-  // 用户手动 steer 同帧同语义，同值幂等 GET 无害。Queued 臂（空闲期回报轮）P1
-  // 无通道不可见——P2 探针接法见 useSubagentSnapshots 注释（本期不做）
+  // 用户手动 steer 同帧同语义，同值幂等 GET 无害。
   useEffect(() => {
     if (state.steerNote) refreshSubagents();
   }, [state.steerNote, refreshSubagents]);
+
+  // ── B3 活跃期游标续拉（item 337）：空闲期通道——子任务非终态（含停靠审批/
+  // 停靠待命）或 90s 宽限窗内，父会话 events 游标续拉把 Queued 臂 notice 轮
+  // （通知行+正文，落库不经 bus）实时补进对话；每 tick 顺带刷新快照（waitingForHuman
+  // 停靠不经 session_events——快照刷新是「去处理」入口翻面的感知通道）。
+  // idle = !state.running（本地订阅面无在途 run——队列轮经 pushEvent 的
+  // run_started 同样翻面；运行窗行由主流 SSE 实时渲染，hook 内 rebase 快进防重复）
+  const subagentActiveCount = useMemo(
+    () =>
+      Object.values(state.subagents).filter((s) => !isTerminalSubagentStatus(s.status)).length,
+    [state.subagents],
+  );
+  useSessionEventTail(client, props.sessionId, {
+    enabled: subagentsEnabled,
+    activeCount: subagentActiveCount,
+    idle: !state.running,
+    onTick: refreshSubagents,
+  });
 
   // ── 子代理分屏态（分屏交互批，用户裁定：对齐参照实现分屏形态——撤跳页/新标签）──
   // URL query 承载分屏态（?child=<快照 sessionId>）：刷新保持、关闭移除、多子代理

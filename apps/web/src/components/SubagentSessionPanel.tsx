@@ -14,16 +14,20 @@
 // （completed/failed/cancelled，含缺席 null 的 Q4 原口径）才收尾为"已停止"。
 // 收尾为渲染层派生（useMemo 挂快照态）：父频道 SSE 推终态快照（props.snapshot
 // 更新）即收敛，无需重拉子会话事件。
-import { useMemo } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { StatusGlyphIcon, subagentStatusMeta } from '@/components/subagentStatus';
 import { MessageList } from '@/components/MessageList';
+import type { RememberRequest } from '@/components/InteractionCard';
 import {
   closeDanglingRunningTurnHead,
   isTerminalSubagentStatus,
+  useChildApprovals,
   useSubagentEvents,
 } from '@/api/hooks';
 import { useApi } from '@/api/context';
+import { ApiError } from '@/api/client';
 import type { SubagentSnapshot } from '@/api/types';
+import { withInteractionPending, type InteractionDecision } from '@/utils/interaction';
 
 export interface SubagentSessionPanelProps {
   /** 子会话 id（快照 sessionId，`subagent-{uuid}` 形态——hook 内剥前缀寻址） */
@@ -50,6 +54,74 @@ export function SubagentSessionPanel(props: SubagentSessionPanelProps) {
     () => (terminal ? closeDanglingRunningTurnHead(items) : items),
     [items, terminal],
   );
+  // ── 子任务审批透传（item 337 B2）：快照停靠审批时拉子会话等待表，交互卡
+  // 标注升级可操作 pending，决定走 approve 端点（服务端 decide+wake 自动恢复
+  // 子 run——面板无需空 resume）。决定回显（乐观落定 parity）：决定已送出即
+  // 落 settled 回显，真实终局由 resume 的 tool_call_finished 收口（upsertTool
+  // Event settle 臂）
+  const waiting = props.snapshot?.status === 'waitingForHuman';
+  const {
+    pending,
+    decide,
+    remove: removePending,
+  } = useChildApprovals(client, props.childSessionId, waiting);
+  const [approvalBusy, setApprovalBusy] = useState(false);
+  const [echoes, setEchoes] = useState<Record<string, InteractionDecision>>({});
+  const onDecision = useCallback(
+    (callId: string, allow: boolean, remember?: RememberRequest) => {
+      setApprovalBusy(true);
+      void decide(
+        callId,
+        allow,
+        remember ? { tokens: remember.tokens, scope: remember.scope } : undefined,
+      )
+        .then((ok) => {
+          // ok=false（非幂等错误已在 decide 内兜成 false——卡面保持 pending 可重试）
+          if (ok) setEchoes((prev) => ({ ...prev, [callId]: allow ? 'allowed' : 'denied' }));
+        })
+        .finally(() => setApprovalBusy(false));
+    },
+    [decide],
+  );
+  const onAnswer = useCallback(
+    (callId: string, answer: string, opts?: { declined?: boolean }): Promise<void> => {
+      const settle = () => {
+        setEchoes((prev) => ({ ...prev, [callId]: opts?.declined ? 'denied' : 'answered' }));
+        removePending(callId);
+      };
+      return client.askAnswer(callId, answer).then(
+        () => settle(),
+        (err: unknown) => {
+          // 4101 幂等回执（run 已结束/条目已清场）同口径落定；其余错误抛回
+          // 卡面回退可编辑态（不落定，可重试）
+          if (err instanceof ApiError && err.envelope.code === 4101) {
+            settle();
+            return;
+          }
+          throw err;
+        },
+      );
+    },
+    [client, removePending],
+  );
+  const viewItems = useMemo(() => {
+    let items = withInteractionPending(
+      displayItems,
+      new Set(pending.map((a) => a.callId)),
+      pending,
+    );
+    if (Object.keys(echoes).length > 0) {
+      // 决定回显：decide 成功即行消账等待表（卡回落 held 相位）——回显对「未真实
+      // 落定」的卡统一套 settled（pending/held 都覆盖）；resume 回执真实落定
+      // （settled + 结果摘要）后回显不再覆盖
+      items = items.map((it) =>
+        it.kind === 'interaction' && it.phase !== 'settled' && it.callId in echoes
+          ? { ...it, phase: 'settled' as const, decision: echoes[it.callId] ?? null }
+          : it,
+      );
+    }
+    return items;
+  }, [displayItems, pending, echoes]);
   // 快照缺席（刷新态回读未完成）状态兜 'unknown'：subagentStatusMeta 未知值
   // 兜灰直显原串——面板头不空白（协议前向兼容同语义）
   const meta = subagentStatusMeta(props.snapshot?.status ?? 'unknown');
@@ -113,22 +185,26 @@ export function SubagentSessionPanel(props: SubagentSessionPanelProps) {
           </button>
         </div>
       </header>
-      {/* 消息流主体：MessageList 纯展示复用（不传交互/run 回调——子会话只读，
-          装载骨架/失败横幅/贴底滚全继承；loading 由 hook 承载；items 走收尾
-          派生 displayItems——R2-I2 快照态前提） */}
+      {/* 消息流主体：MessageList 复用（装载骨架/失败横幅/贴底滚全继承；items
+          走收尾派生 displayItems → 等待表标注/决定回显派生 viewItems——B2 审批
+          卡可操作；交互回调装配决定/回答链路，run 类回调不传——子会话无本地
+          resume 通道，approve 端点内部闭环） */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {/* running 透传：子会话事件没有 run 起止行（轮次头是派生层按用户输入
             补的隐式头）——末轮在途由快照状态注入，工具间隙不回落「已工作」；
             runningSince = 快照 createdAt：流尾「工作中 N 分 N 秒」行的实时计时
             源（对齐参照实现 loading slot 行——随流滚动，非面板底部固定条） */}
         <MessageList
-          items={displayItems}
+          items={viewItems}
           loading={loading}
           loadFailed={failed}
           running={running}
           runningSince={
             props.snapshot?.createdAt ? Date.parse(props.snapshot.createdAt) : undefined
           }
+          interactionBusy={approvalBusy}
+          onInteractionDecision={onDecision}
+          onInteractionAnswer={onAnswer}
         />
       </div>
     </aside>

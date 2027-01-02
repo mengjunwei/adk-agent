@@ -181,9 +181,12 @@ function TurnHeadContent(props: {
       ? '已停止'
       : item.state === 'running'
         ? '工作中'
-        : item.state === 'done' && item.durationMs
-          ? `已工作 ${formatWorkDuration(item.durationMs)}`
-          : '已处理';
+        : item.state === 'awaiting_subagents'
+          ? // D-6 派生态：父 run 已结束而段内派发的子任务未收口——诚实呈现
+            '子任务运行中'
+          : item.state === 'done' && item.durationMs
+            ? `已工作 ${formatWorkDuration(item.durationMs)}`
+            : '已处理';
   const chevron = props.collapsible ? (
     <svg
       width="16"
@@ -651,6 +654,13 @@ export function MessageList(props: {
   // 只留首条思考行——主栏与分屏面板同口径（纯本地偏好，设置页拨动即时重算）
   const [showReasoning] = useShowReasoning();
 
+  // 子代理实例 id → 状态投影（D-6 轮次头「子任务运行中」派生事实源——快照表
+  // 刷新即重算，子任务收敛后头自动回落「已工作」）
+  const subagentStatuses = useMemo(
+    () => Object.fromEntries(Object.values(props.subagents ?? {}).map((s) => [s.id, s.status])),
+    [props.subagents],
+  );
+
   const renderItems = useMemo(
     () =>
       deriveRenderItems(props.items, {
@@ -658,8 +668,9 @@ export function MessageList(props: {
         lastTurnRunning: props.running,
         runningSince: props.runningSince,
         showReasoning,
+        subagentStatuses,
       }),
-    [props.items, expandedSet, props.running, props.runningSince, showReasoning],
+    [props.items, expandedSet, props.running, props.runningSince, showReasoning, subagentStatuses],
   );
 
   // 子代理实例 id → 名称投影（通信族工具行 / 启动行的目标名数据源——快照表派生）

@@ -145,6 +145,24 @@ export function isChildActive(status: string | null | undefined): boolean {
 }
 
 /**
+ * 子代理快照七态的终态判定（R2-I2；item 337 起单源迁至本模块——派生层
+ * （chatFlow D-6 轮次头）、hooks、渲染层共用；api/hooks 同名再导出保持既有
+ * import 面兼容）：completed/failed/cancelled 终态；queued/running/
+ * waitingForHuman/parked 活跃（在途轮可能真实存在——悬挂 running 头是活动
+ * 而非悬挂态）。null/未知值（快照缺席——刷新态回读未完成，或快照 map 无对应
+ * 条目）按终态口径处理（Q4 原行为保持：收尾消灭假活动；快照回读完成后状态
+ * 由消费侧派生响应）。
+ */
+export function isTerminalSubagentStatus(status: string | null | undefined): boolean {
+  return (
+    status !== 'queued' &&
+    status !== 'running' &&
+    status !== 'waitingForHuman' &&
+    status !== 'parked'
+  );
+}
+
+/**
  * 启动行的状态标签（参照 Ggn showStatusLabel：running / done 不出标签，其余
  * 状态出标签）：排队中「等待中」、失败「执行失败」、取消「已停止」、需人处理
  * 「需要处理」、停靠「空闲」；运行中 / 已完成 → null。

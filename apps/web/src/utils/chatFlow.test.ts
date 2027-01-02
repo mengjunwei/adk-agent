@@ -1601,3 +1601,79 @@ describe('deriveRenderItems 产物/带图工具行折叠豁免（item 282 A-4：
     ).toEqual(['a', 'b']);
   });
 });
+
+// ── item 337 D-6 轮次头「子任务运行中」派生态（纯呈现——落库/事件面零触碰）──
+describe('deriveRenderItems D-6 轮次头 awaiting_subagents 派生', () => {
+  const headDone = (id: string): UiItem => ({
+    kind: 'turn_head',
+    id,
+    state: 'done',
+    durationMs: 45_000,
+  });
+  /** start_subagent 卡（回执 response.id = 派发子代理实例 id——launchedSubagentIdOf 锚） */
+  const launchCard = (id: string, callId: string, subId: string): UiItem => ({
+    kind: 'tool',
+    id,
+    callId,
+    tool: 'start_subagent',
+    status: 'ok',
+    summary: '',
+    response: { id: subId },
+  });
+  const headRowState = (rows: ReturnType<typeof deriveRenderItems>): string | null => {
+    const head = rows.find((r) => r.kind === 'single' && r.item.kind === 'turn_head');
+    return head?.kind === 'single' && head.item.kind === 'turn_head' ? head.item.state : null;
+  };
+
+  it('段内派发子代理非终态：done 头升级 awaiting_subagents（父 run 已结束子任务未收口）', () => {
+    const items = [
+      msg('u1', 'user', '调研一下'),
+      headDone('th1'),
+      launchCard('t1', 'c1', 'sa-1'),
+      msg('a1', 'assistant', '已派出子代理，完成后汇报'),
+    ];
+    // 停靠审批（waitingForHuman）与运行中（running）都是非终态——呈现不静默
+    for (const status of ['waitingForHuman', 'running', 'queued', 'parked']) {
+      const out = deriveRenderItems(items, { subagentStatuses: { 'sa-1': status } });
+      expect(headRowState(out)).toBe('awaiting_subagents');
+    }
+  });
+
+  it('快照终态/缺席：头保持 done（「已工作」不误显）；子任务收敛后派生自动回落', () => {
+    const items = [
+      msg('u1', 'user', '调研一下'),
+      headDone('th1'),
+      launchCard('t1', 'c1', 'sa-1'),
+      msg('a1', 'assistant', '已派出子代理'),
+    ];
+    const terminalCases: Record<string, string>[] = [
+      { 'sa-1': 'completed' },
+      { 'sa-1': 'failed' },
+      { 'sa-1': 'cancelled' },
+      {}, // 快照无对应条目（Q4 口径：缺席按终态）
+    ];
+    for (const statuses of terminalCases) {
+      expect(headRowState(deriveRenderItems(items, { subagentStatuses: statuses }))).toBe('done');
+    }
+  });
+
+  it('无派发卡的段不派生；未注入 subagentStatuses（分屏面板等）零影响', () => {
+    const plain = [msg('u1', 'user', '你好'), headDone('th1'), msg('a1', 'assistant', '回复')];
+    expect(headRowState(deriveRenderItems(plain, { subagentStatuses: {} }))).toBe('done');
+    const withLaunch = [
+      msg('u1', 'user', '调研一下'),
+      headDone('th1'),
+      launchCard('t1', 'c1', 'sa-1'),
+    ];
+    // 缺席注入不派生（opts 无 subagentStatuses）
+    expect(headRowState(deriveRenderItems(withLaunch))).toBe('done');
+    // running 头不参与派生且不落头行（运行中轮次无状态头行——working 行承载，
+    // Z3 既有形态），headRowState 为 null
+    const live = withLaunch.map((it) =>
+      it.kind === 'turn_head' ? { ...it, state: 'running' as const, durationMs: undefined } : it,
+    );
+    expect(headRowState(deriveRenderItems(live, { subagentStatuses: { 'sa-1': 'running' } }))).toBe(
+      null,
+    );
+  });
+});

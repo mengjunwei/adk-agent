@@ -43,23 +43,30 @@ function panel() {
   return screen.getByTestId('subagent-activity-panel');
 }
 
-describe('subagentCapsuleStats 聚合统计（纯函数口径锁定）', () => {
-  it('活跃=queued+running；已结束=completed+failed+cancelled；失败单列', () => {
+describe('subagentCapsuleStats 聚合统计（纯函数口径锁定；item 337 B1）', () => {
+  it('活跃=queued+running+waitingForHuman+parked；已结束=completed+failed+cancelled；失败单列', () => {
     const stats = subagentCapsuleStats([
       snap({ id: 'a', status: 'running' }),
       snap({ id: 'b', status: 'queued' }),
       snap({ id: 'c', status: 'completed' }),
       snap({ id: 'd', status: 'failed' }),
       snap({ id: 'e', status: 'cancelled' }),
-      snap({ id: 'f', status: 'parked' }), // 非活跃非终态——三口径均不计
+      snap({ id: 'f', status: 'parked' }),
+      snap({ id: 'g', status: 'waitingForHuman' }),
     ]);
-    expect(stats).toEqual({ active: 2, ended: 3, failed: 1 });
+    // B1 修正：waitingForHuman/parked 计入活跃（停靠审批不再「活跃中 0」）
+    expect(stats).toEqual({ active: 4, ended: 3, failed: 1 });
   });
 
-  it('空集与纯等待态：全零（不挂胶囊口径）', () => {
+  it('空集全零；纯停靠审批态计活跃（owner 真机「活跃中 0」根修）', () => {
     expect(subagentCapsuleStats([])).toEqual({ active: 0, ended: 0, failed: 0 });
     expect(subagentCapsuleStats([snap({ status: 'waitingForHuman' })])).toEqual({
-      active: 0,
+      active: 1,
+      ended: 0,
+      failed: 0,
+    });
+    expect(subagentCapsuleStats([snap({ status: 'parked' })])).toEqual({
+      active: 1,
       ended: 0,
       failed: 0,
     });
@@ -201,5 +208,52 @@ describe('SubagentActivityPill Popover 行列表', () => {
     );
     await userEvent.click(screen.getByTestId('subagent-activity-pill'));
     expect(screen.getByTestId('subagent-stop-btn')).toBeInTheDocument();
+  });
+
+  it('waiting_row_goto_btn：waitingForHuman 行挂「去处理」钮——统计计入活跃 + 点击开分屏（B2 入口）', async () => {
+    const onOpenTools = vi.fn();
+    render(
+      <SubagentActivityPill
+        subagents={[snap({ status: 'waitingForHuman', name: '审批停靠' })]}
+        onOpenTools={onOpenTools}
+        onCancel={() => Promise.resolve()}
+      />,
+    );
+    // B1：停靠审批计入活跃——胶囊主文案「活跃中 1」（不再反显「活跃中 0」）
+    expect(screen.getByTestId('subagent-activity-count')).toHaveTextContent('活跃中 1');
+    await userEvent.click(screen.getByTestId('subagent-activity-pill'));
+    const row = screen.getByTestId('subagent-activity-row');
+    expect(row).toHaveTextContent('审批停靠');
+    const goto = screen.getByTestId('subagent-goto-btn');
+    expect(goto).toHaveTextContent('去处理');
+    expect(goto.getAttribute('aria-label')).toBe('去处理子代理 审批停靠 的审批');
+    // 去处理点击：开分屏回调（stopPropagation 不二次触发）
+    fireEvent.click(goto);
+    expect(onOpenTools).toHaveBeenCalledTimes(1);
+  });
+
+  it('parked_row_status_label：parked 行无停止无去处理——状态文案「已停靠」（活跃集内非交互行）', async () => {
+    render(<SubagentActivityPill subagents={[snap({ status: 'parked' })]} />);
+    await userEvent.click(screen.getByTestId('subagent-activity-pill'));
+    expect(screen.queryByTestId('subagent-stop-btn')).toBeNull();
+    expect(screen.queryByTestId('subagent-goto-btn')).toBeNull();
+    expect(screen.getByTestId('subagent-row-status')).toHaveTextContent('已停靠');
+  });
+
+  it('waiting_row_active_first：waitingForHuman 行排活跃组首位（与 running 同组排序）', async () => {
+    render(
+      <SubagentActivityPill
+        subagents={[
+          snap({ id: 'done', status: 'completed', name: '写作者', createdAt: new Date(Date.now() - 5_000).toISOString() }),
+          snap({ id: 'wait', status: 'waitingForHuman', name: '审批停靠', createdAt: new Date(Date.now() - 60_000).toISOString() }),
+        ]}
+        onOpenTools={vi.fn()}
+      />,
+    );
+    await userEvent.click(screen.getByTestId('subagent-activity-pill'));
+    const rows = screen.getAllByTestId('subagent-activity-row');
+    const first = rows[0];
+    if (!first) throw new Error('行列表缺失');
+    expect(first).toHaveTextContent('审批停靠');
   });
 });

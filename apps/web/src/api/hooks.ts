@@ -3,6 +3,7 @@
 //   → Streamdown 块级 memo（Task 7）→ TanStack Virtual 虚拟滚动（Task 7）。
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch } from 'react';
 import type { ApiClient } from '@/api/client';
+import { ApiError } from '@/api/client';
 import type {
   EventDto,
   GoalSnapshot,
@@ -13,6 +14,8 @@ import type {
 } from '@/api/types';
 import {
   replayToItems,
+  upsertInteractionItem,
+  settleInteractionFromSummary,
   useChatDispatch,
   type ChatAction,
   type MessageAttachment,
@@ -142,14 +145,13 @@ export function useGoalSnapshot(client: ApiClient, sessionId: string, enabled: b
  * 置位时调用——子代理 Steered 臂回报注入父活跃轮后，框架步边界消费即发
  * SteerAccepted（agent/translate.rs steering marker），该帧到达=回报已进本轮；
  * 此刻补拉快照使 pill 收敛服务端事实（完成子代理翻「已结束」）。用户手动
- * steer 同帧同语义，同值幂等 GET 无害。Queued 臂（空闲期回报轮）P1 无通道
- * 不可见——P2 预留接法见下。
+ * steer 同帧同语义，同值幂等 GET 无害。
  *
- * **P2 预留接口注释（空闲期探针/挂流，本期不做、不留死代码）**：pill 活跃数>0
- * 期间低频探 `GET /run`（复用 steerQueue probeRunStatus 形态，30-60s 或面板
- * 打开时）——回报轮在场报 running:true → 复用 useRunRestore 挂
- * `GET /run/stream` → spinner+回报轮全量可见（run/stream 是 bus 全帧通道，含
- * subagent_* 变体与工具卡），终态关流自动回空闲；活跃数归零退订。零后端改动。
+ * **B3 空闲期通道（item 337 落地，替代本注释原 P2 预留的探针/挂流方案）**：
+ * 活跃期由 useSessionEventTail 对父会话 events 做游标续拉（Queued 臂 notice 轮
+ * 的通知/正文行落库不经 bus，游标续拉是唯一实时取回通道），每 tick 顺带
+ * onTick 回调刷新快照（waitingForHuman 停靠不经 session_events，快照刷新独立
+ * 于续拉事件）——见该 hook 注释。
  */
 export function useSubagentSnapshots(
   client: ApiClient,
@@ -201,20 +203,10 @@ export function useSubagentSnapshots(
 }
 
 /**
- * 子代理快照七态的终态判定（R2-I2）：completed/failed/cancelled 终态；
- * queued/running/waitingForHuman/parked 活跃（在途轮可能真实存在——悬挂 running
- * 头是活动而非悬挂态）。null/未知值（快照缺席——刷新态回读未完成，或快照 map
- * 无对应条目）按终态口径处理（Q4 原行为保持：收尾消灭假活动；快照回读完成后
- * 状态由消费侧派生响应）。
+ * 子代理快照七态的终态判定（R2-I2）：实现单源在 utils/subagentRows（item 337
+ * 起——派生层 D-6 轮次头同用；此处再导出保持既有 import 面兼容）。
  */
-export function isTerminalSubagentStatus(status: string | null | undefined): boolean {
-  return (
-    status !== 'queued' &&
-    status !== 'running' &&
-    status !== 'waitingForHuman' &&
-    status !== 'parked'
-  );
-}
+export { isTerminalSubagentStatus } from '@/utils/subagentRows';
 
 /**
  * 尾部悬挂 running 轮次头收尾（Q4；R2-I2 收尾前提改挂快照状态）：面板回放是
@@ -255,9 +247,12 @@ export function closeDanglingRunningTurnHead(items: UiItem[]): UiItem[] {
  * 缓冲一次性 flush——装载 GET 与订阅建立之间的事件零丢失（run_stream 恢复链
  * 同款反向时序论证）；装载终态（成功/失败）后转 live 模式直达。装载失败时
  * 缓冲增量仍可见（有总比无好）。
- * 子会话审批/文本不进面板（面板只读——审批经父频道 SubagentWaitingApproval 卡
- * 承载）；面板头状态 live 由父会话 SSE（subagent_running v6 变体经父 reducer
- * upsert）承担——本 hook 不重复处理快照类变体。
+ * 子会话审批帧进面板（item 337 B2 放开）：approval_requested 经面板流 upsert
+ * 为交互生命周期卡（held 相位），面板头快照状态 waitingForHuman 时等待表
+ * （useChildApprovals）标注升级可操作 pending——审批卡决定即回（POST approve
+ * 寻址 approvalId，服务端 decide+wake 自动恢复子 run，面板无需空 resume）。
+ * 文本/快照类变体仍不进面板；面板头状态 live 由父会话 SSE（subagent_running
+ * v6 变体经父 reducer upsert）承担——本 hook 不重复处理快照类变体。
  *
  * 装载结果带 childSessionId 键（useSession 装载键判别同款口径）：切换/首拉未
  * 回包时渲染期判失配 → 空内容 + loading（旧面板内容不闪现，effect 内无同步
@@ -302,8 +297,17 @@ export function useSubagentEvents(
         await client.sseFetch(`/api/sessions/${childUuid}/events/stream`, {
           signal: controller.signal,
           onEvent: (ev) => {
-            // 面板只取工具链（文本/审批/快照类变体不进面板——见 hook 注释裁决）
-            if (ev.type !== 'tool_call_started' && ev.type !== 'tool_call_finished') return;
+            // 面板取工具链 + 审批帧（item 337 B2 放开 approval_requested——子任务
+            // 停靠审批时面板消息流在位呈交互卡，等待表标注后升级可操作 pending；
+            // 修正前过滤器挡审批帧，「去处理」打开面板只有工具流没有审批卡）。
+            // 文本/快照类变体仍不进面板（见 hook 注释裁决）
+            if (
+              ev.type !== 'tool_call_started' &&
+              ev.type !== 'tool_call_finished' &&
+              ev.type !== 'approval_requested'
+            ) {
+              return;
+            }
             if (!hydrated) {
               buffer.push(ev);
             } else {
@@ -367,11 +371,15 @@ export function useSubagentEvents(
 }
 
 /**
- * 子会话面板工具事件增量 upsert（F2）：tool_call_started 建运行卡（同 callId
- * 已有卡——回放快照已含该调用——跳过防双卡）；tool_call_finished 按 callId
- * 更新终态（无 started 卡则直接建终态卡——快照装载期只落了 result 行的旧会话
- * 形态）。返回原数组 = 无变化（引用相等短路 setState）。id 用 `sub-{callId}`
- * 前缀命名空间隔离回放卡（`t-{idx}-{callId}`）——React key 面唯一。
+ * 子会话面板事件增量 upsert（F2 + item 337 B2 审批透传）：tool_call_started 建
+ * 运行卡（同 callId 已有卡——回放快照已含该调用——跳过防双卡）；tool_call_finished
+ * 按 callId 更新终态（无 started 卡则直接建终态卡——快照装载期只落了 result 行的
+ * 旧会话形态），交互生命周期卡同 callId 命中则按 summary 落定（与父流 reducer
+ * settleInteractionFromSummary 同源——审批决定后的 resume 回执实时收口卡面）；
+ * approval_requested 原位转/追加交互 held 卡（chat.tsx upsertInteractionItem
+ * 单源复用——面板流与父消息流同构）。返回原数组 = 无变化（引用相等短路
+ * setState）。id 用 `sub-{callId}` 前缀命名空间隔离回放卡（`t-{idx}-{callId}`）
+ * ——React key 面唯一。
  */
 function upsertToolEvent(items: UiItem[], ev: SseEvent): UiItem[] {
   if (ev.type === 'tool_call_started') {
@@ -387,6 +395,10 @@ function upsertToolEvent(items: UiItem[], ev: SseEvent): UiItem[] {
         summary: '',
       },
     ];
+  }
+  if (ev.type === 'approval_requested') {
+    // 审批帧 → 交互生命周期卡（chat.tsx 单源 upsert——无卡追加 held / 命中原位转）
+    return upsertInteractionItem(items, ev);
   }
   if (ev.type === 'tool_call_finished') {
     const status = ev.isError ? ('failed' as const) : ('ok' as const);
@@ -405,11 +417,16 @@ function upsertToolEvent(items: UiItem[], ev: SseEvent): UiItem[] {
         },
       ];
     }
-    return items.map((it) =>
-      it.kind === 'tool' && it.callId === ev.callId
-        ? { ...it, status, summary: ev.summary, response: ev.response }
-        : it,
-    );
+    return items.map((it) => {
+      if (it.kind === 'tool' && it.callId === ev.callId) {
+        return { ...it, status, summary: ev.summary, response: ev.response };
+      }
+      // 交互卡终局落定（B2）：审批决定后 resume 的回执实时收口（父流同源判定）
+      if (it.kind === 'interaction' && it.callId === ev.callId) {
+        return settleInteractionFromSummary(it, ev);
+      }
+      return it;
+    });
   }
   return items;
 }
@@ -472,22 +489,7 @@ export function usePendingApprovals(
           `/api/sessions/${sessionId}/approvals`,
         );
         if (!alive) return;
-        const rows = Array.isArray(data?.approvals) ? data.approvals : [];
-        setPending(
-          rows.flatMap((raw): PendingApprovalRow[] => {
-            if (!raw || typeof raw !== 'object') return [];
-            const o = raw as Record<string, unknown>;
-            const callId = typeof o['callId'] === 'string' ? o['callId'] : '';
-            if (!callId) return [];
-            return [
-              {
-                callId,
-                tool: typeof o['tool'] === 'string' ? o['tool'] : 'unknown',
-                preview: typeof o['preview'] === 'string' ? o['preview'] : '',
-              },
-            ];
-          }),
-        );
+        setPending(normalizeApprovalRows(data?.approvals));
       } catch {
         // 恢复链失败静默（不阻断会话页；下次拉取时机自动重试）
       }
@@ -501,6 +503,295 @@ export function usePendingApprovals(
     };
   }, [client, sessionId, runEnded]);
   return { pending, remove };
+}
+
+/**
+ * 等待表 GET 回包 → 消费行归一（父会话 usePendingApprovals 与子会话
+ * useChildApprovals 共用单源——callId 缺行丢弃、tool/preview 缺省兜底）。
+ */
+function normalizeApprovalRows(rows: unknown): PendingApprovalRow[] {
+  const list = Array.isArray(rows) ? rows : [];
+  return list.flatMap((raw): PendingApprovalRow[] => {
+    if (!raw || typeof raw !== 'object') return [];
+    const o = raw as Record<string, unknown>;
+    const callId = typeof o['callId'] === 'string' ? o['callId'] : '';
+    if (!callId) return [];
+    return [
+      {
+        callId,
+        tool: typeof o['tool'] === 'string' ? o['tool'] : 'unknown',
+        preview: typeof o['preview'] === 'string' ? o['preview'] : '',
+      },
+    ];
+  });
+}
+
+/** 审批 approve 寻址的 runId 占位（零 UUID）：POST /api/runs/{run_id}/approve 的
+ * 路径参数仅语义占位（服务端 `let _ = run_id` 忽略——真实寻址键是
+ * body.approvalId 双寻址），只需路径形态合法（Path<Uuid>）。父会话恢复卡与
+ * 子会话审批卡共用（ChatPage 恢复链同值）。 */
+export const APPROVAL_RUNID_PLACEHOLDER = '00000000-0000-0000-0000-000000000000';
+
+/**
+ * 子会话审批等待表 hook（item 337 B2 轻量审批透传）：子任务停靠审批
+ * （快照 status=waitingForHuman）时拉 `GET /api/sessions/{childUuid}/approvals`
+ * （childSessionId 剥 subagent- 前缀寻址），面板交互卡经等待表标注升级可操作
+ * pending；决定走 `POST /api/runs/{占位}/approve`（approvalId 寻址，服务端
+ * decide+wake 自动恢复子 run——面板无需空 resume）。enabled=false（快照未停靠/
+ * 缺席）不请求不轮询且清空本地等待表（快照翻面即收敛）。
+ *
+ * 拉取时机：enabled/childSessionId 变更即拉 + enabled 期 5s 轮询（子任务连续
+ * 停靠多枚审批时快照 status 不翻面——轮询是新增挂起项的唯一感知通道）。
+ * decide 成功（含 4101 幂等回执——run 已终态/条目已清场的过期决定）本地即行
+ * 消账：卡面回落 held 相位，随 resume 的 tool_call_finished 落真实终局
+ * （upsertToolEvent settle 臂）；其余错误原样抛回（卡面回退可重试）。
+ */
+export function useChildApprovals(
+  client: ApiClient,
+  childSessionId: string | null,
+  enabled: boolean,
+): {
+  pending: PendingApprovalRow[];
+  decide: (
+    callId: string,
+    approved: boolean,
+    remember?: { tokens: string[]; scope: string },
+  ) => Promise<boolean>;
+  /** 本地等待表单行消账（ask 回答通道无 decide——回答成功后调用方移除） */
+  remove: (callId: string) => void;
+  refresh: () => void;
+} {
+  const [pending, setPending] = useState<PendingApprovalRow[]>([]);
+  const uuid = childSessionId?.replace(/^subagent-/, '') ?? '';
+  // 轮询句柄经 ref 传递（refresh 回调与 interval 共用同一 load，身份稳定）
+  const loadRef = useRef<() => void>(() => {});
+  useEffect(() => {
+    if (!enabled || !uuid) {
+      loadRef.current = () => {};
+      return;
+    }
+    let alive = true;
+    const load = () => {
+      void (async () => {
+        try {
+          const data = await client.httpFetch<{ approvals?: unknown }>(
+            `/api/sessions/${uuid}/approvals`,
+          );
+          if (!alive) return;
+          setPending(normalizeApprovalRows(data?.approvals));
+        } catch {
+          // 恢复链失败静默（不阻断面板；下轮轮询自动重试）
+        }
+      })();
+    };
+    loadRef.current = load;
+    load();
+    const timer = setInterval(load, 5000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+      loadRef.current = () => {};
+    };
+  }, [client, uuid, enabled]);
+  const decide = useCallback(
+    async (
+      callId: string,
+      approved: boolean,
+      remember?: { tokens: string[]; scope: string },
+    ): Promise<boolean> => {
+      try {
+        // 请求体对齐 wire::dto::ApprovalDecision（camelCase；remember 结构化粒度
+        // 同父会话交互卡口径——面板展开且有选中建议时下发）
+        await client.httpFetch(`/api/runs/${APPROVAL_RUNID_PLACEHOLDER}/approve`, {
+          json: remember
+            ? {
+                approvalId: callId,
+                approved,
+                rememberTokens: remember.tokens,
+                rememberScope: remember.scope,
+              }
+            : { approvalId: callId, approved },
+        });
+      } catch (e: unknown) {
+        // 4101 幂等回执（run 已结束/条目已清场）视同已消费；其余错误抛回
+        if (e instanceof ApiError && e.envelope.code === 4101) {
+          setPending((list) => list.filter((a) => a.callId !== callId));
+          return true;
+        }
+        return false;
+      }
+      // 决定已落 store：本地即行消账（快照翻面/轮询兜底双保险）
+      setPending((list) => list.filter((a) => a.callId !== callId));
+      return true;
+    },
+    [client],
+  );
+  const remove = useCallback((callId: string) => {
+    setPending((list) => list.filter((a) => a.callId !== callId));
+  }, []);
+  const refresh = useCallback(() => loadRef.current(), []);
+  // 停靠窗外的等待表投影恒空（enabled/uuid 失效即收敛——渲染期判定免 effect
+  // setState 级联；重启用后下一轮拉取整表替换，残留行不外泄）
+  const visible = enabled && uuid ? pending : [];
+  return { pending: visible, decide, remove, refresh };
+}
+
+/**
+ * 会话事件游标循环拉尽（useSession/useSubagentEvents 装载同款分页口径的单源
+ * 化——B3 续拉专用；游标语义 = 末条 ordinal，空页服务端回显请求游标）：
+ * 返回 {events, cursor} 或 null（请求失败——调用方保游标原位重试）。
+ */
+async function exhaustEvents(
+  client: ApiClient,
+  sessionId: string,
+  fromCursor: string,
+): Promise<{ events: EventDto[]; cursor: string } | null> {
+  const all: EventDto[] = [];
+  let cursor = fromCursor;
+  try {
+    for (let page = 0; page < 100; page += 1) {
+      const res = await client.httpFetch<Page<EventDto>>(
+        `/api/sessions/${sessionId}/events?cursor=${cursor}&limit=200`,
+      );
+      all.push(...res.items);
+      const next = res.nextCursor ?? '';
+      if (res.items.length === 0 || next === '' || next === cursor) {
+        return { events: all, cursor: next === '' ? cursor : next };
+      }
+      cursor = next;
+    }
+    return { events: all, cursor };
+  } catch {
+    return null;
+  }
+}
+
+/** B3 续拉轮询周期（活跃期低频——notice 轮秒级时延感知即达标）。 */
+const TAIL_POLL_MS = 5000;
+/** 活跃归零后的续拉宽限窗：子任务终态先落（快照翻已结束）、Queued 臂 notice 轮
+ * 后到（同会话串行队列稍后执行）——归零即刻退订会漏收通知轮，宽限窗覆盖之。 */
+const TAIL_GRACE_MS = 90_000;
+
+/**
+ * 活跃期父会话事件游标续拉（item 337 B3——空闲期通道落地）：
+ *
+ * 父 run 结束后页面无任何长连通道，子任务完成触发的 Queued 臂 notice 轮
+ * （通知 user 行 + 确认正文，落库不经 bus）对 UI 完全不可见，直到手动刷新。
+ * 本 hook 在「有非终态子代理（含停靠审批/停靠待命）或 90s 宽限窗内」且「页面
+ * 空闲（无本地订阅的 run 在途）」时，周期 `GET /api/sessions/{id}/events?
+ * cursor=<尾游标>` 续拉增量行，经 replayToItems 重放后 items_merge 合并主流
+ * ——notice 轮实时补进对话，游标推进不重不漏。每 tick 顺带 onTick 回调
+ * （宿主页刷新子代理快照——停靠状态不经 session_events，独立感知通道）。
+ *
+ * 无重复不变式（游标恒指向「已渲染面之后」）：
+ * - 基线（首次 engaged+idle tick）：从 '' 拉尽全量并合并——id 寻址
+ *   （items_merge）对既有回放项是同值幂等替换，只追加装载后的新行；
+ * - 本地 run 在途（idle=false）：暂停拉取；run 结束沿（false→true）置 rebase
+ *   ——该 run 的落库行已经主流 SSE 实时渲染，游标快进越过（重放会与实时内容
+ *   重复）。已知窗口（登记）：上次 tick 到 run 启动之间落库的行随 rebase 跳过
+ *   （≤1 个轮询周期；行为同旧版「刷新前不可见」，不劣化）。
+ * - 会话切换：游标/尾部缓冲归零重建立。
+ */
+export function useSessionEventTail(
+  client: ApiClient,
+  sessionId: string,
+  opts: {
+    /** 子代理能力位（未装配域零请求） */
+    enabled: boolean;
+    /** 非终态子代理数（含 waitingForHuman/parked——pill 活跃同口径） */
+    activeCount: number;
+    /** 页面空闲（无本地订阅的 run 在途——ChatPage 传 !state.running，队列轮
+     *  经 pushEvent 的 run_started 同样翻面） */
+    idle: boolean;
+    /** 每 tick 旁路回调（宿主页刷新子代理快照） */
+    onTick?: () => void;
+  },
+): void {
+  const dispatch = useChatDispatch();
+  const optsRef = useRef(opts);
+  useLayoutEffect(() => {
+    optsRef.current = opts;
+  });
+  // 游标态（会话键 ref 内聚——切换/重建立见 effect）
+  const cursorRef = useRef<string | null>(null);
+  const tailRef = useRef<EventDto[]>([]);
+  const rebaseRef = useRef(false);
+  const inflightRef = useRef(false);
+  const idleRef = useRef(opts.idle);
+  // 活跃沿时刻（0=从未活跃）：计数任何变化（含 →终态收敛）刷新——宽限窗锚点
+  const activeCountRef = useRef(opts.activeCount);
+  const lastActiveAtRef = useRef(0);
+
+  const tick = useCallback(async () => {
+    const o = optsRef.current;
+    if (!o.enabled || inflightRef.current) return;
+    const engaged =
+      activeCountRef.current > 0 ||
+      (lastActiveAtRef.current > 0 && Date.now() - lastActiveAtRef.current < TAIL_GRACE_MS);
+    if (!engaged || !idleRef.current) return;
+    inflightRef.current = true;
+    try {
+      o.onTick?.();
+      // rebase（本地 run 结束沿 / 游标未建立）：游标快进到当前尾部。
+      // 基线不缓存事件（tailRef 保持空起步）——全量重放只此一次且 id 幂等，
+      // 其后尾部增量缓冲恒小（跨 tick 工具配对仍全量重放该缓冲）
+      if (rebaseRef.current || cursorRef.current === null) {
+        const end = await exhaustEvents(client, sessionId, '');
+        if (end !== null) {
+          cursorRef.current = end.cursor;
+          tailRef.current = [];
+          rebaseRef.current = false;
+        }
+        return;
+      }
+      const end = await exhaustEvents(client, sessionId, cursorRef.current);
+      if (end === null) return; // 失败保游标原位（下 tick 重试，无重复风险）
+      cursorRef.current = end.cursor;
+      if (end.events.length === 0) return;
+      tailRef.current.push(...end.events);
+      dispatch({ type: 'items_merge', items: replayToItems(tailRef.current) });
+    } finally {
+      inflightRef.current = false;
+    }
+  }, [client, sessionId, dispatch]);
+
+  // 轮询循环：首 tick 600ms 后（活跃窗快速接管），此后固定周期
+  useEffect(() => {
+    if (!opts.enabled) return;
+    const kick = setTimeout(() => void tick(), 600);
+    const timer = setInterval(() => void tick(), TAIL_POLL_MS);
+    return () => {
+      clearTimeout(kick);
+      clearInterval(timer);
+    };
+  }, [opts.enabled, tick]);
+
+  // 活跃计数沿：任何变化刷新宽限窗锚点
+  useEffect(() => {
+    if (activeCountRef.current !== opts.activeCount) {
+      activeCountRef.current = opts.activeCount;
+      lastActiveAtRef.current = Date.now();
+    }
+  }, [opts.activeCount]);
+  // 挂载计数>0（刷新态直达活跃窗）：宽限窗立即生效
+  useEffect(() => {
+    if (opts.activeCount > 0) lastActiveAtRef.current = Date.now();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅挂载沿
+  }, []);
+  // idle 沿：run 结束（false→true）置 rebase（快进越过本 run 落库行——它们已由
+  // 主流 SSE 实时渲染）；run 开始沿不动（若已有待 rebase 保持——启动前间隙行
+  // 一并快进）
+  useEffect(() => {
+    const prev = idleRef.current;
+    idleRef.current = opts.idle;
+    if (!prev && opts.idle) rebaseRef.current = true;
+  }, [opts.idle]);
+  // 会话切换：游标态归零（重建立基线）
+  useEffect(() => {
+    cursorRef.current = null;
+    tailRef.current = [];
+    rebaseRef.current = false;
+  }, [client, sessionId]);
 }
 
 /** rAF 合帧调度：测试环境无 rAF 时退化为定时器批次。 */

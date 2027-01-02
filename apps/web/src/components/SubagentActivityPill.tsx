@@ -3,16 +3,19 @@
 // 行 = 状态图标 + 名称 + 状态文案/停止钮）。挂 composer 上沿与 goal 胶囊并排
 // （StatusCapsuleGroup 互斥单开——开一枚关其它）。
 //
-// 统计口径（subagentCapsuleStats 纯函数）：
-// - active = queued+running —— active>0 → 主文案 `活跃中 {N}`；
+// 统计口径（subagentCapsuleStats 纯函数；item 337 B1 修正）：
+// - active = queued+running+waitingForHuman+parked —— 停靠审批/停靠待命也是
+//   在途生命周期（修正前双不算 → 子任务停靠审批时胶囊反显「活跃中 0」），
+//   active>0 → 主文案 `活跃中 {N}`；
 // - 无活跃但有终态（completed+failed+cancelled）→ `已结束 {N}`；
 // - failed>0 → 次级段追加 `· 失败 {P}`（主次同 span 前置空格——参照 activity
 //   计数形态）。
 //
 // 行列表（参照 Popover 行列表规格）：全宽行按钮（flex w-full items-center gap-2
 // rounded-lg px-2 py-2 hover 底），行内状态图标 + 名称；running 行右侧停止钮
-// （ghost h-6 图标+文案，stopPropagation——行点击是开分屏语义），非 running 行
-// 右侧状态文案；行点击 = 开子会话分屏（宿主页写 ?child= query）。
+// （ghost h-6 图标+文案，stopPropagation——行点击是开分屏语义），waitingForHuman
+// 行右侧「去处理」钮（B2 轻量审批透传——打开子会话分屏定位审批卡，stopPropagation
+// 同款口径），其余行右侧状态文案；行点击 = 开子会话分屏（宿主页写 ?child= query）。
 //
 // 数据流：快照表由宿主页（ChatPage）投影（GET 回读 + SSE 四变体实时 upsert）；
 // 停止走 POST /subagents/{id}/cancel（宿主页装配回包 upsert——空闲会话页无 SSE
@@ -45,9 +48,10 @@ function elapsedOf(sinceIso: string | null | undefined): string {
   return formatWorkDuration(Date.now() - ms);
 }
 
-/** activity 胶囊统计派生（纯函数——聚合单测锁定口径）：
- * active=queued+running；ended=终态全集（completed+failed+cancelled）；
- * failed 单列（次级段强调位）。 */
+/** activity 胶囊统计派生（纯函数——聚合单测锁定口径；item 337 B1）：
+ * active=queued+running+waitingForHuman+parked（停靠审批/停靠待命也是在途——
+ * 修正前双不算，子任务停靠审批时胶囊反显「活跃中 0」）；ended=终态全集
+ * （completed+failed+cancelled）；failed 单列（次级段强调位）。 */
 export function subagentCapsuleStats(subagents: SubagentSnapshot[]): {
   active: number;
   ended: number;
@@ -57,8 +61,14 @@ export function subagentCapsuleStats(subagents: SubagentSnapshot[]): {
   let ended = 0;
   let failed = 0;
   for (const s of subagents) {
-    if (s.status === 'queued' || s.status === 'running') active += 1;
-    else if (s.status === 'completed' || s.status === 'failed' || s.status === 'cancelled') {
+    if (
+      s.status === 'queued' ||
+      s.status === 'running' ||
+      s.status === 'waitingForHuman' ||
+      s.status === 'parked'
+    ) {
+      active += 1;
+    } else if (s.status === 'completed' || s.status === 'failed' || s.status === 'cancelled') {
       ended += 1;
       if (s.status === 'failed') failed += 1;
     }
@@ -136,11 +146,16 @@ export function SubagentActivityPill(props: SubagentActivityPillProps) {
       setBusyId(null);
     }
   };
-  // 行序：活跃（queued/running）在前，同组按登记序（created_at 升序——host.list
-  // 语义同口径）
+  // 行序：活跃（queued/running/waitingForHuman/parked——与统计口径同集）在前，
+  // 同组按登记序（created_at 升序——host.list 语义同口径）
+  const isActiveStatus = (status: string): boolean =>
+    status === 'queued' ||
+    status === 'running' ||
+    status === 'waitingForHuman' ||
+    status === 'parked';
   const sorted = [...subagents].sort((a, b) => {
-    const aActive = a.status === 'queued' || a.status === 'running' ? 0 : 1;
-    const bActive = b.status === 'queued' || b.status === 'running' ? 0 : 1;
+    const aActive = isActiveStatus(a.status) ? 0 : 1;
+    const bActive = isActiveStatus(b.status) ? 0 : 1;
     if (aActive !== bActive) return aActive - bActive;
     return Date.parse(a.createdAt) - Date.parse(b.createdAt);
   });
@@ -160,6 +175,10 @@ export function SubagentActivityPill(props: SubagentActivityPillProps) {
       {sorted.map((snap) => {
         const meta = subagentStatusMeta(snap.status);
         const running = snap.status === 'running' || snap.status === 'queued';
+        // B2 轻量审批透传：waitingForHuman 行「去处理」入口——打开该子会话分屏
+        // 定位审批卡（行点击同语义；显式钮是停靠审批的可操作 affordance——
+        // 修正前 waiting 行只有状态文案，审批停靠用户零感知零入口）
+        const waiting = snap.status === 'waitingForHuman';
         return (
           <button
             key={snap.id}
@@ -176,7 +195,8 @@ export function SubagentActivityPill(props: SubagentActivityPillProps) {
             >
               {snap.name}
             </span>
-            {/* 状态位：running 行 = 停止钮（ghost h-6 图标+文案）；其余 = 状态文案
+            {/* 状态位：running 行 = 停止钮（ghost h-6 图标+文案）；waitingForHuman
+                行 = 「去处理」钮（B2，stopPropagation 同款口径）；其余 = 状态文案
                 （七态中文——subagentStatusMeta 单源） */}
             {running && props.onCancel ? (
               <span
@@ -208,6 +228,28 @@ export function SubagentActivityPill(props: SubagentActivityPillProps) {
                   <rect x="6" y="6" width="12" height="12" rx="1.5" />
                 </svg>
                 {busyId === snap.id ? '停止中…' : '停止'}
+              </span>
+            ) : waiting && props.onOpenTools ? (
+              <span
+                role="button"
+                tabIndex={0}
+                data-testid="subagent-goto-btn"
+                aria-label={`去处理子代理 ${snap.name} 的审批`}
+                title="子任务等待人工处理——点击打开分屏处理审批"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  props.onOpenTools?.(snap);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    props.onOpenTools?.(snap);
+                  }
+                }}
+                className="flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 text-xs text-[var(--doing)] transition-colors hover:text-[var(--text-h)]"
+              >
+                去处理
               </span>
             ) : (
               <span
