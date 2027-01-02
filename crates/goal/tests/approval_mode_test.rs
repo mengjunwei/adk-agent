@@ -33,8 +33,10 @@ use goal::lifecycle::GoalLifecycle;
 use goal::store::{GoalEventSink, GoalStore};
 use goal::worker::{GoalWorker, GoalWorkerConfig, RunOutcomeSink};
 use sea_orm::ConnectionTrait as _;
+// 窄面 decide_by_call（匿名导入——与 adk_core::ApprovalStore 宽具名共存，integration_test 同款）
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
+use tools::ApprovalStore as _;
 use uuid::Uuid;
 use wire::dto::GoalSnapshot;
 
@@ -401,11 +403,17 @@ fn rig_cfg(wait_until_secs: Option<u64>) -> GoalWorkerConfig {
 /// 经工厂构造 GoalWorker（Runner 挂真实 DbSessionService + 审批链 + ScriptedLlm；
 /// worker 与 lifecycle 共用 Rig 的同一档位配置）。
 fn make_worker(rig: &Rig) -> GoalWorker {
+    make_worker_with_store(rig, rig.approvals.clone() as Arc<dyn ApprovalStore>)
+}
+
+/// 审批 store 可注入变体（item338 UX336 §4 delta 回归锁：平台 ApprovalGateImpl
+/// 决定面形态——decide_by_call 窄闭环测试用）。
+fn make_worker_with_store(rig: &Rig, approvals: Arc<dyn ApprovalStore>) -> GoalWorker {
     let factory: Arc<dyn Fn() -> util::AppResult<Runner> + Send + Sync> = {
         let runs = rig.runs.clone();
         let sessions = rig.sessions.clone();
         let llm = rig.llm.clone();
-        let approvals = rig.approvals.clone();
+        let approvals = approvals.clone();
         let app_name = rig.tenant.to_string();
         Arc::new(move || {
             let ledger: Arc<dyn ActionLedger> = Arc::new(InMemoryActionLedger::new());
@@ -1072,4 +1080,100 @@ async fn pause_mode_resume_after_denial() {
     if goal.status != "paused" {
         panic!("deny 恢复轮完成后 goal 应保持 paused，实际 {}", goal.status);
     }
+}
+
+// ---------------------------------------------------------------------------
+// 测试 N（item338 UX336 §4 delta 回归锁）：goal-worker 停靠 → 平台窄面
+// decide_by_call 单步（无显式 wake）→ run 恢复 → 完成。
+//
+// QA FAIL（High）形态：goal-worker 停靠轮不在 native 控制面——HTTP approve 的
+// approve_by_call/approve_sql_backfill 双 miss，决定经窄面 decide_by_call 落库
+// 后无人 wake → run 永久 waitingForHuman（120s+ 采样、工具不执行、零回报）。
+// 窄面 decide→wake 闭环（approval/src/lib.rs wake_parked_run，Inner.runs 经
+// init_approval_service 留存）落地后本测试单步收敛——修复前此测试在
+// 「批准后 run 应可 claim」断言红（Waiting 恒不可 claim）。
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn decide_by_call_alone_resumes_parked_goal_round() {
+    let rig = Rig::new([
+        ScriptedResponse::function_call("slow_tool", json!({ "amount": 42 })),
+        ScriptedResponse::text("审批后回答"),
+    ])
+    .await;
+    let session = Uuid::now_v7();
+    let _snap = rig.start_goal(session, "窄闭环审批目标", None).await;
+    let run_id = rig.only_run_id().await;
+
+    // 平台决定面（生产同构 ApprovalGateImpl）：独立窄表库 + runs 注入
+    //（Inner.runs——decide_by_call 落库后唤醒停靠 run 的窄面副本）
+    let gate_db = db_core::Database::test_sqlite()
+        .await
+        .unwrap_or_else(|e| panic!("夹具失败：{e:?}"));
+    db_migration::migrate(&gate_db)
+        .await
+        .unwrap_or_else(|e| panic!("迁移失败：{e}"));
+    let gate = Arc::new(approval::ApprovalGateImpl::new(gate_db));
+    gate.init_approval_service(Some(rig.runs.clone() as Arc<dyn DurableRunStore>))
+        .unwrap_or_else(|e| panic!("init_approval_service(runs): {e}"));
+
+    let worker = make_worker_with_store(&rig, gate.clone() as Arc<dyn ApprovalStore>);
+    // 停靠：hold → checkpoint + wait(None)
+    match worker.claim_once(&CancellationToken::new()).await {
+        Ok(true) => {}
+        Ok(false) => panic!("首轮 run 应被 claim 执行"),
+        Err(e) => panic!("claim_once 失败：{e}"),
+    }
+    let record = rig.run(&run_id).await;
+    let (fingerprints, _) = assert_parked(&record, &run_id);
+    assert!(!fingerprints.is_empty(), "停靠 checkpoint 应带指纹");
+
+    // 窄表行登记（生产形态：AdkConfirmationBridge 以 ApprovalCtx.run_id 写行——
+    // REST approve 回填的寻址事实源；本测经窄 trait 同 API 直构，行形态一致）。
+    // 行 run_id 是 decide→wake 闭环的锚。
+    let call_id = "n1-regression-call".to_string();
+    let pending = tools::ApprovalRequest {
+        request_id: Uuid::now_v7(),
+        tenant_id: rig.tenant,
+        owner_user_id: rig.tenant, // 单用户会话口径：属主即审批人
+        session_id: session,
+        run_id: run_id.clone(),
+        function_call_id: call_id.clone(),
+        tool: "slow_tool".into(),
+        preview: json!({ "amount": 42 }).to_string(),
+        created_at: Utc::now(),
+    };
+    tools::ApprovalStore::record_pending(gate.as_ref(), pending)
+        .await
+        .unwrap_or_else(|e| panic!("窄表行登记失败：{e}"));
+
+    // 关键单步：仅 decide_by_call（HTTP approve 窄路径真形态——无显式 wake）。
+    // 修复前：决定落窄表后 run 恒 Waiting（claimable 判据 not_before 到期——
+    // pause 档 NULL 恒不满足），后续 claim_once 永远取不到。
+    let decided = gate
+        .decide_by_call(&call_id, tools::ApprovalDecision::Approve { answer: None })
+        .await;
+    match decided {
+        Ok(true) => {}
+        other => panic!("decide_by_call 应命中未决行：{other:?}"),
+    }
+
+    // run 恢复（wake 已由窄闭环触发）→ 重入消费窄决定 → 完成
+    match worker.claim_once(&CancellationToken::new()).await {
+        Ok(true) => {}
+        Ok(false) => panic!("批准后 run 应可 claim（decide→wake 闭环失效回归）"),
+        Err(e) => panic!("恢复 claim_once 失败：{e}"),
+    }
+    let done = rig.run(&run_id).await;
+    assert_eq!(done.state, RunState::Completed, "批准后停靠轮应完成");
+    let text = done
+        .result
+        .as_ref()
+        .and_then(|r| r.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        text.contains("审批后回答"),
+        "恢复轮应产出终答（工具重入消费窄决定），实际 {text}"
+    );
 }

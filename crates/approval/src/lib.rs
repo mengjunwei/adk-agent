@@ -148,6 +148,11 @@ struct Inner {
     /// 构成引用环——进程级单例与 SANDBOX_GATE 同口径（不回收即不泄漏，登记
     /// deviations：V1 审批门单实例生命周期 = 进程）。
     service: OnceLock<Arc<dyn adk_core::ApprovalService>>,
+    /// durable run store（init_approval_service 同参留存副本——窄 decide_by_call
+    /// 落库后的停靠 run 唤醒用；goal-worker 子 run/无人值守轮停靠形态的
+    /// decide→wake 闭环，与 native 路径同语义。service 内部另有 with_run_store
+    /// 副本走决策 apply 面，本份供窄面写点直取）。
+    runs: OnceLock<Arc<dyn adk_core::DurableRunStore>>,
 }
 
 /// 宽接口要求 `Debug`（governance.rs:1040 trait 约束）；DB 句柄不可注入观察面，
@@ -309,6 +314,7 @@ impl ApprovalGateImpl {
                 db,
                 tables: Mutex::new(Tables::default()),
                 service: OnceLock::new(),
+                runs: OnceLock::new(),
             }),
         }
     }
@@ -354,6 +360,13 @@ impl ApprovalGateImpl {
         &self,
         runs: Option<Arc<dyn adk_core::DurableRunStore>>,
     ) -> AppResult<()> {
+        // 窄面 wake 副本留存（item338 UX336 §4）：decide_by_call 落库后唤醒停靠
+        // run 的窄面闭环与 service 决策 apply 面（with_run_store）独立——HTTP
+        // approve 的窄路径（native F2 回落/legacy 双寻址）不经 service apply，
+        // 唯 wake 点在窄面写点直取本副本
+        if let Some(runs) = &runs {
+            let _ = self.inner.runs.set(Arc::clone(runs));
+        }
         let service = Self::build_service(self.clone(), runs);
         let _ = self.inner.service.set(service);
         Ok(())
@@ -362,6 +375,36 @@ impl ApprovalGateImpl {
     /// 原生服务视图（未装配返回 None——调用方走窄兜底路径）。
     pub fn approval_service(&self) -> Option<Arc<dyn adk_core::ApprovalService>> {
         self.inner.service.get().cloned()
+    }
+
+    /// 窄决定落库后的停靠 run 唤醒（item338 UX336 §4 High 修复）：goal-worker
+    /// 停靠形态（子 run/无人值守轮）的 run 不在 native 控制面（approve_by_call/
+    /// approve_sql_backfill 双双 miss），决定落窄表后无人 wake——run 永久
+    /// waitingForHuman（QA 实证：批后 120s+ 恒停靠、工具不执行、零 notice）。
+    /// 本唤醒与 native 路径同语义：框架 wake 对 Waiting=即刻可 claim（恢复重入
+    /// 消费窄决定）、Running=wake_pending（批准先于停靠落位的 O1 窗——run 下次
+    /// park 即带醒）、Queued/终态=no-op（幂等无害）。best-effort：无 runs 装配
+    /// （init_approval_service(None) 形态）静默跳过；失败 warn 留痕不传播（决定
+    /// 已在窄表，恢复扫描/service apply 面兜底）。调用点=decide_by_call 两个实现
+    /// （CAS 写成功后、withdraw 收口同层）。
+    async fn wake_parked_run(&self, run_id: &str) {
+        let Some(runs) = self.inner.runs.get() else {
+            return;
+        };
+        if run_id.is_empty() {
+            return;
+        }
+        match runs.wake(run_id).await {
+            Ok(_) => tracing::info!(
+                run_id = run_id,
+                "窄决定落库后已唤醒停靠 run（goal-worker decide→wake 闭环）"
+            ),
+            Err(e) => tracing::warn!(
+                run_id = run_id,
+                error = %e,
+                "停靠 run 唤醒失败（决定已在窄表，恢复扫描兜底）"
+            ),
+        }
     }
 
     /// 原生收件箱 open 请求收口（NEW-1 跨节点消费面卫生）：窄面消费决定后，本节点
@@ -1744,6 +1787,9 @@ impl ApprovalStore for ApprovalGateImpl {
             self.withdraw_native_open_request(&scope, &fingerprint, &decision)
                 .await;
         }
+        // decide→wake 闭环（item338 UX336 §4 High）：决定已在窄表，唤醒停靠 run
+        //（goal-worker 子 run/无人值守轮形态——native 控制面双 miss 的唯一 wake 点）
+        self.wake_parked_run(row.run_id.as_str()).await;
         Ok(true)
     }
 
@@ -2158,6 +2204,12 @@ impl ApprovalStore for SessionScopedStore {
             .withdraw_native_open_request(&scope, &fingerprint, &decision)
             .await;
         }
+        // decide→wake 闭环（item338 UX336 §4 High）：会话视图与主实现同语义
+        ApprovalGateImpl {
+            inner: Arc::clone(&self.inner),
+        }
+        .wake_parked_run(row.run_id.as_str())
+        .await;
         Ok(true)
     }
 
