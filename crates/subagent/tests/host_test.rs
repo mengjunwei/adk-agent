@@ -2119,3 +2119,68 @@ async fn blocking_wait_degrades_instead_of_crossing_kill_point_when_dispatch_lat
         "降级释放登记条目——子任务完成 notice 照常补报"
     );
 }
+
+/// delta N-1 判别测试：历史取消行（框架 finish(Cancelled) 保留 cancel_requested
+/// 标志）不被当活跃父轮——活 Running run 在前、历史取消行在后（.rev() 先命中
+/// 后者的旧实现会选中它写虚假降级文案），判别必须回落活 run。
+#[tokio::test]
+async fn active_parent_run_skips_cancelled_history_with_retained_flag() {
+    let fx = fixture().await;
+    // 活 run（先入队，claim 即 Running）
+    let live_id = claim_parent_run(&fx, "attended-native").await;
+    // 历史取消行（后入队——.rev() 遍历先命中；Running→request_cancel→finish
+    // (Cancelled)，cancel_requested 标志随终态保留）
+    let dead = NewRun::new(
+        "attended-native",
+        fx.tenant.to_string(),
+        fx.user.to_string(),
+        "lead",
+        json!({ "text": "已取消历史轮" }),
+    )
+    .with_session_id(fx.parent_session.to_string());
+    match fx.runs.enqueue(dead).await {
+        Ok(_) => {}
+        other => panic!("历史 run enqueue 失败：{other:?}"),
+    }
+    let (dead_id, dead_epoch) = match fx
+        .runs
+        .claim(
+            "attended-native",
+            "n1-history-worker",
+            Duration::from_secs(30),
+        )
+        .await
+    {
+        Ok(Some(claimed)) => (claimed.record.run_id, claimed.epoch),
+        other => panic!("历史 run claim 失败：{other:?}"),
+    };
+    if let Err(e) = fx.runs.request_cancel(&dead_id).await {
+        panic!("历史 run request_cancel 失败：{} {}", e.code, e.message);
+    }
+    if let Err(e) = fx
+        .runs
+        .finish(&dead_id, dead_epoch, RunOutcome::Cancelled)
+        .await
+    {
+        panic!("历史 run finish 失败：{} {}", e.code, e.message);
+    }
+    // 终态保留标志的前置实证（guard 的动因；框架若改为清除则本测试天然弱化）
+    let dead_row = must_adk(fx.runs.get(&dead_id).await, "历史 run get");
+    assert!(
+        dead_row.is_some_and(|r| r.cancel_requested && r.state == RunState::Cancelled),
+        "前置：finish(Cancelled) 保留 cancel_requested 标志"
+    );
+    // 判别回落活 run（终态历史行排除）
+    let found = subagent::blocking::active_parent_run(
+        fx.runs.as_ref(),
+        &fx.parent_session.to_string(),
+        "attended-native",
+    )
+    .await
+    .unwrap_or_else(|| panic!("判别应命中活 run"));
+    assert_eq!(
+        found.run_id, live_id,
+        "终态历史行（保留 cancel_requested）不命中，判别回落活 run"
+    );
+    assert_eq!(found.state, RunState::Running, "命中行是活 Running run");
+}

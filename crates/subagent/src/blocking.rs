@@ -11,9 +11,11 @@
 //!
 //! 等待三边界（全为降级返回，子任务一律不取消——D-4）：
 //! - **超时**（D-3）：`min(blocking_timeout_secs, 父 run 剩余预算−安全余量)`；
-//!   降级回执注明「转后台继续跑+进度可见」。父 run 预算估算取 `heartbeat_at`
-//!   （保守下界，宁早勿晚——晚于框架 run_timeout 硬杀则工具 future 被连根
-//!   drop，父 run 直接 Failed 无回执，比降级差一档）。
+//!   降级回执注明「转后台继续跑+进度可见」。父 run 预算估算锚 = `created_at`
+//!   （enqueue ≤ claim——框架 run_timeout 是 claim 起算的固定 deadline，心跳
+//!   只续租约；created_at 锚给出剩余**下界**，等待必在硬杀点前降级返回，宁早
+//!   勿晚——越过硬杀点则工具 future 被连根 drop，父 run 直接 Failed 无回执，
+//!   比降级差一档）。
 //! - **停靠审批**（D-2）：子 run Waiting 且 checkpoint AwaitingApproval →
 //!   降级返回（回执注明停靠审批+转后台），不悬挂不静默；批 1 前端「去处理」
 //!   入口承接。普通 Waiting（Retry-After 退避等瞬态）不算停靠——继续等。
@@ -140,8 +142,11 @@ impl BlockWaitRegistry {
 /// 判别键收紧（评审 F-1）：只认 `attended_queue` 队列上 **Running**（或已打
 /// cancel_requested）的 run——正在执行本工具调用的 run 必是 Running；排队的
 /// notice run / goal 轮（共享 "tasks" 队列）与排队未 claim 的双发 run 一律
-/// 不命中，否则排队 notice run 会抢走判别键令 attended 轮静默退异步。store
-/// 查询失败按 None 处理（安全向：异步派发），warn 留痕。
+/// 不命中，否则排队 notice run 会抢走判别键令 attended 轮静默退异步。
+/// 终态行一律排除（delta N-1）：框架 `finish(Cancelled)` 保留 cancel_requested
+/// 标志——不排终态则历史取消行（尤其晚于活 run 入队时被 .rev() 先命中）会
+/// 误判为活跃父轮写虚假降级文案。store 查询失败按 None 处理（安全向：异步
+/// 派发），warn 留痕。
 pub async fn active_parent_run(
     runs: &dyn DurableRunStore,
     parent_session_id: &str,
@@ -167,7 +172,7 @@ pub async fn active_parent_run(
     };
     all.into_iter()
         .rev()
-        .find(|r| r.state == RunState::Running || r.cancel_requested)
+        .find(|r| !r.state.is_terminal() && (r.state == RunState::Running || r.cancel_requested))
 }
 
 /// F-3（评审低危）：超时/取消出口与子 run 完成同窗——截止触发后的现读已见
