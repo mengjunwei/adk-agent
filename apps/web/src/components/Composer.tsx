@@ -37,24 +37,26 @@ import {
 
 /**
  * 运行中提交去向（三态提交选择——item 331 Q1 改为发送钮旁去向菜单承载，语义面
- * 不变）：queue=排队（当前轮终态后 FIFO 自动派发）；injectNow=立即注入当前轮
- * （POST /steer，不打断运行）；nextRound=立即发（默认——入队并移到队首，当前轮
- * 终态后第一个发出，优先于已排队消息——Zed Send Now 等价形态）。带附件提交恒
- * 注入当前轮（附件是「本轮就要看」的意图信号——期B B3 裁决，不因选择漂移），
- * 三态只对纯文本生效。审批挂起态强制 queue（挂起降噪——canAutoDispatch 挂起期
- * 不派发，「立即发/注入」在挂起态不成立）。
+ * 不变）：injectNow=立即注入当前轮（POST /steer，不打断运行——**默认**，owner
+ * 追加拍板）；queue=排队（当前轮终态后 FIFO 自动派发）；nextRound=下一轮优先
+ * （可选第三档——入队并移到队首，当前轮终态后第一个发出，优先于已排队消息——
+ * Zed Send Now 等价形态）。带附件提交恒注入当前轮（附件是「本轮就要看」的意图
+ * 信号——期B B3 裁决，不因选择漂移），三态只对纯文本生效。审批挂起态强制 queue
+ * （挂起降噪——canAutoDispatch 挂起期不派发，「注入/下一轮优先」在挂起态不成立）。
  */
 export type SteerSubmitPlan = 'queue' | 'injectNow' | 'nextRound';
 
-/** 默认提交去向（item 331 owner 拍板「默认立即发」）：nextRound——运行中回车
- * 即入队置队首，当前轮终态后第一个发出；显式选「排队」才走 FIFO 追加。 */
-const DEFAULT_SUBMIT_PLAN: SteerSubmitPlan = 'nextRound';
+/** 默认提交去向（item 331 owner 追加拍板「默认注入当前轮」）：injectNow——运行中
+ *  回车即 POST /steer 注入进行中轮次（不打断运行）；「排队/下一轮优先」为显式
+ *  可选档。 */
+const DEFAULT_SUBMIT_PLAN: SteerSubmitPlan = 'injectNow';
 
 /**
  * 三态选项词表（去向菜单项与提交钮文案回显单源）：label=菜单项标题；
  * title=菜单项次级说明（desc）；sendLabel/sendTitle=提交钮可访问名/悬停
  * （queue 保持既有「排队发送」可访问名——旧断言与读屏口径零波及）。
- * 菜单序 = 立即发（默认）→ 排队 → 注入当前轮。
+ * 菜单序 = 注入当前轮（默认）→ 排队 → 下一轮优先（可选第三档，label 不用
+ * 「立即发」以免误导——注入当前轮才是真正立即）。
  */
 const SUBMIT_PLAN_OPTIONS: Array<{
   value: SteerSubmitPlan;
@@ -64,11 +66,11 @@ const SUBMIT_PLAN_OPTIONS: Array<{
   sendTitle: string;
 }> = [
   {
-    value: 'nextRound',
-    label: '立即发',
-    title: '立即发：移到队首，当前轮结束后第一个发送（优先于已排队消息）',
-    sendLabel: '立即发送',
-    sendTitle: '立即发：移到队首，当前轮结束后第一个发送（优先于已排队消息）',
+    value: 'injectNow',
+    label: '注入当前轮',
+    title: '立即注入当前轮（不打断运行）：steer 注入进行中轮次，不中断当前 run',
+    sendLabel: '注入当前轮',
+    sendTitle: '立即注入当前轮（不打断运行）——steer 注入进行中轮次，不中断当前 run',
   },
   {
     value: 'queue',
@@ -78,11 +80,11 @@ const SUBMIT_PLAN_OPTIONS: Array<{
     sendTitle: '加入队列（当前轮结束后自动处理）',
   },
   {
-    value: 'injectNow',
-    label: '注入当前轮',
-    title: '立即注入当前轮（不打断运行）：steer 注入进行中轮次，不中断当前 run',
-    sendLabel: '注入当前轮',
-    sendTitle: '立即注入当前轮（不打断运行）——steer 注入进行中轮次，不中断当前 run',
+    value: 'nextRound',
+    label: '下一轮优先',
+    title: '下一轮优先：移到队首，当前轮结束后第一个发送（优先于已排队消息）',
+    sendLabel: '下一轮优先直发',
+    sendTitle: '下一轮优先：移到队首，当前轮结束后第一个发送（优先于已排队消息）',
   },
 ];
 
@@ -206,8 +208,8 @@ export function Composer(props: ComposerProps) {
   const [text, setText] = useState('');
   const [drafts, setDrafts] = useState<DraftAttachment[]>([]);
   // 运行中提交去向（三态提交选择，item 331 Q1 去向菜单承载）：选择器改发送钮
-  // 旁菜单触发器（默认立即发=owner 拍板）；选择跨运行期保持（Zed Steer toggle
-  // 同款粘性——触发器常驻可见，当前去向诚实回显，不隐式重置）
+  // 旁菜单触发器（默认注入当前轮=owner 追加拍板）；选择跨运行期保持（Zed Steer
+  // toggle 同款粘性——触发器常驻可见，当前去向诚实回显，不隐式重置）
   const [submitPlan, setSubmitPlan] = useState<SteerSubmitPlan>(DEFAULT_SUBMIT_PLAN);
   // 附件上限提示（对齐参照实现 Z9 toast 语义——无 toast 体系，框下内联提示行
   // 3 秒自动消退；同批连续触发重置计时）
@@ -395,12 +397,12 @@ export function Composer(props: ComposerProps) {
     } else {
       // steer 通道（期B B3 多模态 + 三态提交选择）：携带已上传附件走 POST /steer
       // （运行中补图，不打断运行；附件恒注入当前轮——「本轮就要看」的意图信号，
-      // 不随提交去向选择漂移）；纯文本按提交去向分流（nextRound=立即发默认——
-      // 入队置队首；queue=排队 FIFO 追加保持既有单参调用形态兼容；injectNow=
-      // 立即注入当前轮）。审批挂起强制 queue（canAutoDispatch 挂起期不派发——
-      // 立即发/注入在挂起态不成立，粘性选择暂不生效，resolve 后恢复）。
-      // 草稿随提交清空（与 send 同口径——注入失败时宿主页经 draftBackfill 通道
-      // 回填原文，不丢字）
+      // 不随提交去向选择漂移）；纯文本按提交去向分流（injectNow=默认——POST
+      // /steer 立即注入当前轮；queue=排队 FIFO 追加保持既有单参调用形态兼容；
+      // nextRound=入队并置队首下一轮优先直发）。审批挂起强制 queue（
+      // canAutoDispatch 挂起期不派发——注入/下一轮优先在挂起态不成立，粘性选择
+      // 暂不生效，resolve 后恢复）。草稿随提交清空（与 send 同口径——注入失败时
+      // 宿主页经 draftBackfill 通道回填原文，不丢字）
       const attachments: MessageAttachment[] = ackedDrafts.map((d) => ({
         id: (d.ack as UploadAck).id,
         name: d.file.name,
@@ -454,13 +456,13 @@ export function Composer(props: ComposerProps) {
     ? '排队（审批结束后自动处理）'
     : hasAckedDrafts
       ? '附件随本轮'
-      : (planOption?.label ?? '立即发');
+      : (planOption?.label ?? '注入当前轮');
   const planTriggerTitle = props.approvalPending
     ? '审批挂起中：提交将排队，审批结束后自动处理'
     : hasAckedDrafts
       ? '附件随本轮注入当前轮（不打断运行）——附件是「本轮就要看」的意图信号（期B B3）'
       : `发送去向：${planOption?.title ?? ''}`;
-  // 非默认去向徽标（owner 拍板）：显式选中非默认（排队/注入当前轮）时发送钮旁
+  // 非默认去向徽标（owner 拍板）：显式选中非默认（排队/下一轮优先）时发送钮旁
   // 小徽标提示——挂起强制 queue 与附件锁定不是「选中」，不出徽标（锁定态由触发
   // 器文案承载）；空闲无去向概念不出
   const showPlanBadge =
@@ -674,7 +676,7 @@ export function Composer(props: ComposerProps) {
         ) : null}
         {/* 运行中提交去向选择器已退役（item 331 Q1）：三选一 chips 常驻行拆除——
             去向选择降为发送钮旁「去向」菜单触发器（右簇 composer-tools-right 内，
-            ComposerMenu 基座），默认立即发；审批挂起锁定强制排队（见下方触发器） */}
+            ComposerMenu 基座），默认注入当前轮；审批挂起锁定强制排队（见下方触发器） */}
         <textarea
           ref={onTextarea}
           aria-label="消息输入框"
@@ -853,10 +855,11 @@ export function Composer(props: ComposerProps) {
             ) : null}
             {/* 运行中提交去向菜单（item 331 Q1：chips 常驻行退役后的去向唯一面）：
                 触发器回显当前去向（挂起锁定显「排队（审批结束后自动处理）」/附件草稿
-                锁定显「附件随本轮」）；菜单三项=立即发（默认）/排队/注入当前轮
-                （词表 SUBMIT_PLAN_OPTIONS 单源，desc 即原 title 词表）；粘性保持
-                （跨 rerender 不重置）。挂起降噪：触发器禁用强制排队——canAutoDispatch
-                挂起期不派发，立即发/注入在挂起态不成立。与四档审批快切/模型快切/
+                锁定显「附件随本轮」）；菜单三项=注入当前轮（默认）/排队/下一轮
+                优先（词表 SUBMIT_PLAN_OPTIONS 单源，desc 即原 title 词表）；粘性
+                保持（跨 rerender 不重置）。挂起降噪：触发器禁用强制排队——
+                canAutoDispatch 挂起期不派发，注入/下一轮优先在挂起态不成立。与
+                四档审批快切/模型快切/
                 会话配置并存正交：那些改 settings 下一轮生效，本菜单只决定「本次提交
                 怎么送」 */}
             {props.running ? (
@@ -896,23 +899,23 @@ export function Composer(props: ComposerProps) {
               </>
             ) : null}
             {props.running ? (
-              /* 运行中单钮两态：空文本=打断方块；有文本=按提交去向分流（立即发=
-                 入队置队首当前轮结束后第一个发出；排队=加入本地队列 FIFO 自动处理；
-                 注入当前轮=steer 直达不打断；带附件草稿时恒=注入当前轮（B3 steer
-                 多模态——附件即本轮意图）；审批挂起强制排队）。label/title 随去向
-                 回显（提交去向诚实呈现） */
+              /* 运行中单钮两态：空文本=打断方块；有文本=按提交去向分流（注入
+                 当前轮=steer 直达不打断（默认）；排队=加入本地队列 FIFO 自动处理；
+                 下一轮优先=入队置队首当前轮结束后第一个发出；带附件草稿时恒=
+                 注入当前轮（B3 steer 多模态——附件即本轮意图）；审批挂起强制
+                 排队）。label/title 随去向回显（提交去向诚实呈现） */
               text.trim().length > 0 || drafts.some((d) => d.ack !== null) ? (
                 <button
                   type="submit"
                   disabled={props.disabled}
-                  aria-label={hasAckedDrafts ? '注入当前轮' : (planOption?.sendLabel ?? '立即发送')}
+                  aria-label={hasAckedDrafts ? '注入当前轮' : (planOption?.sendLabel ?? '注入当前轮')}
                   title={
                     hasAckedDrafts
                       ? '注入当前轮（不打断运行）——附件随本轮注入'
                       : props.approvalPending
                         ? '加入队列（审批结束后自动处理）'
                         : (planOption?.sendTitle ??
-                          '立即发：移到队首，当前轮结束后第一个发送（优先于已排队消息）')
+                          '立即注入当前轮（不打断运行）——steer 注入进行中轮次，不中断当前 run')
                   }
                   className="tool-btn pill-btn"
                 >

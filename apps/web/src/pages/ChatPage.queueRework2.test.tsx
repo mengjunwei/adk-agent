@@ -255,6 +255,7 @@ describe('返工2回归锁（1 High + 3 Medium）', () => {
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     typeAndEnter('停止前排队A');
     fireEvent.click(screen.getByTestId('composer-stop'));
     await settle(50);
@@ -278,6 +279,7 @@ describe('返工2回归锁（1 High + 3 Medium）', () => {
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     typeAndEnter('继续');
     await emitStream(m.postRuns()[0]!, { type: 'run_finished', runId: 'r1' });
     await waitFor(() => expect(m.postRunTexts()).toEqual(['首轮', '继续']));
@@ -308,6 +310,7 @@ describe('返工2回归锁（1 High + 3 Medium）', () => {
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r0' });
+    pickQueuePlan();
     typeAndEnter('原始请求');
     await emitStream(m.postRuns()[0]!, { type: 'run_finished', runId: 'r0' });
     await waitFor(() => expect(m.postRunTexts()).toEqual(['首轮', '原始请求']));
@@ -342,6 +345,7 @@ describe('返工2回归锁（1 High + 3 Medium）', () => {
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     typeAndEnter('不丢的原文指令');
     await emitStream(m.postRuns()[0]!, { type: 'run_finished', runId: 'r1' });
     await waitFor(() => expect(m.postRunTexts()).toEqual(['首轮', '不丢的原文指令']));
@@ -390,6 +394,7 @@ describe('返工2回归锁（1 High + 3 Medium）', () => {
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     typeAndEnter('多步任务');
     await emitStream(m.postRuns()[0]!, { type: 'run_finished', runId: 'r1' });
     await waitFor(() => expect(m.postRunTexts()).toEqual(['首轮', '多步任务']));
@@ -464,6 +469,7 @@ describe('返工2回归锁（1 High + 3 Medium）', () => {
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     typeAndEnter('EOF待重排');
     await emitStream(m.postRuns()[0]!, { type: 'run_finished', runId: 'r1' });
     await waitFor(() => expect(m.postRunTexts()).toEqual(['首轮', 'EOF待重排']));

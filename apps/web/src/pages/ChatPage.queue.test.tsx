@@ -307,6 +307,7 @@ describe('ChatPage 本地消息队列（steer 改真实 FIFO 排队语义）', (
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     typeAndEnter('仅终态后发');
 
     await emitStream(m.postRuns()[0]!, { type: 'thinking_delta', delta: '想' });
@@ -395,6 +396,7 @@ describe('ChatPage 本地消息队列（steer 改真实 FIFO 排队语义）', (
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     typeAndEnter('未落库消息');
     await emitStream(m.postRuns()[0]!, { type: 'run_finished', runId: 'r1' });
     await waitFor(() => expect(m.postRunTexts()).toEqual(['首轮', '未落库消息']));
@@ -424,6 +426,7 @@ describe('ChatPage 本地消息队列（steer 改真实 FIFO 排队语义）', (
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     typeAndEnter('冲突排队消息');
 
     m.failNext.error = new ApiError(
@@ -518,6 +521,7 @@ describe('ChatPage 本地消息队列（steer 改真实 FIFO 排队语义）', (
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     typeAndEnter('等审批后再发');
 
     await emitStream(m.postRuns()[0]!, {
@@ -651,6 +655,7 @@ describe('ChatPage 会话附件抽屉刷新（评审 F-1：队列 sink 通道）
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     typeAndEnter('排队A');
     await emitStream(m.postRuns()[0]!, { type: 'run_finished', runId: 'r1' });
     // 主通道终态后队列自动派发第二轮（队列通道流，不是 useRunStream.start）

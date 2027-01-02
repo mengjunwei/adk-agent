@@ -224,6 +224,7 @@ describe('返工回归锁：4 项 High + 切回在途队列轮', () => {
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     await waitFor(() => expect(screen.getByTestId('composer-stop')).toBeInTheDocument());
     typeAndEnter('排队A');
     expect(queueTexts()).toEqual(['排队A']);
@@ -314,6 +315,7 @@ describe('返工回归锁：4 项 High + 切回在途队列轮', () => {
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r-9' });
+    pickQueuePlan();
     typeAndEnter('queued-after-approval');
 
     await emitStream(m.postRuns()[0]!, {
@@ -366,6 +368,7 @@ describe('返工回归锁：4 项 High + 切回在途队列轮', () => {
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     typeAndEnter('error-after-approval');
     await emitStream(m.postRuns()[0]!, {
       type: 'approval_requested',
@@ -432,6 +435,7 @@ describe('返工回归锁：4 项 High + 切回在途队列轮', () => {
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     typeAndEnter('永不丢失的输入');
     expect(screen.getByTestId('steer-queue-insert-now').textContent).toBe(
       '注入当前轮（不打断运行）',
@@ -468,6 +472,7 @@ describe('返工回归锁：4 项 High + 切回在途队列轮', () => {
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     typeAndEnter('在队列里');
     expect(screen.queryByTestId('steer-queue-insert-now')).not.toBeNull();
 
@@ -488,6 +493,7 @@ describe('返工回归锁：4 项 High + 切回在途队列轮', () => {
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     typeAndEnter('bgItem');
     await emitStream(m.postRuns()[0]!, { type: 'run_finished', runId: 'r1' });
     await waitFor(() => expect(m.postRunTexts()).toEqual(['首轮', 'bgItem']));
@@ -528,6 +534,7 @@ describe('返工回归锁：4 项 High + 切回在途队列轮', () => {
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     typeAndEnter('窗口期排队');
     await emitStream(m.postRuns()[0]!, { type: 'run_finished', runId: 'r1' });
     await waitFor(() => expect(m.postRunTexts()).toEqual(['首轮', '窗口期排队']));
