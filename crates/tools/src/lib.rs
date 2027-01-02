@@ -18,7 +18,7 @@ pub mod tool_results;
 
 pub use approval::{
     AdkConfirmationBridge, ApprovalCtx, ApprovalDecision, ApprovalRequest, ApprovalStore,
-    adk_decision, hold_or_take_decision, identity_from_ctx, to_adk,
+    adk_decision, hold_or_take_decision, identity_from_ctx, pending_run_id, to_adk,
 };
 pub use ask_user::{ask_user_request, confirmation_actions};
 pub use atomic_write::{atomic_write, atomic_write_async};

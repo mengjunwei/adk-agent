@@ -1011,11 +1011,17 @@ impl NativeControlPlane {
         let mut woken = 0usize;
         let mut failures = 0usize;
         for r in &list {
-            let matches = matches!(
-                &r.checkpoint,
-                Some(adk_core::RunCheckpointRef::AwaitingApproval { fingerprints, .. })
-                    if fingerprints.iter().any(|fp| fp == fingerprint)
-            );
+            // delta W-2 纵深防御：只唤 Waiting——② 内窄面 wake（decide_by_call→
+            // wake_parked_run 的队列隔离前形态）/并发 approve 已唤醒并被 worker
+            // claim 回 Running 时，本处再 wake 会置 wake_pending=TRUE 残留（WAKE
+            // SQL 对 running 写标志），毒化同轮下一次审批停靠（pause 档
+            // not_before=NULL 被 WAIT SQL 偷换为 now——未经人工即自醒）
+            let matches = r.state == adk_core::RunState::Waiting
+                && matches!(
+                    &r.checkpoint,
+                    Some(adk_core::RunCheckpointRef::AwaitingApproval { fingerprints, .. })
+                        if fingerprints.iter().any(|fp| fp == fingerprint)
+                );
             if !matches {
                 continue;
             }
@@ -1661,6 +1667,12 @@ impl NativeControlPlane {
     /// 回滚窄表 CAS claim（框架 `decide` 失败时）：仅当行仍持本次写入的决定载荷时
     /// 恢复未决（decision_json/decided_at 置 NULL），使客户端重试可再次占位。
     async fn revert_narrow_claim(&self, call_id: &str, decision: &tools::ApprovalDecision) {
+        // delta W-2 纵深防御：回滚同步清 resume grant（③ 登记于 decide_by_call
+        // 之前）——④ 失败时决定面整体还原为未决，残留 grant 会让被提前唤醒的
+        // 恢复重入在窄行未决时经兜底取回批准事实执行（HTTP 500 仍执行工具）
+        if let Some(store) = self.deps.approvals.as_ref() {
+            store.remove_resume_grant(call_id);
+        }
         let Ok(payload) = serde_json::to_string(decision) else {
             return;
         };
