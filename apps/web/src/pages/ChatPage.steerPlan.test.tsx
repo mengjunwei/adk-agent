@@ -1,9 +1,9 @@
-// ChatPage 提交去向（item 331 Q1 去向菜单：默认立即发/排队/注入当前轮）+ 审批
-// 挂起降噪（item 331 §三.4）页面级装配测试：三路提交分流各自断言（默认立即发=
-// 入队置队首 / 显式排队=FIFO 回归守护 / 注入当前轮 POST /steer）、编辑回填
-//（摘条目+原文回填输入框+持久化）、注入失败原文还原、审批挂起两态（注入钮隐藏/
-// 强制排队文案分流/粘性立即发被覆盖）、与四档审批快切/模型快切等既有运行中控件
-// 并存。断言纪律与 ChatPage.queue 系一致：中文文案、testid 寻址、中文注释。
+// ChatPage 提交去向（item 331 Q1 去向菜单：默认注入当前轮/排队/下一轮优先）+ 审批
+// 挂起降噪（item 331 §三.4）页面级装配测试：三路提交分流各自断言（默认注入当前轮=
+// POST /steer 不入队 / 显式排队=FIFO 回归守护 / 下一轮优先=显式选择入队置队首）、
+// 编辑回填（摘条目+原文回填输入框+持久化）、注入失败原文还原、审批挂起两态（注入
+// 钮隐藏/强制排队文案分流/粘性注入被覆盖）、与四档审批快切/模型快切等既有运行中
+// 控件并存。断言纪律与 ChatPage.queue 系一致：中文文案、testid 寻址、中文注释。
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router';
 import { useEffect } from 'react';
@@ -189,28 +189,24 @@ afterEach(async () => {
 });
 
 describe('ChatPage 提交去向（默认立即发/排队/注入当前轮）', () => {
-  it('默认立即发：运行中提交入队即置队首（后提交的在前），当前轮终态后按新序派发', async () => {
+  it('默认注入当前轮：运行中提交走 POST /steer 不入队（owner 追加拍板默认档），输入框清空', async () => {
     const m = makePlanClient();
     await startFirstRun(m);
 
-    // 默认（不点菜单）：立即发——A、B 依次入队且各置队首 → 后提交的 B 在前
-    typeAndEnter('立即发A');
-    await waitFor(() => expect(queueTexts()).toEqual(['立即发A']));
-    typeAndEnter('立即发B');
-    await waitFor(() => expect(queueTexts()).toEqual(['立即发B', '立即发A']));
-    expect(m.steerCalls()).toHaveLength(0);
-    // 持久化同步（promote 落盘）
-    const raw = JSON.parse(localStorage.getItem(queueStorageKey('s-1')) ?? '[]') as Array<{
-      text: string;
-    }>;
-    expect(raw.map((q) => q.text)).toEqual(['立即发B', '立即发A']);
-
-    // 当前轮终态：队首 B 先发，其后 A
-    await emitStream(m.postRuns()[0]!, { type: 'run_finished', runId: 'r1' });
-    await waitFor(() => expect(m.postRunTexts()).toEqual(['首轮任务', '立即发B']));
-    await emitStream(m.postRuns()[1]!, { type: 'run_started', runId: 'r2' });
-    await emitStream(m.postRuns()[1]!, { type: 'run_finished', runId: 'r2' });
-    await waitFor(() => expect(m.postRunTexts()).toEqual(['首轮任务', '立即发B', '立即发A']));
+    // 默认（不点菜单）：注入当前轮——提交直达 /steer，队列零占用
+    typeAndEnter('插入说明甲');
+    await waitFor(() => expect(m.steerCalls()).toHaveLength(1));
+    expect(m.steerCalls()[0]?.json).toEqual({ content: '插入说明甲', attachments: [] });
+    expect(queueTexts()).toEqual([]);
+    expect(box().value).toBe('');
+    // 连续多次提交同样直达，不产生队列积压
+    typeAndEnter('插入说明乙');
+    await waitFor(() => expect(m.steerCalls()).toHaveLength(2));
+    expect(m.steerCalls()[1]?.json).toEqual({ content: '插入说明乙', attachments: [] });
+    expect(queueTexts()).toEqual([]);
+    expect(m.postRuns()).toHaveLength(1);
+    // 持久化队列键不存在（从未入队）
+    expect(localStorage.getItem(queueStorageKey('s-1'))).toBeNull();
   });
 
   it('选排队：FIFO 回归守护——显式排队提交按序追加不置队首（既有语义零漂移）', async () => {
@@ -233,13 +229,15 @@ describe('ChatPage 提交去向（默认立即发/排队/注入当前轮）', ()
     await waitFor(() => expect(m.postRunTexts()).toEqual(['首轮任务', '排队A', '排队B']));
   });
 
-  it('选注入当前轮：提交走 POST /steer 不入队，输入框清空', async () => {
+  it('显式选注入当前轮（与默认同档）：提交走 POST /steer 不入队，输入框清空', async () => {
     const m = makePlanClient();
     await startFirstRun(m);
+    // 先显式排队一条（本用例与默认档无关——注入直达后队列其余条目不动的断言前提）
+    pickPlan('queue');
     typeAndEnter('排队A');
     await waitFor(() => expect(queueTexts()).toEqual(['排队A']));
 
-    // 切「注入当前轮」再提交：/steer 直达、不入队、草稿清空
+    // 菜单显式点选「注入当前轮」再提交：/steer 直达、队列其余条目不动、草稿清空
     pickPlan('injectNow');
     typeAndEnter('插入说明');
     await waitFor(() => expect(m.steerCalls()).toHaveLength(1));
@@ -264,7 +262,7 @@ describe('ChatPage 提交去向（默认立即发/排队/注入当前轮）', ()
     expect(queueTexts()).toEqual([]);
   });
 
-  it('显式立即发（粘性默认回显）：切「排队」入队两条后再切回「立即发」，新提交越过既有队列置队首', async () => {
+  it('显式下一轮优先（可选档）：切「排队」入队两条后再切「下一轮优先」，新提交越过既有队列置队首', async () => {
     const m = makePlanClient();
     await startFirstRun(m);
 
@@ -273,7 +271,7 @@ describe('ChatPage 提交去向（默认立即发/排队/注入当前轮）', ()
     typeAndEnter('排队A');
     typeAndEnter('排队B');
     await waitFor(() => expect(queueTexts()).toEqual(['排队A', '排队B']));
-    // 切回立即发（默认档）：优先C 越过 A、B 置队首
+    // 切「下一轮优先」：优先C 越过 A、B 置队首
     pickPlan('nextRound');
     typeAndEnter('优先C');
     await waitFor(() => expect(queueTexts()).toEqual(['优先C', '排队A', '排队B']));
@@ -370,7 +368,7 @@ describe('审批挂起降噪（item 331 §三.4 页面装配）', () => {
       expect(screen.getByTestId('steer-queue-count').textContent).toContain('下轮自动处理'),
     );
     expect(screen.getAllByTestId('steer-queue-insert-now')).toHaveLength(4);
-    expect(box().placeholder).toBe('继续输入以排队后续修改');
+    expect(box().placeholder).toBe('输入将注入当前轮');
     expect(
       (screen.getByTestId('composer-plan-menu-trigger') as HTMLButtonElement).disabled,
     ).toBe(false);
@@ -381,6 +379,8 @@ describe('去向菜单与既有运行中控件并存（不回归）', () => {
   it('运行期同屏：提交去向菜单+四档审批快切+模型快切+会话配置+队列注入钮共存且各自可用', async () => {
     const m = makePlanClient();
     await startFirstRun(m);
+    // 先显式排队一条（并存断言的队列注入钮需要有条目在场）
+    pickPlan('queue');
     typeAndEnter('排队A');
     await waitFor(() => expect(queueTexts()).toEqual(['排队A']));
 
@@ -407,7 +407,7 @@ describe('去向菜单与既有运行中控件并存（不回归）', () => {
       );
       expect(patch?.json).toMatchObject({ settings: { approvalPolicy: 'auto_approve' } });
     });
-    // 提交去向菜单不受影响（触发器回显默认立即发）
-    expect(screen.getByTestId('composer-plan-menu-trigger')).toHaveTextContent('立即发');
+    // 提交去向菜单不受审批快切影响（粘性选择诚实回显——仍为本用例显式选的排队）
+    expect(screen.getByTestId('composer-plan-menu-trigger')).toHaveTextContent('排队');
   });
 });

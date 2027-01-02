@@ -225,8 +225,8 @@ function typeAndEnter(text: string): void {
   fireEvent.keyDown(box(), { key: 'Enter' });
 }
 
-/** 显式切「排队」档（item 331 Q1：默认去向已改立即发=入队置队首——FIFO 回归
- *  语义须显式选「排队」承载；去向菜单=composer-plan-menu-*）。 */
+/** 显式切「排队」档（item 331：默认去向=注入当前轮（POST /steer 不入队）——
+ *  FIFO 回归语义须显式选「排队」承载；去向菜单=composer-plan-menu-*）。 */
 function pickQueuePlan(): void {
   fireEvent.click(screen.getByTestId('composer-plan-menu-trigger'));
   fireEvent.click(screen.getByTestId('composer-plan-menu-item-queue'));
@@ -373,6 +373,7 @@ describe('收口返工3回归锁', () => {
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     typeAndEnter('队列任务');
     await emitStream(m.postRuns()[0]!, { type: 'run_finished', runId: 'r1' });
     await waitFor(() => expect(m.postRunTexts()).toEqual(['首轮', '队列任务']));
@@ -426,6 +427,7 @@ describe('收口返工3回归锁', () => {
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     typeAndEnter('纯文本轮');
     await emitStream(m.postRuns()[0]!, { type: 'run_finished', runId: 'r1' });
     await waitFor(() => expect(m.postRunTexts()).toEqual(['首轮', '纯文本轮']));
@@ -458,6 +460,7 @@ describe('收口返工3回归锁', () => {
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     typeAndEnter('交错任务');
     await emitStream(m.postRuns()[0]!, { type: 'run_finished', runId: 'r1' });
     await waitFor(() => expect(m.postRunTexts()).toEqual(['首轮', '交错任务']));
@@ -557,6 +560,7 @@ describe('收口返工3回归锁', () => {
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    pickQueuePlan();
     typeAndEnter('超大历史保护项');
     // 首轮终态触发队首自动派发前开启超上限历史：前置 queryMaxOrdinal 拉不满应保守中止不发 POST
     m.infiniteEvents.enabled = true;
@@ -638,6 +642,7 @@ describe('收口返工3回归锁', () => {
     typeAndEnter('临时起跑');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r0' });
+    pickQueuePlan();
     typeAndEnter('队列任务');
     await emitStream(m.postRuns()[0]!, { type: 'run_finished', runId: 'r0' });
     await waitFor(() => expect(m.postRunTexts()).toEqual(['临时起跑', '队列任务']));
