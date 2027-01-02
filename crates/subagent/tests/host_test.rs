@@ -173,6 +173,8 @@ struct Fixture {
     /// `fx.host.start(...)` 经 Deref 同形工作）。
     host: Arc<PlatformSubagentHost>,
     runs: Arc<SqliteRunStore>,
+    /// runs store 文件 URL（F-2 判别测试二连接回写 created_at 用）。
+    runs_url: String,
     launches: Arc<LaunchStore>,
     sessions: Arc<session::DbSessionService>,
     /// fork 复制臂 transcript（host 同实例——子会话事件读取 / 父会话预置通道）。
@@ -317,6 +319,7 @@ async fn fixture_full(cfg: SubagentSection, blocking: subagent::BlockingConfig) 
     Fixture {
         host,
         runs,
+        runs_url: url,
         launches,
         sessions,
         transcript,
@@ -1723,16 +1726,31 @@ fn session_id_of(record: &adk_core::RunRecord) -> String {
     record.session_id.clone().unwrap_or_default()
 }
 
-/// 子 run 认领（tasks 队列——claim 即 Running）。
+/// 子 run 认领（tasks 队列——claim 即 Running）。跳过同队列非 child run
+///（F-1 场景的排队 notice run——认领后不收尾，继续取下一个直到 child）。
 async fn claim_child(fx: &Fixture) -> (String, u64) {
-    match fx
-        .runs
-        .claim("tasks", "blocking-child-worker", Duration::from_secs(30))
-        .await
-    {
-        Ok(Some(claimed)) => (claimed.record.run_id, claimed.epoch),
-        other => panic!("子 run claim 失败：{other:?}"),
+    for _ in 0..20 {
+        match fx
+            .runs
+            .claim("tasks", "blocking-child-worker", Duration::from_secs(30))
+            .await
+        {
+            Ok(Some(claimed)) => {
+                if claimed
+                    .record
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("subagent-"))
+                {
+                    return (claimed.record.run_id, claimed.epoch);
+                }
+                // 非 child run：留在 claim 态不收尾（租约 30s 自然回收），取下一个
+            }
+            Ok(None) => tokio::time::sleep(Duration::from_millis(20)).await,
+            other => panic!("子 run claim 失败：{other:?}"),
+        }
     }
+    panic!("子 run 20 次认领内未取得");
 }
 
 /// 阻塞 start 任务收束（spawn 句柄 → record；task panic 透传为 panic）。
@@ -1985,5 +2003,119 @@ async fn unattended_parent_run_keeps_async_dispatch() {
     assert!(
         !fx.block_waits.is_blocking(&record.run_id),
         "无人值守不进抑制登记簿（完成 notice 照常投递）"
+    );
+}
+
+/// F-2 判别测试辅助：二连接直写 adk_runs.created_at_us（回拨父 run 的 enqueue
+/// 锚——模拟「派发晚于 claim」的长任务场景；run store 无更新面，表 schema 见
+/// adk-session run_store.rs run_table! 宏，列值=Unix 微秒）。
+async fn backdate_parent_created_at(fx: &Fixture, run_id: &str, created_before_now_secs: i64) {
+    let db = db_core::Database::connect(&config::DatabaseSection {
+        backend: "sqlite".into(),
+        dsn: fx.runs_url.clone(),
+    })
+    .await
+    .unwrap_or_else(|e| panic!("runs 二连接失败：{e:?}"));
+    let created_us = (chrono::Utc::now() - chrono::Duration::seconds(created_before_now_secs))
+        .timestamp_micros();
+    let stmt = sea_orm::Statement::from_sql_and_values(
+        db.backend(),
+        "UPDATE adk_runs SET created_at_us = ? WHERE run_id = ?",
+        [
+            sea_orm::Value::BigInt(Some(created_us)),
+            sea_orm::Value::String(Some(run_id.to_string())),
+        ],
+    );
+    if let Err(e) = db.conn().execute_raw(stmt).await {
+        panic!("created_at 回拨失败：{e}");
+    }
+    db.close().await;
+}
+
+/// 评审 F-1 判别测试：attended 轮派发时父会话挂一条**排队 notice run**（tasks
+/// 队列、比父 run 更晚入队）——判别键不被抢占，blocking 语义保持（旧实现取
+/// 「最新非终态 run」会被 notice run 劫持静默退异步）。
+#[tokio::test]
+async fn queued_notice_run_does_not_hijack_attended_discriminator() {
+    let fx = fixture_full(SubagentSection::default(), blocking_cfg(20, None)).await;
+    claim_parent_run(&fx, "attended-native").await;
+    // 排队 notice run（notice.rs Queued 臂入队形态：tasks 队列 + source 内嵌 id
+    // + 父会话并发键——比父 run 晚入队，旧 .rev() 取最新非终态会命中它）
+    let notice = NewRun::new(
+        "tasks",
+        fx.tenant.to_string(),
+        fx.user.to_string(),
+        "lead",
+        json!({
+            "text": "子代理完成通知",
+            "source": "subagent-notice:fake-id",
+            "subagent_id": "fake-id",
+            "parent_session": fx.parent_session.to_string()
+        }),
+    )
+    .with_session_id(fx.parent_session.to_string());
+    match fx.runs.enqueue(notice).await {
+        Ok(_) => {}
+        other => panic!("notice run enqueue 失败：{other:?}"),
+    }
+    let handle = tokio::spawn({
+        let host = fx.host.clone();
+        let req = start_req(&fx, "判别不被劫持调研", "k-f1");
+        async move { host.start(req).await }
+    });
+    let child = wait_child_run(&fx, "tasks").await;
+    let (child_run_id, epoch) = claim_child(&fx).await;
+    if let Err(e) = fx
+        .runs
+        .finish(
+            &child_run_id,
+            epoch,
+            RunOutcome::Completed(json!({ "text": "判别不被劫持终答" })),
+        )
+        .await
+    {
+        panic!("子 run finish 失败：{} {}", e.code, e.message);
+    }
+    let record = join_start(handle).await;
+    assert_eq!(
+        record.status,
+        SubagentStatus::Completed,
+        "排队 notice run 不抢判别键——blocking 交付保持（旧实现此处为 Queued 异步即回）"
+    );
+    assert_eq!(record.result.as_deref(), Some("判别不被劫持终答"));
+    assert!(record.error.is_none(), "交付路径无降级说明");
+    assert!(
+        fx.block_waits.is_blocking(&child.run_id),
+        "交付滞留登记条目（D-8）"
+    );
+}
+
+/// 评审 F-2 判别测试（集成）：派发晚于 claim——父 run enqueue 锚回拨 580s
+/// （心跳仍新鲜的真实长任务形态），框架硬杀点=claim+600s 距今不足安全余量窗
+/// → 等待截止取 0 即刻降级（旧 heartbeat_at 锚会误判剩余 ~570s 白等至硬杀、
+/// 父轮 Failed 无回执）。断言：不越硬杀点（快速降级）、说明正常、子任务不受
+/// 影响、登记条目释放。
+#[tokio::test]
+async fn blocking_wait_degrades_instead_of_crossing_kill_point_when_dispatch_late() {
+    let fx = fixture_full(SubagentSection::default(), blocking_cfg(20, None)).await;
+    let parent_run_id = claim_parent_run(&fx, "attended-native").await;
+    backdate_parent_created_at(&fx, &parent_run_id, 580).await;
+    let began = std::time::Instant::now();
+    let record = must_adk(
+        fx.host
+            .start(start_req(&fx, "晚派发调研", "k-f2-late"))
+            .await,
+        "start",
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "距硬杀点不足安全余量窗 → 即刻降级（旧 heartbeat_at 锚会白等至框架硬杀）"
+    );
+    assert_eq!(record.status, SubagentStatus::Queued, "降级返回在途快照");
+    let note = record.error.as_deref().unwrap_or_default();
+    assert!(note.contains("background"), "降级说明注明转后台：{note}");
+    assert!(
+        !fx.block_waits.is_blocking(&record.run_id),
+        "降级释放登记条目——子任务完成 notice 照常补报"
     );
 }

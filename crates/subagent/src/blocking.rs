@@ -41,6 +41,7 @@ use std::future::pending;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use adk_core::subagent::SubagentRecord;
 use adk_core::{DurableRunStore, RunCheckpointRef, RunFilter, RunRecord, RunState};
 
 /// blocking 等待轮询间隔（设计 §三.1 口径 300-500ms 取中）。
@@ -136,15 +137,22 @@ impl BlockWaitRegistry {
 }
 
 /// 父会话当前活跃 run（blocking 判别 + 取消监听 + 预算估算的载体）。
-/// 取登记序最后一条非终态 run（双发 Enqueue 策略下排队 run 也非终态——正在
-/// 执行本工具调用的 run 必是 Running，排在最后；防御性遍历取最新）。store
+/// 判别键收紧（评审 F-1）：只认 `attended_queue` 队列上 **Running**（或已打
+/// cancel_requested）的 run——正在执行本工具调用的 run 必是 Running；排队的
+/// notice run / goal 轮（共享 "tasks" 队列）与排队未 claim 的双发 run 一律
+/// 不命中，否则排队 notice run 会抢走判别键令 attended 轮静默退异步。store
 /// 查询失败按 None 处理（安全向：异步派发），warn 留痕。
 pub async fn active_parent_run(
     runs: &dyn DurableRunStore,
     parent_session_id: &str,
+    attended_queue: &str,
 ) -> Option<RunRecord> {
     let all = match runs
-        .list(RunFilter::default().session_id(parent_session_id))
+        .list(
+            RunFilter::default()
+                .queue(attended_queue)
+                .session_id(parent_session_id),
+        )
         .await
     {
         Ok(all) => all,
@@ -157,17 +165,34 @@ pub async fn active_parent_run(
             return None;
         }
     };
-    all.into_iter().rev().find(|r| !r.state.is_terminal())
+    all.into_iter()
+        .rev()
+        .find(|r| r.state == RunState::Running || r.cancel_requested)
+}
+
+/// F-3（评审低危）：超时/取消出口与子 run 完成同窗——截止触发后的现读已见
+/// 终态时按**交付**处理（回执携带终答，不再追加「转后台」自相矛盾说明，
+/// 抑制登记条目滞留堵住冗余 notice 轮）。交付/停靠出口不适用（交付本就是
+/// 终态语义；停靠的 waitingForHuman 非终态）。
+pub fn downgrade_to_delivered(outcome: WaitOutcome, record: &SubagentRecord) -> bool {
+    !matches!(
+        outcome,
+        WaitOutcome::Delivered | WaitOutcome::ChildHeldForApproval
+    ) && record.status.is_terminal()
 }
 
 /// 等待截止时长：`min(自有上限, 父 run 剩余预算 − 安全余量)`。
 ///
-/// 父 run 剩余预算估算：锚点 `heartbeat_at`（最后心跳 ≥ claim 时点——
-/// `timeout − (now − heartbeat)` 对真实剩余是**上界**估计，可能高估而顶死
-/// 框架 run_timeout 硬杀（工具 future 连根 drop、父 run Failed 无回执，比
-/// 降级差一档）——故再扣安全余量压回）。`heartbeat_at` 缺失退 `created_at`
-/// （排队时间计入已耗时——低估剩余，宁早勿晚方向）。无父 run 上下文（调用
-/// 面不会发生——判别已前置）返回自有上限原值。
+/// 父 run 剩余预算估算锚点 = `created_at`（评审 F-2）：框架 run_timeout 是
+/// **claim 起算的固定 deadline**（worker.rs:1076 `tokio::time::timeout(timeout,
+/// attempt)`——心跳只续租约不续 run_timeout），而 `created_at`（enqueue 时点）
+/// ≤ claim 时点，故 `timeout − (now − created_at)` 对真实剩余是**下界**估计
+/// ——宁早勿晚方向，等待必在硬杀点前降级返回；反观 `heartbeat_at` 锚会随
+/// 心跳前移（claim+心跳周期漂移），派发晚于 claim+30s 的长任务场景系统性
+/// 高估剩余、等待越过硬杀点→父轮 Failed 无回执+滞留登记吞 notice。代价是
+/// 排队时间计入已耗时（排队长的 attended 轮会提前降级——安全向，降级回执+
+/// notice 补报闭环）。无父 run 上下文（调用面不会发生——判别已前置）返回
+/// 自有上限原值。
 pub fn wait_deadline(
     cfg: &BlockingConfig,
     parent_run: Option<&RunRecord>,
@@ -175,10 +200,10 @@ pub fn wait_deadline(
 ) -> Duration {
     let own = cfg.own_ceiling;
     let parent_bound = parent_run.and_then(|run| {
-        // 锚点：heartbeat_at 优先（≥ claim 时点——保守下界），缺省退 created_at
-        //（排队时间计入已耗时——低估剩余，宁早勿晚方向）
-        let budget_end = run.heartbeat_at.unwrap_or(run.created_at)
-            + chrono::Duration::from_std(cfg.parent_run_timeout).ok()?;
+        // 锚=created_at（≤ claim——硬杀点安全下界，见函数头注；heartbeat_at
+        // 锚随心跳前移高估剩余越过硬杀点，评审 F-2 弃用）
+        let budget_end =
+            run.created_at + chrono::Duration::from_std(cfg.parent_run_timeout).ok()?;
         let remaining = (budget_end - now).to_std().unwrap_or(Duration::ZERO);
         // 剩余 − 余量；负值钳 0（调用方见 0 即刻降级——父 run 已近超时，等待
         // 只会白耗）
@@ -284,11 +309,14 @@ mod tests {
         }
     }
 
-    /// 测试父 run（store 侧 queued 构造后改写状态/心跳——RunRecord 全 pub 字段）。
-    fn parent_run(heartbeat_before_now_secs: i64, now: chrono::DateTime<chrono::Utc>) -> RunRecord {
+    /// 测试父 run（store 侧 queued 构造后改写状态——RunRecord 全 pub 字段）。
+    /// `created_before_now_secs` 回拨 created_at（enqueue 锚——F-2 判别的锚点）；
+    /// heartbeat 恒 = created_at（刚 claim 未心跳的形态——心跳前移是旧锚缺陷，
+    /// 新锚不再消费该字段）。
+    fn parent_run(created_before_now_secs: i64, now: chrono::DateTime<chrono::Utc>) -> RunRecord {
         let new = NewRun::new("q", "app", "user", "agent", serde_json::Value::Null)
             .with_session_id("parent-session");
-        let anchor = now - chrono::Duration::seconds(heartbeat_before_now_secs);
+        let anchor = now - chrono::Duration::seconds(created_before_now_secs);
         let mut run = RunRecord::queued("parent-run-1", new, anchor);
         run.state = RunState::Running;
         run.heartbeat_at = Some(anchor);
@@ -300,7 +328,7 @@ mod tests {
     fn deadline_takes_minimum_and_subtracts_margin() {
         let cfg = cfg_with(Some(600));
         let now = Utc::now();
-        // heartbeat = now：父剩余 = 600 − 30（余量）= 570 < 自有 600 → 取 570
+        // created = now：父剩余 = 600 − 30（余量）= 570 < 自有 600 → 取 570
         let run = parent_run(0, now);
         let d = wait_deadline(&cfg, Some(&run), now);
         assert_eq!(d, Duration::from_secs(570));
@@ -310,14 +338,39 @@ mod tests {
         // 0 = 不限自有 → 只受父约束
         let d = wait_deadline(&cfg_with(None), Some(&run), now);
         assert_eq!(d, Duration::from_secs(570));
-        // heartbeat 缺失 → created_at 锚（排队时间计入已耗时）
-        let mut unclaimed = parent_run(0, now);
-        unclaimed.heartbeat_at = None;
-        let d = wait_deadline(&cfg_with(None), Some(&unclaimed), now);
-        assert_eq!(d, Duration::from_secs(570));
     }
 
-    /// 父 run 已耗尽预算（heartbeat 锚点 + 超时已过）→ 截止 0（即刻降级）。
+    /// F-2 判别测试：派发晚于 claim（父 run 已耗 300s，心跳仍新鲜——旧
+    /// heartbeat_at 锚会给出 570s 越过硬杀点）。created_at 锚 → 600−300−30
+    /// = 270s ≤ 真实剩余 300s（claim 起算）——不越框架硬杀点。
+    #[test]
+    fn deadline_uses_enqueue_anchor_and_stays_inside_kill_point_when_dispatch_late() {
+        let cfg = cfg_with(Some(600));
+        let now = Utc::now();
+        let mut run = parent_run(300, now);
+        // 心跳新鲜（claim 后持续续期）——旧锚在此会算出 600−0−30=570s（越界）
+        run.heartbeat_at = Some(now);
+        let d = wait_deadline(&cfg, Some(&run), now);
+        assert_eq!(d, Duration::from_secs(270), "created_at 锚：600−300−30");
+        assert!(
+            d <= Duration::from_secs(300),
+            "等待截止必须 ≤ 真实剩余（claim+600 硬杀点起算的 300s）"
+        );
+    }
+
+    /// F-2 判别测试（极端）：派发晚于 claim+570s（父 run 距硬杀点仅 30s 内）
+    /// → 截止 0 即刻降级——等待绝不越过硬杀点（旧锚会给出 ~570s 白等被杀）。
+    #[test]
+    fn deadline_zero_when_kill_point_imminent_despite_fresh_heartbeat() {
+        let cfg = cfg_with(Some(600));
+        let now = Utc::now();
+        let mut run = parent_run(580, now);
+        run.heartbeat_at = Some(now); // 心跳新鲜——旧锚会误判剩余充足
+        let d = wait_deadline(&cfg, Some(&run), now);
+        assert_eq!(d, Duration::ZERO, "硬杀点 30s 余量窗内 → 即刻降级");
+    }
+
+    /// 父 run 已耗尽预算（created_at 锚 + 超时已过）→ 截止 0（即刻降级）。
     #[test]
     fn deadline_zero_when_parent_budget_spent() {
         let cfg = cfg_with(Some(600));
@@ -336,6 +389,63 @@ mod tests {
             Duration::from_secs(120)
         );
         assert_eq!(wait_deadline(&cfg_with(None), None, now), Duration::ZERO);
+    }
+
+    /// F-3 测试 record 构造（from_runs 派生——non_exhaustive 不可直构；状态由
+    /// latest run state 映射）。
+    fn record_of(state: RunState, checkpoint: Option<RunCheckpointRef>) -> SubagentRecord {
+        let launch = adk_core::SubagentLaunch::new(
+            "sa-1",
+            "n",
+            "root",
+            adk_core::SubagentParent::new("app", "u", "s", "lead"),
+            "task",
+        );
+        let new = NewRun::new("tasks", "app", "u", "root", serde_json::Value::Null)
+            .with_session_id("subagent-sa-1");
+        let mut run = RunRecord::queued("child-run-1", new, Utc::now());
+        run.state = state;
+        run.checkpoint = checkpoint;
+        SubagentRecord::from_runs(&launch, &[run]).unwrap_or_else(|| panic!("派生失败"))
+    }
+
+    /// F-3：超时/取消出口与完成同窗（现读已见终态）→ 按交付处理；交付/停靠
+    /// 出口不适用；非终态降级照旧。
+    #[test]
+    fn downgrade_to_delivered_only_for_terminal_snapshot_on_degrade_arms() {
+        let completed = record_of(RunState::Completed, None);
+        let running = record_of(RunState::Running, None);
+        let held = record_of(
+            RunState::Waiting,
+            Some(RunCheckpointRef::AwaitingApproval {
+                session_id: "subagent-sa-1".into(),
+                invocation_id: None,
+                fingerprints: vec![],
+                expires_at: None,
+            }),
+        );
+
+        // 超时 × 现读已 Completed → 交付（无自相矛盾「转后台」说明）
+        assert!(downgrade_to_delivered(WaitOutcome::Timeout, &completed));
+        // 父取消 × 现读已终态（子恰好同时取消/完成）→ 交付
+        assert!(downgrade_to_delivered(
+            WaitOutcome::ParentCancelled,
+            &completed
+        ));
+        // 超时 × 仍在途 → 照旧降级
+        assert!(!downgrade_to_delivered(WaitOutcome::Timeout, &running));
+        // 父取消 × 仍在途 → 照旧降级（D-4 转后台说明）
+        assert!(!downgrade_to_delivered(
+            WaitOutcome::ParentCancelled,
+            &running
+        ));
+        // 停靠出口（waitingForHuman 非终态）不适用
+        assert!(!downgrade_to_delivered(
+            WaitOutcome::ChildHeldForApproval,
+            &held
+        ));
+        // 交付出口恒不适用
+        assert!(!downgrade_to_delivered(WaitOutcome::Delivered, &completed));
     }
 
     /// 登记簿：begin 幂等 / release 解除 / is_blocking 判定；交付滞留语义由

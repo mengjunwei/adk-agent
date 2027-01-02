@@ -531,34 +531,33 @@ impl PlatformSubagentHost {
     /// start 三条返回路径（幂等预检短路 / insert 冲突兜底 / 正常路径）共用——
     /// **重放路径同样重新等待**（start_key 幂等收敛不重复派发、不丢等待）。
     ///
-    /// 判别：父会话当前非终态 run 的 queue == `attended_queue` 才 blocking；
-    /// 无人值守（goal/scheduler 共享队列）或判别失败（无非终态 run——含 runs
-    /// store 异常的安全向）→ 原样返回 `pre_record`（现状异步语义，零回归）。
+    /// 判别：父会话 `attended_queue` 队列上 Running（或已打取消标）的 run 才
+    /// blocking（评审 F-1 收紧——排队 notice run / goal 轮不抢判别键）；无人
+    /// 值守（goal/scheduler 共享队列）或判别失败（无此类 run——含 runs store
+    /// 异常的安全向）→ 原样返回 `pre_record`（现状异步语义，零回归）。
     ///
-    /// 等待：`wait_child_terminal` 四出口；交付出口滞留抑制登记条目（D-8——
-    /// worker on_finished 臂的 notice 投递对此 run 静默），三个降级出口即时
-    /// 释放（此后真完成时 notice 正常补报），并把「转后台」说明写进回执
-    /// `error` 位（record_json 既有字段，wire 零改动；SubagentRecord
-    /// non_exhaustive 仅限构造，字段赋值合法）。子任务在全部出口都不取消（D-4）。
+    /// 等待：`wait_child_terminal` 四出口；出口处理先派生现读 record 再裁定
+    /// （评审 F-3：超时/取消出口与完成同窗时现读已见终态 → 按交付处理——
+    /// 回执不再追加自相矛盾的「转后台」说明、登记条目滞留堵冗余 notice 轮）；
+    /// 真降级出口即时释放登记条目（此后真完成时 notice 正常补报），并把
+    /// 「转后台」说明写进回执 `error` 位（record_json 既有字段，wire 零改动；
+    /// SubagentRecord non_exhaustive 仅限构造，字段赋值合法）。子任务在全部
+    /// 出口都不取消（D-4）。
     async fn blocking_tail(
         &self,
         parent: &SubagentParent,
         launch: &SubagentLaunch,
         pre_record: SubagentRecord,
     ) -> adk_core::Result<SubagentRecord> {
-        let Some(parent_run) =
-            blocking::active_parent_run(self.runs.as_ref(), &parent.session_id).await
+        let Some(parent_run) = blocking::active_parent_run(
+            self.runs.as_ref(),
+            &parent.session_id,
+            &self.blocking.attended_queue,
+        )
+        .await
         else {
             return Ok(pre_record);
         };
-        if parent_run.queue != self.blocking.attended_queue {
-            tracing::debug!(
-                subagent = %launch.id,
-                queue = %parent_run.queue,
-                "无人值守父轮（非 attended 队列），start_subagent 保持异步派发（D-5）"
-            );
-            return Ok(pre_record);
-        }
         let child_run_id = pre_record.run_id.clone();
         self.block_waits.begin(child_run_id.clone());
         let deadline =
@@ -566,6 +565,7 @@ impl PlatformSubagentHost {
         tracing::info!(
             subagent = %launch.id,
             child_run = %child_run_id,
+            parent_run = %parent_run.run_id,
             deadline_ms = deadline.as_millis() as u64,
             "blocking 等待子 run 终态（Zed 同款 spawn 语义）"
         );
@@ -577,56 +577,53 @@ impl PlatformSubagentHost {
             self.blocking.poll_interval,
         )
         .await;
-        // 降级出口的「转后台」说明：写回执 error 位（模型可读；wire 零改动）
-        let degraded_note = match outcome {
+        // 现读派生先于出口裁定（评审 F-3：截止触发后的现读已见终态 = 交付）
+        let derived = SubagentRecord::from_runs(launch, &runs);
+        let delivered = derived
+            .as_ref()
+            .is_some_and(|r| blocking::downgrade_to_delivered(outcome, r))
+            || outcome == WaitOutcome::Delivered;
+        let mut record = derived.unwrap_or(pre_record);
+        if delivered {
+            // D-8：交付滞留登记条目（不 release）——该 run 的 notice 投递静默
+            tracing::info!(
+                subagent = %launch.id,
+                child_run = %child_run_id,
+                status = record.status.as_str(),
+                outcome = ?outcome,
+                "blocking 交付：子 run 终态随回执返回父模型（notice 抑制登记滞留）"
+            );
+            return Ok(record);
+        }
+        // 真降级：即时释放登记条目 + 「转后台」说明写回执 error 位（模型可读）
+        self.block_waits.release(&child_run_id);
+        let note = match outcome {
+            WaitOutcome::Timeout => format!(
+                "sub-agent '{}' is still running in the background after a {}s blocking \
+                 wait; it was NOT cancelled — its result will be reported to this \
+                 conversation when it finishes, and you can check progress with \
+                 subagent_status.",
+                launch.id,
+                deadline.as_secs()
+            ),
+            WaitOutcome::ChildHeldForApproval => format!(
+                "sub-agent '{}' is paused waiting for human approval; it moved to the \
+                 background — handle the approval in its session (the parent session \
+                 shows it in the sub-agent activity pill) and its result will be \
+                 reported here when it finishes.",
+                launch.id
+            ),
+            WaitOutcome::ParentCancelled => format!(
+                "this turn was cancelled while waiting for sub-agent '{}'; the \
+                 sub-agent keeps running in the background and can be stopped with \
+                 cancel_subagent.",
+                launch.id
+            ),
             WaitOutcome::Delivered => {
-                // D-8：交付滞留登记条目（不 release）——该 run 的 notice 投递静默
-                let status = SubagentRecord::from_runs(launch, &runs)
-                    .map(|r| r.status.as_str().to_string())
-                    .unwrap_or_else(|| "unknown".to_string());
-                tracing::info!(
-                    subagent = %launch.id,
-                    child_run = %child_run_id,
-                    status = %status,
-                    "blocking 交付：子 run 终态随回执返回父模型（notice 抑制登记滞留）"
-                );
-                None
-            }
-            WaitOutcome::Timeout => {
-                self.block_waits.release(&child_run_id);
-                Some(format!(
-                    "sub-agent '{}' is still running in the background after a {}s blocking \
-                     wait; it was NOT cancelled — its result will be reported to this \
-                     conversation when it finishes, and you can check progress with \
-                     subagent_status.",
-                    launch.id,
-                    deadline.as_secs()
-                ))
-            }
-            WaitOutcome::ChildHeldForApproval => {
-                self.block_waits.release(&child_run_id);
-                Some(format!(
-                    "sub-agent '{}' is paused waiting for human approval; it moved to the \
-                     background — handle the approval in its session (the parent session \
-                     shows it in the sub-agent activity pill) and its result will be \
-                     reported here when it finishes.",
-                    launch.id
-                ))
-            }
-            WaitOutcome::ParentCancelled => {
-                self.block_waits.release(&child_run_id);
-                Some(format!(
-                    "this turn was cancelled while waiting for sub-agent '{}'; the \
-                     sub-agent keeps running in the background and can be stopped with \
-                     cancel_subagent.",
-                    launch.id
-                ))
+                unreachable!("交付出口已在 delivered 分支返回")
             }
         };
-        let mut record = SubagentRecord::from_runs(launch, &runs).unwrap_or(pre_record);
-        if let Some(note) = degraded_note {
-            record.error = Some(note);
-        }
+        record.error = Some(note);
         Ok(record)
     }
 }
